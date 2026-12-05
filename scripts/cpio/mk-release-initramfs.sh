@@ -44,7 +44,7 @@ _____ |    |___ |  \ |  \ |  |  |___ _____
 
 # These are regular executable files, not symlinks or shebang scripts.
 install -m 0755 -s "$bbx" "$root/$bbx"
-install -m 0755 scripts/init "$root/init"
+install -m 0755 scripts/cpio/init "$root/init"
 ln -sf $bbx "$root/linuxrc"
 ln -sf $bbx "$root/bin/ash"
 ln -sf  ash "$root/bin/bash"
@@ -52,9 +52,9 @@ ln -sf $bbx "$root/bin/sh"
 chmod  1777 "$root/tmp"
 
 cat > "$root/etc/inittab" <<'INITTAB'
-::sysinit:$bbx mount -t proc proc /proc
-::sysinit:$bbx mount -t sysfs sysfs /sys
-::sysinit:$bbx mount -t tmpfs tmpfs /tmp
+::sysinit:/bin/busybox mount -t proc proc /proc
+::sysinit:/bin/busybox mount -t sysfs sysfs /sys
+::sysinit:/bin/busybox mount -t tmpfs tmpfs /tmp
 ::shutdown:/bin/umount -a -r
 ::ctrlaltdel:/sbin/reboot -f
 ttyS0::respawn:/bin/sh -i

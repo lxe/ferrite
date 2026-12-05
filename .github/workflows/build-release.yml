@@ -46,8 +46,8 @@ jobs:
       - name: Create a bootable initramfs and release package
         run: |
           mkdir -p dist
-          cat scripts/release.txt > dist/README.txt
-          bash scripts/mk-release-initramfs.sh dist/initramfs.cpio
+          cat scripts/cpio/release.txt > dist/README.txt
+          bash scripts/cpio/mk-release-initramfs.sh dist/initramfs.cpio
           tarname="dist/ferrite-${GITHUB_SHA::12}-x86_64.tar.gz"
           tar -C dist -czf "$tarname" ferrite initramfs.cpio README.txt
           cd dist && sha1sum ferrite-*-x86_64.tar.gz > sha1sum.txt

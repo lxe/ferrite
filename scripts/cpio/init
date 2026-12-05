@@ -31,8 +31,7 @@ stty -echoctl
   printf " on:\n"
   sed -ne "s/model name\t://p" /proc/cpuinfo | grep -n .
 } 2>/dev/null
-printf "\nRunning w/ a BusyBox shell, command 'halt' to exit."
-exec <>/dev/console >&0 2>&1 /linuxrc
 printf "\e[?7hRun /init exec /linuxrc\n"
+exec <>/dev/console >&0 2>&1 /linuxrc
 echo
-while true; do /bin/sh; sleep 1; done
+while true; do /bin/sh -i; sleep 1; done
