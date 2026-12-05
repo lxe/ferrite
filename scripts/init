@@ -30,7 +30,7 @@ stty -echoctl
 # touch /etc/init.d/rcS
 # chmod +x /etc/init.d/rcS
 cat /etc/issue 2>/dev/null || printf "FERRITE "
-grep -m1 "now at" /proc/timer_list
+grep -m1 "now at" /proc/timer_list 2>/dev/null
 printf "\nRunning w/ a BusyBox shell, command 'halt' to exit.\n"
 exec <>/dev/console >&0 2>&1 /linuxrc
 printf "\e[?7hRun /init exec /linuxrc\n"
