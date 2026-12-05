@@ -2,7 +2,7 @@
 #
 # (c) 2026, Roberto A. Foglietta <roberto.foglietta@gmail.com>, MIT license
 #
-# Run /init time
+# Run at /init time
 
 # busybox install
 #/bin/busybox mkdir -p /dev /proc /sys /tmp /etc/init.d
@@ -13,25 +13,26 @@ export HOME=/
 export TERM=xterm
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 
-touch /etc/inittab
-touch /etc/fstab
+#touch /etc/inittab
+#touch /etc/fstab
 
 # system uprising
 
 #mount -t sysfs sysfs /sys
 #mount -t proc procfs /proc
 #mount -t tmpfs tmpfs /tmp
-mount -o size=16k,nosuid -t devtmpfs tmpfs /dev
-mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
+mount -o size=16k,nosuid   -t devtmpfs tmpfs  /dev
+mkdir -p /dev/pts && mount -t devpts   devpts /dev/pts
 
 # 2nd stage init
 
 stty -echoctl
-touch /etc/init.d/rcS
-chmod +x /etc/init.d/rcS
-printf "\nFerrite is running. BusyBox shell, command 'halt' to exit. to\n"
+# touch /etc/init.d/rcS
+# chmod +x /etc/init.d/rcS
+cat /etc/issue 2>/dev/null || printf "FERRITE "
+grep -m1 "now at" /proc/timer_list
+printf "\nRunning w/ a BusyBox shell, command 'halt' to exit.\n"
 exec <>/dev/console >&0 2>&1 /linuxrc
 printf "\e[?7hRun /init exec /linuxrc\n"
 echo
-
 while true; do /bin/sh; sleep 1; done
