@@ -1,11 +1,37 @@
 #!/bin/sh
-export PATH=/bin:/usr/bin
-export HOME=/
-export TERM=linux
+#
+# (c) 2026, Roberto A. Foglietta <roberto.foglietta@gmail.com>, MIT license
+#
+# Run /init time
 
-mount -t proc proc /proc 2>/dev/null || true
-mount -t sysfs sysfs /sys 2>/dev/null || true
-mount -t tmpfs tmpfs /tmp 2>/dev/null || true
+export HOME=/ 
+export TERM=xterm
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 
+busybox mkdir -p /dev /proc /sys /tmp /etc/init.d /var/log /root /home
+
+# busybox install
+busybox --install -s
+touch /etc/inittab
+touch /etc/fstab
+
+# system uprising
+
+mount -t sysfs sysfs /sys
+mount -t proc procfs /proc
+mount -t tmpfs tmpfs /tmp
+mount -o size=16k,nosuid -t devtmpfs tmpfs /dev
+mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
+
+# 2nd stage init
+
+stty -echoctl
+touch /etc/init.d/rcS
+chmod +x /etc/init.d/rcS
+ln -sf /bin/busybox /linuxrc
+exec <>/dev/console >&0 2>&1 /linuxrc
+printf "\e[?7hRun /init exec /linuxrc\n"
 printf '\nFerrite is running. Type commands at the BusyBox shell.\n'
-exec /bin/sh -i </dev/console >/dev/console 2>&1
+echo
+
+while true; do /bin/sh; sleep 1; done
