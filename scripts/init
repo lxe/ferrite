@@ -4,22 +4,23 @@
 #
 # Run /init time
 
+# busybox install
+#/bin/busybox mkdir -p /dev /proc /sys /tmp /etc/init.d
+#/bin/busybox mkdir -p /sbin /usr/sbin /var/log /root /home
+/bin/busybox --install -s
+
 export HOME=/ 
 export TERM=xterm
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 
-busybox mkdir -p /dev /proc /sys /tmp /etc/init.d /var/log /root /home
-
-# busybox install
-busybox --install -s
 touch /etc/inittab
 touch /etc/fstab
 
 # system uprising
 
-mount -t sysfs sysfs /sys
-mount -t proc procfs /proc
-mount -t tmpfs tmpfs /tmp
+#mount -t sysfs sysfs /sys
+#mount -t proc procfs /proc
+#mount -t tmpfs tmpfs /tmp
 mount -o size=16k,nosuid -t devtmpfs tmpfs /dev
 mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
 
@@ -28,7 +29,6 @@ mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
 stty -echoctl
 touch /etc/init.d/rcS
 chmod +x /etc/init.d/rcS
-ln -sf /bin/busybox /linuxrc
 exec <>/dev/console >&0 2>&1 /linuxrc
 printf "\e[?7hRun /init exec /linuxrc\n"
 printf '\nFerrite is running. Type commands at the BusyBox shell.\n'
