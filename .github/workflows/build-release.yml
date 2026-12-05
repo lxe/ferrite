@@ -1,0 +1,82 @@
+name: Build and package Ferrite
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes busybox-static cpio lld
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-10-11 \
+            --component rust-src \
+            --component llvm-tools \
+            --target x86_64-unknown-none
+
+      - name: Cache Rust dependencies and build outputs
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          cache-on-failure: true
+
+      - name: Build debug and release kernels
+        run: |
+          cargo build
+          cargo build --release
+
+      - name: Create a bootable initramfs and release package
+        run: |
+          mkdir -p dist
+          bash scripts/mk-release-initramfs.sh dist/initramfs.cpio
+          cp target/x86_64-unknown-none/release/ferrite dist/ferrite
+          cat > dist/README.txt <<'EOF'
+          Ferrite release package
+          =======================
+
+          Contents:
+            ferrite        Release kernel ELF (Xen PVH entry point)
+            initramfs.cpio Minimal initramfs with a static BusyBox shell as /init
+
+          Run with QEMU (requires qemu-system-x86_64):
+              qemu-system-x86_64 -enable-kvm -machine q35 -m 1G -smp 2 -nographic \
+                -kernel ferrite -initrd initramfs.cpio -cpu host,+invtsc \
+                -append 'mitigations=off nokaslr audit=0 loglevel=7 debug'
+  
+          The kernel targets x86-64-v3 hardware. Exit the guest/QEMU with Ctrl-A, X.
+          This is an experimental research operating system, not intended for production.
+          EOF
+          tar -C dist -czf "dist/ferrite-${GITHUB_SHA::12}-x86_64.tar.gz" ferrite initramfs.cpio README.txt
+          cd dist
+          sha256sum ferrite-*-x86_64.tar.gz > SHA256SUMS
+
+      - name: Upload build package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ferrite-x86_64
+          path: |
+            dist/ferrite-*-x86_64.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Ferrite ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist/ferrite-*-x86_64.tar.gz
+            dist/SHA256SUMS
