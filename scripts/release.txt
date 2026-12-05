@@ -1,0 +1,16 @@
+Ferrite release package
+=======================
+
+Contents:
+
+- ferrite        Release kernel ELF (Xen PVH entry point)
+- initramfs.cpio Minimal initramfs with a static BusyBox shell as /init
+
+Run with QEMU (requires qemu-system-x86_64):
+
+  qemu-system-x86_64 -enable-kvm -machine q35 -m 64M -smp 1 \
+    -kernel ferrite -initrd initramfs.cpio -cpu host,+invtsc \
+    -nographic -append 'mitigations=off nokaslr audit=0'
+
+The kernel targets x86-64-v3 hardware. Exit the guest/QEMU with Ctrl-A, X.
+This is an experimental research operating system, not intended for production.

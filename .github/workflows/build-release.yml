@@ -39,33 +39,18 @@ jobs:
           mkdir -p dist
           kernel=target/x86_64-unknown-none/release/ferrite
           test -f "$kernel" && cp "$kernel" dist/ferrite
-          file dist/ferrite
           strip -Sds dist/ferrite ||:
           test -x dist/ferrite
+          file dist/ferrite
 
       - name: Create a bootable initramfs and release package
         run: |
           mkdir -p dist
+          cat scripts/release.txt > dist/README.txt
           bash scripts/mk-release-initramfs.sh dist/initramfs.cpio
-          cat > dist/README.txt <<'EOF'
-          Ferrite release package
-          =======================
-
-          Contents:
-            ferrite        Release kernel ELF (Xen PVH entry point)
-            initramfs.cpio Minimal initramfs with a static BusyBox shell as /init
-
-          Run with QEMU (requires qemu-system-x86_64):
-              qemu-system-x86_64 -enable-kvm -machine q35 -m 1G -smp 2 -nographic \
-                -kernel ferrite -initrd initramfs.cpio -cpu host,+invtsc \
-                -append 'mitigations=off nokaslr audit=0 loglevel=7 debug'
-  
-          The kernel targets x86-64-v3 hardware. Exit the guest/QEMU with Ctrl-A, X.
-          This is an experimental research operating system, not intended for production.
-          EOF
-          tar -C dist -czf "dist/ferrite-${GITHUB_SHA::12}-x86_64.tar.gz" ferrite initramfs.cpio README.txt
-          cd dist
-          sha256sum ferrite-*-x86_64.tar.gz > SHA256SUMS
+          tarname="dist/ferrite-${GITHUB_SHA::12}-x86_64.tar.gz"
+          tar -C dist -czf "$tarname" ferrite initramfs.cpio README.txt
+          cd dist && sha1sum ferrite-*-x86_64.tar.gz > sha1sum.txt
 
       - name: Upload build package
         uses: actions/upload-artifact@v4
@@ -73,7 +58,7 @@ jobs:
           name: ferrite-x86_64
           path: |
             dist/ferrite-*-x86_64.tar.gz
-            dist/SHA256SUMS
+            dist/sha1sum.txt
           if-no-files-found: error
           retention-days: 14
 
