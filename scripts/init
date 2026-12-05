@@ -29,9 +29,9 @@ mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
 stty -echoctl
 touch /etc/init.d/rcS
 chmod +x /etc/init.d/rcS
+printf "\nFerrite is running. BusyBox shell, command 'halt' to exit. to\n"
 exec <>/dev/console >&0 2>&1 /linuxrc
 printf "\e[?7hRun /init exec /linuxrc\n"
-printf '\nFerrite is running. Type commands at the BusyBox shell.\n'
 echo
 
 while true; do /bin/sh; sleep 1; done
