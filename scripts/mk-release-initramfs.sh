@@ -25,11 +25,15 @@ output=$(realpath -m "$1")
 mkdir -p "$(dirname "$output")"
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
+
+# Directories the system expect to have
 mkdir -p "$root"/{bin,dev,etc,proc,root,sys,tmp,usr/bin}
+mkdir -p "$root"/{sbin,var/log,etc/init.d,usr/sbin,home}
 
 # These are regular executable files, not symlinks or shebang scripts.
-install -m 0755 scripts/init "$root/init"
 install -s -m 0755 "$BUSYBOX" "$root/bin/busybox"
+install -m 0755 scripts/init "$root/init"
+ln -sf /bin/busybox "$root/linuxrc"
 ln -sf busybox "$root/bin/ash"
 ln -sf busybox "$root/bin/sh"
 chmod 1777 "$root/tmp"
