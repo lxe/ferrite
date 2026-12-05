@@ -27,8 +27,8 @@ stty -echoctl
   cat /etc/issue || printf "FERRITE "
   printf "From kernel start to "
   grep -m1 "now at" /proc/timer_list ||\
-  printf "now at $(cut -d' ' -f1 /proc/uptime) [s/100]"
-  printf " on:\n"
+  printf "now at $(cut -d' ' -f1 /proc/uptime)"
+  printf "s, on:\n"
   sed -ne "s/model name\t://p" /proc/cpuinfo | grep -n .
 } 2>/dev/null
 printf "\e[?7hRun /init exec /linuxrc\n"

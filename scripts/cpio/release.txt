@@ -24,5 +24,5 @@ Run with QEMU (requires qemu-system-x86_64):
     -nographic -display none -monitor none -serial stdio -no-reboot \
     -append 'mitigations=off nokaslr audit=0 console=ttyS0 quiet panic=-1'
 
-The kernel targets x86-64-v3 hardware. Exit with command 'reboot' or 'halt'.
+The kernel targets x86-64-v3 hardware. Exit with `CTRL-C` or 'halt'.
 This is an experimental research operating system, not intended for production.
