@@ -18,12 +18,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes busybox-static cpio lld
 
-      - name: Install the pinned Rust toolchain
-        run: |
-          rustup toolchain install nightly-2026-10-11 \
-            --component rust-src \
-            --component llvm-tools \
-            --target x86_64-unknown-none
+      - name: Set up pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-11
+          components: rust-src, llvm-tools
+          targets: x86_64-unknown-none
 
       - name: Cache Rust dependencies and build outputs
         uses: Swatinem/rust-cache@v2
@@ -31,16 +31,22 @@ jobs:
           workspaces: . -> target
           cache-on-failure: true
 
-      - name: Build debug and release kernels
+      - name: Build release kernel
+        run: cargo build --release
+
+      - name: Verify and release kernel
         run: |
-          cargo build
-          cargo build --release
+          mkdir -p dist
+          kernel=target/x86_64-unknown-none/release/ferrite
+          test -f "$kernel" && cp "$kernel" dist/ferrite
+          file dist/ferrite
+          strip -Sds dist/ferrite ||:
+          test -x dist/ferrite
 
       - name: Create a bootable initramfs and release package
         run: |
           mkdir -p dist
           bash scripts/mk-release-initramfs.sh dist/initramfs.cpio
-          cp target/x86_64-unknown-none/release/ferrite dist/ferrite
           cat > dist/README.txt <<'EOF'
           Ferrite release package
           =======================
