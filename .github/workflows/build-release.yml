@@ -1,0 +1,73 @@
+name: Build and package Ferrite
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes busybox-static cpio lld
+
+      - name: Set up pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-11
+          components: rust-src, llvm-tools
+          targets: x86_64-unknown-none
+
+      - name: Cache Rust dependencies and build outputs
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          cache-on-failure: true
+
+      - name: Build release kernel
+        run: cargo build --release
+
+      - name: Verify and release kernel
+        run: |
+          mkdir -p dist
+          kernel=target/x86_64-unknown-none/release/ferrite
+          test -f "$kernel" && cp "$kernel" dist/ferrite
+          strip -Sds dist/ferrite ||:
+          test -x dist/ferrite
+          file dist/ferrite
+
+      - name: Create a bootable initramfs and release package
+        run: |
+          mkdir -p dist
+          cat scripts/cpio/release.txt > dist/README.txt
+          bash scripts/cpio/mk-release-initramfs.sh dist/initramfs.cpio
+          tarname="dist/ferrite-${GITHUB_SHA::12}-x86_64.tar.gz"
+          tar -C dist -czf "$tarname" ferrite initramfs.cpio README.txt
+          cd dist && sha1sum ferrite-*-x86_64.tar.gz > sha1sum.txt
+
+      - name: Upload build package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ferrite-x86_64
+          path: |
+            dist/ferrite-*-x86_64.tar.gz
+            dist/sha1sum.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          name: Ferrite ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist/ferrite-*-x86_64.tar.gz
+            dist/SHA256SUMS
