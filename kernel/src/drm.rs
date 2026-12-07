@@ -81,6 +81,8 @@ pub trait DmaBufOps: Send + Sync + Any {
     fn get_page(&self, _idx: u64) -> KResult<usize> { Err(ENODEV) }
     fn mmio_page(&self, _idx: u64) -> Option<(u64, bool)> { None }
     fn page_cache(&self, _idx: u64) -> u64 { 0 }
+    fn get_fence(&self) -> Option<Arc<crate::drm_sync::DrmFence>> { None }
+    fn set_fence(&self, _fence: Arc<crate::drm_sync::DrmFence>) {}
     fn as_any(&self) -> &dyn Any;
     fn as_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
 }
@@ -106,13 +108,44 @@ impl Inode for SharedDmaBuf {
     fn get_page(&self, idx: u64) -> KResult<usize> { self.ops.get_page(idx) }
     fn mmio_page(&self, idx: u64) -> Option<(u64, bool)> { self.ops.mmio_page(idx) }
     fn page_cache(&self, idx: u64) -> u64 { self.ops.page_cache(idx) }
-    fn ioctl(&self, _f: &File, cmd: u32, _arg: u64) -> KResult<i64> {
-        // DMA_BUF_IOCTL_SYNC (0x40086200): x86-64 PCIe is cache-coherent; flush WC store buffer.
-        if cmd == 0x4008_6200 {
-            unsafe { core::arch::asm!("sfence") };
-            return Ok(0);
+    fn ioctl(&self, _f: &File, cmd: u32, arg: u64) -> KResult<i64> {
+        const DMA_BUF_IOCTL_SYNC: u32 = 0x4008_6200;
+        const DMA_BUF_SET_NAME_A: u32 = 0x4004_6201;
+        const DMA_BUF_SET_NAME_B: u32 = 0x4008_6201;
+        const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: u32 = 0xc008_6202;
+        const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: u32 = 0x4008_6203;
+        match cmd {
+            DMA_BUF_IOCTL_SYNC => {
+                // x86-64 PCIe is cache-coherent; flush WC store buffer.
+                unsafe { core::arch::asm!("sfence") };
+                Ok(0)
+            }
+            DMA_BUF_SET_NAME_A | DMA_BUF_SET_NAME_B => Ok(0),
+            DMA_BUF_IOCTL_EXPORT_SYNC_FILE => {
+                // struct dma_buf_export_sync_file { u32 flags; s32 fd; }
+                let mut b = [0u8; 8];
+                uaccess::copy_from_user(&mut b, arg)?;
+                let flags = u32::from_ne_bytes(b[0..4].try_into().unwrap());
+                if (flags & 3) == 0 || (flags & !3) != 0 { return Err(EINVAL) }
+                let fence = self.ops.get_fence().unwrap_or_else(|| crate::drm_sync::DrmFence::new(true));
+                let fd = crate::drm_sync::SyncFile::create_fd(fence, true)?;
+                b[4..8].copy_from_slice(&fd.to_ne_bytes());
+                uaccess::copy_to_user(arg, &b)?;
+                Ok(0)
+            }
+            DMA_BUF_IOCTL_IMPORT_SYNC_FILE => {
+                // struct dma_buf_import_sync_file { u32 flags; s32 fd; }
+                let mut b = [0u8; 8];
+                uaccess::copy_from_user(&mut b, arg)?;
+                let flags = u32::from_ne_bytes(b[0..4].try_into().unwrap());
+                let fd = i32::from_ne_bytes(b[4..8].try_into().unwrap());
+                if (flags & 3) == 0 || (flags & !3) != 0 { return Err(EINVAL) }
+                let fence = crate::drm_sync::SyncFile::from_fd(fd)?;
+                self.ops.set_fence(fence);
+                Ok(0)
+            }
+            _ => Err(ENOTTY),
         }
-        Err(ENOTTY)
     }
     fn as_any(&self) -> &dyn Any { self }
 }

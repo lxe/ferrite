@@ -350,6 +350,8 @@ impl DmaBufOps for NvGem {
         Ok(pfn)
     }
     fn page_cache(&self, _idx: u64) -> u64 { PWT }
+    fn get_fence(&self) -> Option<Arc<DrmFence>> { self.resv_fence.lock().clone() }
+    fn set_fence(&self, fence: Arc<DrmFence>) { *self.resv_fence.lock() = Some(fence); }
     fn as_any(&self) -> &dyn Any { self }
     fn as_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> { self }
 }
@@ -1348,7 +1350,7 @@ impl NvDrmFile {
                 p32(b, 60, if connected { 1 } else { 2 });
                 let (mm_w, mm_h) = modes.first().map(|m| (m.width_mm, m.height_mm)).unwrap_or((0, 0));
                 p32(b, 64, mm_w); p32(b, 68, mm_h);
-                p32(b, 72, 1);
+                p32(b, 72, 0); // DRM_MODE_SUBPIXEL_UNKNOWN (matches Linux nvidia-drm; avoids RGB LCD fringing under fractional scale)
             }
             0xAA => { // GETPROPERTY
                 let p = PROPS.iter().find(|p| p.id == g32(b, 16)).ok_or(ENOENT)?;

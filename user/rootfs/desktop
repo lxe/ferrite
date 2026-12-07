@@ -11,6 +11,9 @@ export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=sway
 export LIBSEAT_BACKEND=noop
 export FREETYPE_PROPERTIES="truetype:interpreter-version=40"
+export FC_RGBA=none
+export CAIRO_ANTIALIAS=gray
+export XFT_RGBA=none
 mkdir -p -m 700 "$XDG_RUNTIME_DIR"
 
 SWAY_LOG="$XDG_RUNTIME_DIR/sway.log"
@@ -30,9 +33,9 @@ if [ -e /dev/nvidia0 ] && [ -e /dev/dri/renderD128 ] && [ "${WLR_RENDERER:-}" !=
   export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json
   SCALE="${FERRITE_SCALE:-1.333333}"
   if [ -n "${FERRITE_MODE:-}" ]; then
-    printf 'output * mode %s scale %s\n' "$FERRITE_MODE" "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
+    printf 'output * mode %s scale %s subpixel none\n' "$FERRITE_MODE" "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
   else
-    printf 'output * scale %s\n' "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
+    printf 'output * scale %s subpixel none\n' "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
   fi
   rm -f "$XDG_RUNTIME_DIR/wayland-"* 2>/dev/null || true
   sway -d --unsupported-gpu "$@" 2>"$SWAY_LOG" &
@@ -94,7 +97,7 @@ else
   fi
   HZ=${FERRITE_HZ:-120}
   MODE=${FERRITE_MODE:-${W}x${H}@${HZ}Hz}
-  printf 'output * mode %s scale %s\n' "$MODE" "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
+  printf 'output * mode %s scale %s subpixel none\n' "$MODE" "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
   export WLR_BACKENDS=drm WLR_DRM_DEVICES=/dev/dri/card0 WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1
   exec sway "$@" 2>"$SWAY_LOG"
 fi

@@ -22,6 +22,7 @@ use crate::{
 /// A fence that can transition once from unsignaled -> signaled and wake waiters.
 pub struct DrmFence {
     signaled: AtomicBool,
+    signaled_ns: AtomicU64,
     wq: WaitQueue,
     callbacks: SpinLock<Vec<alloc::boxed::Box<dyn FnOnce() + Send>>>,
 }
@@ -30,6 +31,7 @@ impl DrmFence {
     pub fn new(signaled: bool) -> Arc<Self> {
         Arc::new(Self {
             signaled: AtomicBool::new(signaled),
+            signaled_ns: AtomicU64::new(if signaled { crate::time::now() } else { 0 }),
             wq: WaitQueue::new(),
             callbacks: SpinLock::new(Vec::new()),
         })
@@ -38,8 +40,13 @@ impl DrmFence {
     pub fn is_signaled(&self) -> bool {
         self.signaled.load(Ordering::Acquire)
     }
+    #[inline]
+    pub fn timestamp_ns(&self) -> u64 {
+        self.signaled_ns.load(Ordering::Acquire)
+    }
     pub fn signal(&self) {
         if !self.signaled.swap(true, Ordering::AcqRel) {
+            self.signaled_ns.store(crate::time::now(), Ordering::Release);
             let cbs = core::mem::take(&mut *self.callbacks.lock());
             for cb in cbs { cb(); }
             self.wq.wake_all();
@@ -95,7 +102,9 @@ impl Inode for SyncFile {
     fn ioctl(&self, _f: &File, cmd: u32, arg: u64) -> KResult<i64> {
         const SYNC_IOC_MERGE: u32 = 0xc030_3e03;
         const SYNC_IOC_FILE_INFO: u32 = 0xc038_3e04;
+        const SYNC_IOC_SET_DEADLINE: u32 = 0x4010_3e05;
         match cmd {
+            SYNC_IOC_SET_DEADLINE => Ok(0),
             SYNC_IOC_MERGE => {
                 // struct sync_merge_data { char name[32]; s32 fd2; s32 fence; u32 flags; u32 pad; }
                 let mut b = [0u8; 48];
@@ -131,10 +140,13 @@ impl Inode for SyncFile {
                 b[40..44].copy_from_slice(&1u32.to_ne_bytes());
                 let ptr = u64::from_ne_bytes(b[48..56].try_into().unwrap());
                 if num_fences >= 1 && ptr != 0 {
-                    let mut fi = [0u8; 88];
+                    // struct sync_fence_info (linux/sync_file.h): 32+32+4+4+8 = 80 bytes!
+                    let mut fi = [0u8; 80];
                     fi[0..7].copy_from_slice(b"nvidia\0");
                     fi[32..39].copy_from_slice(b"nvidia\0");
                     fi[64..68].copy_from_slice(&status.to_ne_bytes());
+                    let ts = if status > 0 { self.fence.timestamp_ns().max(1) } else { 0 };
+                    fi[72..80].copy_from_slice(&ts.to_ne_bytes());
                     uaccess::copy_to_user(ptr, &fi)?;
                 }
                 uaccess::copy_to_user(arg, &b)?;
