@@ -373,6 +373,25 @@ fn flush_resolv_sync() {
     }
 }
 
+/// Snapshot of active network interface state for `NETLINK_ROUTE` (`RTM_GETLINK`,
+/// `RTM_GETADDR`, `RTM_GETROUTE`): `(eth0_mac, eth0_ipv4_cidr, default_ipv4_gw)`.
+pub fn interface_snapshot() -> (Option<[u8; 6]>, Option<([u8; 4], u8)>, Option<[u8; 4]>) {
+    let g = NET.lock();
+    let Some(n) = g.as_ref() else { return (None, None, None) };
+    let mac = n.dev.0.map(|d| d.mac());
+    let mut ipv4 = None;
+    for cidr in n.iface.ip_addrs() {
+        let IpAddress::Ipv4(a) = cidr.address() else { continue };
+        let o = a.octets();
+        if o[0] != 127 {
+            ipv4 = Some((o, cidr.prefix_len()));
+            break;
+        }
+    }
+    let gw = if ipv4.is_some() { PNP.lock().server.map(|a| a.octets()) } else { None };
+    (mac, ipv4, gw)
+}
+
 /// Called by NIC drivers (e.g. Intel `igc`) when link transitions UP: if DHCP
 /// is active and still unconfigured, reset the DHCP backoff timer and kick
 /// `DISCOVER` immediately.

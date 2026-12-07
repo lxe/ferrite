@@ -1175,11 +1175,13 @@ impl Mm {
                     while a < next_2m {
                         let i = ((a >> 12) & 511) as usize;
                         let atom = unsafe { &*(pt.as_ptr().add(i) as *const AtomicU64) };
-                        if atom.load(Ordering::Relaxed) & P != 0 {
+                        if atom.load(Ordering::Relaxed) & (P | SW_PROTNONE) != 0 {
                             let old = atom.swap(0, Ordering::AcqRel);
-                            if old & P != 0 {
-                                gather.push(((old & ADDR_MASK) >> 12) as usize);
-                                if flushed < TLB_SINGLE_PAGE_CEILING { unsafe { cpu::invlpg(a) }; }
+                            if old & (P | SW_PROTNONE) != 0 {
+                                if old & SW_MMIO == 0 {
+                                    gather.push(((old & ADDR_MASK) >> 12) as usize);
+                                }
+                                if old & P != 0 && flushed < TLB_SINGLE_PAGE_CEILING { unsafe { cpu::invlpg(a) }; }
                                 flushed += 1;
                             }
                         }
@@ -1226,10 +1228,12 @@ impl Mm {
                     while a < next_2m {
                         let i = ((a >> 12) & 511) as usize;
                         let e = pt[i];
-                        if e & P != 0 {
+                        if e & (P | SW_PROTNONE) != 0 {
                             pt[i] = 0;
-                            gather.push(((e & ADDR_MASK) >> 12) as usize);
-                            if flushed < TLB_SINGLE_PAGE_CEILING { unsafe { cpu::invlpg(a) }; }
+                            if e & SW_MMIO == 0 {
+                                gather.push(((e & ADDR_MASK) >> 12) as usize);
+                            }
+                            if e & P != 0 && flushed < TLB_SINGLE_PAGE_CEILING { unsafe { cpu::invlpg(a) }; }
                             flushed += 1;
                         }
                         a += 4096;

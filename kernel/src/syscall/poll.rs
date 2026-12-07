@@ -312,7 +312,7 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, ev: u64) -> R {
                     seen,
                     in_ready: true,
                 });
-                if !was_ready { st.ready.push_back(fd); }
+                if !was_ready && !st.ready.contains(&fd) { st.ready.push_back(fd); }
                 if target.inode.wait_queue().is_none() && !st.always_poll.contains(&fd) {
                     st.always_poll.push(fd);
                 }
@@ -327,6 +327,7 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, ev: u64) -> R {
             let removed = {
                 let mut st = ep.inner.lock();
                 st.always_poll.retain(|&x| x != fd);
+                st.ready.retain(|&x| x != fd);
                 st.items.remove(&fd)
             };
             let old = removed.ok_or(ENOENT)?;
@@ -401,42 +402,42 @@ fn epoll_collect_into(ep: &Epoll, max: usize, out: &mut [(u32, u64)]) -> usize {
     }
 
     // Phase 2: poll each candidate WITHOUT holding `ep.inner.lock()`.
-    // Action tags: 0 = re-arm ready (level-triggered or unpolled overflow),
-    //              1 = disable (EPOLLONESHOT), 2 = update ET `seen` generation.
-    type Update = (i32, u8, u64);
-    let mut upd_stack = [(0i32, 0u8, 0u64); 64];
-    let mut nupd = 0usize;
-    let mut upd_heap: Vec<Update> = Vec::new();
-    let mut push_upd = |u: Update| {
-        if nupd < upd_stack.len() {
-            upd_stack[nupd] = u;
-            nupd += 1;
-        } else {
-            upd_heap.push(u);
-        }
+    // Store poll results without writing to `out` yet; Phase 3 commits to `out`
+    // only for items that are still live (not deleted/modified concurrently) and
+    // deduplicates per-fd so `epoll_wait` never returns the same fd twice in one batch.
+    type Polled = (i32, Arc<File>, u32, u64, u32, u64); // (fd, file, events, data, ready_mask, new_seen)
+    let mut polled_stack: [Option<Polled>; 64] = [const { None }; 64];
+    let mut npolled = 0usize;
+    let mut polled_heap: Vec<Polled> = Vec::new();
+    let mut requeue_stack = [0i32; 64];
+    let mut nreq = 0usize;
+    let mut requeue_heap: Vec<i32> = Vec::new();
+    let mut push_requeue = |fd: i32| {
+        if nreq < requeue_stack.len() { requeue_stack[nreq] = fd; nreq += 1; } else { requeue_heap.push(fd); }
     };
 
-    let mut n = 0usize;
+    let mut ready_count = 0usize;
     let mut process = |cand: Cand| {
         let (fd, f, events, data, seen) = cand;
-        if n >= limit {
-            // Re-queue unpolled candidates for the next epoll_wait.
-            push_upd((fd, 0, 0));
+        if ready_count >= limit {
+            push_requeue(fd);
             return;
         }
         let r = f.inode.poll(&f) & events;
         if r == 0 { return }
+        let mut new_seen = seen;
         if events & EPOLLET != 0 {
             let g = f.inode.wait_queue().map(|w| w.generation()).unwrap_or(seen.wrapping_add(1));
             if g == seen { return }
-            push_upd((fd, 2, g));
+            new_seen = g;
         }
-        out[n] = (r, data);
-        n += 1;
-        if events & EPOLLONESHOT != 0 {
-            push_upd((fd, 1, 0));
-        } else if events & EPOLLET == 0 {
-            push_upd((fd, 0, 0));
+        ready_count += 1;
+        let item = (fd, f, events, data, r, new_seen);
+        if npolled < polled_stack.len() {
+            polled_stack[npolled] = Some(item);
+            npolled += 1;
+        } else {
+            polled_heap.push(item);
         }
     };
     for slot in &mut cand_stack[..ncand] {
@@ -446,25 +447,60 @@ fn epoll_collect_into(ep: &Epoll, max: usize, out: &mut [(u32, u64)]) -> usize {
         process(c);
     }
 
-    // Phase 3: apply state updates and re-arm level-triggered / overflow items.
-    if nupd > 0 || !upd_heap.is_empty() {
+    // Phase 3: under `ep.inner.lock()`, commit only still-live entries to `out`
+    // and re-arm level-triggered / overflow items without duplicates.
+    let mut n = 0usize;
+    if npolled > 0 || !polled_heap.is_empty() || nreq > 0 || !requeue_heap.is_empty() {
         let mut st = ep.inner.lock();
-        let mut apply = |(fd, kind, val): Update| {
-            let Some(it) = st.items.get_mut(&fd) else { return };
-            match kind {
-                0 => {
+        let mut commit = |(fd, f, events, data, r, new_seen): Polled| {
+            if n >= limit {
+                if let Some(it) = st.items.get_mut(&fd) {
                     if !it.disabled && !it.in_ready {
                         it.in_ready = true;
                         st.ready.push_back(fd);
                     }
                 }
-                1 => { it.disabled = true; }
-                2 => { it.seen = val; }
-                _ => {}
+                return;
+            }
+            let Some(it) = st.items.get_mut(&fd) else { return };
+            if it.disabled || it.data != data { return }
+            let Some(cur_f) = it.file.upgrade() else {
+                st.items.remove(&fd);
+                return;
+            };
+            if !Arc::ptr_eq(&cur_f, &f) { return }
+            if events & EPOLLET != 0 {
+                it.seen = new_seen;
+            }
+            out[n] = (r, it.data);
+            n += 1;
+            if it.events & EPOLLONESHOT != 0 {
+                it.disabled = true;
+            } else if it.events & EPOLLET == 0 && !it.in_ready {
+                it.in_ready = true;
+                st.ready.push_back(fd);
             }
         };
-        for &u in &upd_stack[..nupd] { apply(u); }
-        for u in upd_heap { apply(u); }
+        for slot in &mut polled_stack[..npolled] {
+            if let Some(p) = slot.take() { commit(p); }
+        }
+        for p in polled_heap { commit(p); }
+        for &fd in &requeue_stack[..nreq] {
+            if let Some(it) = st.items.get_mut(&fd) {
+                if !it.disabled && !it.in_ready {
+                    it.in_ready = true;
+                    st.ready.push_back(fd);
+                }
+            }
+        }
+        for fd in requeue_heap {
+            if let Some(it) = st.items.get_mut(&fd) {
+                if !it.disabled && !it.in_ready {
+                    it.in_ready = true;
+                    st.ready.push_back(fd);
+                }
+            }
+        }
     }
     n
 }

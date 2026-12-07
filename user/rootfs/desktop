@@ -43,6 +43,8 @@ if [ -e /dev/nvidia0 ] && [ -e /dev/dri/renderD128 ] && [ "${WLR_RENDERER:-}" !=
   export __GLX_VENDOR_LIBRARY_NAME=nvidia
   export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json
   export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json
+  export LIBVA_DRIVER_NAME=nvidia
+  export NVD_BACKEND=direct
   SCALE="${FERRITE_SCALE:-1.3333334}"
   if [ -n "${FERRITE_MODE:-}" ]; then
     printf 'output * mode %s scale %s subpixel none\n' "$FERRITE_MODE" "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
