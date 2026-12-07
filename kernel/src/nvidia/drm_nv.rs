@@ -2099,12 +2099,26 @@ pub fn init() {
                 midx += 1;
                 if midx >= 4096 { break }
             }
-            // Sort like Linux drm_mode_sort: PREFERRED first, then largest pixel area, then highest refresh rate
+            // Sort by native pixel area descending first so DisplayID 2.0 modes >4095px wide
+            // (e.g. 7680x2160@120Hz) are not overshadowed by legacy EDID 1.4 half-res DTDs
+            // (e.g. 3840x1080@60Hz). At equal max resolution, prefer crisp <=120Hz over >120Hz
+            // (avoids 240Hz overdrive ghosting), then highest refresh rate.
             modes.sort_by(|a, b| {
-                b.preferred.cmp(&a.preferred)
-                    .then_with(|| ((b.w as u64) * (b.h as u64)).cmp(&((a.w as u64) * (a.h as u64))))
+                ((b.w as u64) * (b.h as u64)).cmp(&((a.w as u64) * (a.h as u64)))
+                    .then_with(|| (b.hz <= 125).cmp(&(a.hz <= 125)))
                     .then_with(|| b.hz.cmp(&a.hz))
+                    .then_with(|| b.preferred.cmp(&a.preferred))
             });
+            // Mark the top native mode as DRM_MODE_TYPE_PREFERRED (1 << 3) so compositors
+            // (Sway/wlroots) default straight to native resolution instead of legacy half-res DTDs.
+            if !modes.is_empty() {
+                for (idx, m) in modes.iter_mut().enumerate() {
+                    let is_top = idx == 0;
+                    m.preferred = is_top;
+                    let ty = (1u32 << 6) | if is_top { 1 << 3 } else { 0 };
+                    p32(&mut m.drm_mode, 32, ty);
+                }
+            }
             if let Some(m0) = modes.first() {
                 crate::println!("nvidia-drm: {}: dpy {:#x} CONNECTED ({} modes, top {}x{}@{}Hz pref={})", bdf, dpy, modes.len(), m0.w, m0.h, m0.hz, m0.preferred);
             }

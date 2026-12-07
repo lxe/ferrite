@@ -134,7 +134,9 @@ fn irq() {
 /// `virtio_net.guest_tso=0` on the command line turns off receive-side
 /// segment merging, so the stack sees MTU-sized frames as from a real NIC.
 pub fn probe(cmdline: &str) {
-    let Some(pci) = crate::pci::devices().iter().find(|d| d.vendor == 0x1af4 && d.device == 0x1041).cloned() else { return };
+    // Match both modern-only (0x1041) and transitional (0x1000) VirtIO-net PCI devices
+    // that expose modern VirtIO 1.0 PCI capabilities (`Transport::new` verifies caps).
+    let Some(pci) = crate::pci::devices().iter().find(|d| d.vendor == 0x1af4 && (d.device == 0x1041 || d.device == 0x1000)).cloned() else { return };
     let Some(t) = Transport::new(pci.clone()) else { crate::println!("virtio-net: no modern interface"); return };
     let mut want = F_VERSION_1 | F_MAC | F_STATUS | F_CSUM | F_GUEST_CSUM | F_HOST_TSO4 | F_GUEST_TSO4 | F_HOST_TSO6 | F_GUEST_TSO6;
     if cmdline.split(' ').any(|a| a == "virtio_net.guest_tso=0") { want &= !(F_GUEST_TSO4 | F_GUEST_TSO6) }
