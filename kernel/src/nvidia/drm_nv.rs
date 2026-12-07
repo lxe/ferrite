@@ -403,6 +403,8 @@ struct NvConnector {
     head_mask: u32,
     connected: bool,
     edid_blob_id: u32,
+    width_mm: u32,
+    height_mm: u32,
     modes: Vec<NvMode>,
     crtc_id: u32,
     dpms: u64,
@@ -416,7 +418,8 @@ struct NvCrtc {
     mode_blob_id: u32,
     cur_mode: Option<NvMode>,
     fb_id: u32,
-    pending_flips: VecDeque<(Weak<EventQ>, u64)>,
+    /// Pending hardware flip completions: `(event_queue, user_data, submitted_ns)`.
+    pending_flips: VecDeque<(Weak<EventQ>, u64, u64)>,
 }
 
 struct NvPlane {
@@ -666,7 +669,7 @@ extern "C" fn nvkms_event_callback(event: *const u8) {
                 .find(|c| c.head == head)
                 .and_then(|c| c.pending_flips.pop_front().map(|p| (c.id, p)))
         };
-        if let Some((crtc_id, (q_weak, user_data))) = completed {
+        if let Some((crtc_id, (q_weak, user_data, _ts))) = completed {
             if let Some(q) = q_weak.upgrade() {
                 push_flip_event(&q, crtc_id, user_data);
             }
@@ -1166,9 +1169,10 @@ impl NvDrmFile {
         let use_hw_event = !test_only && want_event.is_some() && hw_flip_event;
         if use_hw_event {
             if let Some(ud) = want_event {
+                let now = crate::time::now();
                 let mut k = d.kms.lock();
                 if let Some(c) = k.crtcs.iter_mut().find(|c| c.head == head) {
-                    c.pending_flips.push_back((Arc::downgrade(&self.ev), ud));
+                    c.pending_flips.push_back((Arc::downgrade(&self.ev), ud, now));
                 }
             }
         }
@@ -1324,11 +1328,11 @@ impl NvDrmFile {
             }
             0xA7 => { // GETCONNECTOR
                 let cid = g32(b, 48);
-                let (enc, active_enc, modes, props, conn_type, conn_type_id, connected) = {
+                let (enc, active_enc, modes, props, conn_type, conn_type_id, connected, mm_w, mm_h) = {
                     let k = d.kms.lock();
                     let c = k.connectors.iter().find(|c| c.id == cid).ok_or(ENOENT)?;
                     let active_enc = if c.crtc_id != 0 { c.encoder_id } else { 0 };
-                    (c.encoder_id, active_enc, c.modes.clone(), Self::obj_props_locked(&k, cid)?, c.conn_type, c.conn_type_id, c.connected)
+                    (c.encoder_id, active_enc, c.modes.clone(), Self::obj_props_locked(&k, cid)?, c.conn_type, c.conn_type_id, c.connected, c.width_mm, c.height_mm)
                 };
                 put_ids(b, 0, 40, &[enc])?;
                 if g32(b, 32) as usize >= modes.len() && !modes.is_empty() {
@@ -1348,7 +1352,6 @@ impl NvDrmFile {
                 p32(b, 52, conn_type);
                 p32(b, 56, conn_type_id);
                 p32(b, 60, if connected { 1 } else { 2 });
-                let (mm_w, mm_h) = modes.first().map(|m| (m.width_mm, m.height_mm)).unwrap_or((0, 0));
                 p32(b, 64, mm_w); p32(b, 68, mm_h);
                 p32(b, 72, 0); // DRM_MODE_SUBPIXEL_UNKNOWN (matches Linux nvidia-drm; avoids RGB LCD fringing under fractional scale)
             }
@@ -1644,12 +1647,31 @@ impl NvDrmFile {
                     return Err(EINVAL);
                 }
                 if !test_only && nonblock {
-                    let k = d.kms.lock();
-                    for &head in &touched_heads {
-                        if let Some(cr) = k.crtcs.iter().find(|c| c.head == head) {
-                            if !cr.pending_flips.is_empty() { return Err(EBUSY) }
+                    let now = crate::time::now();
+                    let mut timed_out: Vec<(u32, Weak<EventQ>, u64)> = Vec::new();
+                    let mut busy = false;
+                    {
+                        let mut k = d.kms.lock();
+                        for &head in &touched_heads {
+                            if let Some(cr) = k.crtcs.iter_mut().find(|c| c.head == head) {
+                                while let Some((_, _, ts)) = cr.pending_flips.front() {
+                                    if now.saturating_sub(*ts) > 3_000_000_000 {
+                                        if let Some((q, ud, _)) = cr.pending_flips.pop_front() {
+                                            timed_out.push((cr.id, q, ud));
+                                        }
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                if !cr.pending_flips.is_empty() { busy = true; }
+                            }
                         }
                     }
+                    for (cid, q_weak, ud) in timed_out {
+                        crate::println!("nvidia-drm: flip event timeout on crtc {}, synthesizing completion", cid);
+                        if let Some(q) = q_weak.upgrade() { push_flip_event(&q, cid, ud); }
+                    }
+                    if busy { return Err(EBUSY) }
                 }
                 for &head in &touched_heads {
                     let cr = prop_crtcs.iter().find(|c| c.head == head).ok_or(ENOENT)?;
@@ -2077,13 +2099,19 @@ pub fn init() {
         p32(&mut dyn_p, NVKMS_DYN_DPY_HANDLE, dpy);
         let connected = get_dyn(p_dev, dyn_p.as_mut_ptr()) != 0 && g32(&dyn_p, NVKMS_DYN_DPY_CONNECTED) != 0;
         let mut edid_blob_id = 0u32;
+        let mut edid_mm = (0u32, 0u32);
         let mut modes = Vec::new();
         if connected {
             let edid_len = u16::from_ne_bytes([dyn_p[NVKMS_DYN_DPY_EDID_SIZE], dyn_p[NVKMS_DYN_DPY_EDID_SIZE + 1]]) as usize;
             if edid_len > 0 && edid_len <= 2048 {
+                let edid_bytes = &dyn_p[NVKMS_DYN_DPY_EDID_BUF..NVKMS_DYN_DPY_EDID_BUF + edid_len];
+                if edid_len >= 23 && edid_bytes[21] > 0 && edid_bytes[22] > 0 {
+                    // Standard EDID 1.3/1.4 Basic Display Parameters: max H/V image size in cm -> mm.
+                    edid_mm = (edid_bytes[21] as u32 * 10, edid_bytes[22] as u32 * 10);
+                }
                 next_id += 1;
                 edid_blob_id = next_id;
-                blobs.insert(edid_blob_id, dyn_p[NVKMS_DYN_DPY_EDID_BUF..NVKMS_DYN_DPY_EDID_BUF + edid_len].to_vec());
+                blobs.insert(edid_blob_id, edid_bytes.to_vec());
             }
             // Enumerate all candidate modes without an arbitrary 128-entry cap (mirrors nvidia-drm-connector.c)
             let mut midx = 0u32;
@@ -2119,9 +2147,33 @@ pub fn init() {
                     p32(&mut m.drm_mode, 32, ty);
                 }
             }
+            let (width_mm, height_mm) = modes.iter()
+                .find(|m| m.width_mm > 0 && m.height_mm > 0)
+                .map(|m| (m.width_mm, m.height_mm))
+                .unwrap_or(edid_mm);
             if let Some(m0) = modes.first() {
-                crate::println!("nvidia-drm: {}: dpy {:#x} CONNECTED ({} modes, top {}x{}@{}Hz pref={})", bdf, dpy, modes.len(), m0.w, m0.h, m0.hz, m0.preferred);
+                crate::println!("nvidia-drm: {}: dpy {:#x} CONNECTED ({} modes, top {}x{}@{}Hz pref={} phys={}x{}mm)", bdf, dpy, modes.len(), m0.w, m0.h, m0.hz, m0.preferred, width_mm, height_mm);
             }
+            next_id += 1;
+            let enc_id = next_id;
+            next_id += 1;
+            let conn_id = next_id;
+            connectors.push(NvConnector {
+                id: conn_id,
+                encoder_id: enc_id,
+                dpy_handle: dpy,
+                conn_type: drm_conn_type,
+                conn_type_id: type_id,
+                head_mask,
+                connected,
+                edid_blob_id,
+                width_mm,
+                height_mm,
+                modes,
+                crtc_id: 0,
+                dpms: 0,
+            });
+            continue;
         }
         next_id += 1;
         let enc_id = next_id;
@@ -2136,6 +2188,8 @@ pub fn init() {
             head_mask,
             connected,
             edid_blob_id,
+            width_mm: 0,
+            height_mm: 0,
             modes,
             crtc_id: 0,
             dpms: 0,

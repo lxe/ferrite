@@ -214,12 +214,34 @@ impl Inode for Epoll {
     fn stat(&self) -> Stat { Stat { dev: 11, ino: self.ino, mode: 0o600, nlink: 1, ..Default::default() } }
     fn seekable(&self) -> bool { false }
     fn poll(&self, _f: &File) -> u32 {
-        let st = self.inner.lock();
-        for &fd in st.ready.iter().chain(st.always_poll.iter()) {
-            if let Some(it) = st.items.get(&fd) {
-                if it.disabled { continue }
-                if let Some(f) = it.file.upgrade() { if f.inode.poll(&f) & it.events != 0 { return POLLIN } }
+        // Snapshot candidate files under `inner`, then drop the lock before calling
+        // `inode.poll()` to avoid AB-BA deadlocks with `WaitQueue::wake_all -> Epoll::notify_ready`.
+        let mut stack: [Option<(Arc<File>, u32)>; 32] = [const { None }; 32];
+        let mut nstack = 0usize;
+        let mut heap: Vec<(Arc<File>, u32)> = Vec::new();
+        {
+            let st = self.inner.lock();
+            for &fd in st.ready.iter().chain(st.always_poll.iter()) {
+                if let Some(it) = st.items.get(&fd) {
+                    if it.disabled { continue }
+                    if let Some(f) = it.file.upgrade() {
+                        if nstack < stack.len() {
+                            stack[nstack] = Some((f, it.events));
+                            nstack += 1;
+                        } else {
+                            heap.push((f, it.events));
+                        }
+                    }
+                }
             }
+        }
+        for slot in &mut stack[..nstack] {
+            if let Some((f, ev)) = slot.take() {
+                if f.inode.poll(&f) & ev != 0 { return POLLIN }
+            }
+        }
+        for (f, ev) in heap {
+            if f.inode.poll(&f) & ev != 0 { return POLLIN }
         }
         0
     }
@@ -329,57 +351,121 @@ pub fn sys_epoll_pwait2(epfd: i32, evs: u64, max: i32, tmo: u64, mask: u64) -> R
 fn epoll_collect_into(ep: &Epoll, max: usize, out: &mut [(u32, u64)]) -> usize {
     const EPOLLONESHOT: u32 = 1 << 30;
     let limit = max.min(out.len());
+    // Phase 1: pop ready candidates under `ep.inner.lock()` and clear `in_ready`.
+    // Any concurrent `notify_ready(fd)` while we poll without the lock will see
+    // `!in_ready` and re-queue `fd`, so no wakeup can be lost and we never hold
+    // `ep.inner` across `f.inode.poll(&f)` (preventing AB-BA deadlocks with
+    // `NET.lock()`, pipe/socket locks, etc.).
+    type Cand = (i32, Arc<File>, u32, u64, u64);
+    let mut cand_stack: [Option<Cand>; 64] = [const { None }; 64];
+    let mut ncand = 0usize;
+    let mut cand_heap: Vec<Cand> = Vec::new();
+    {
+        let mut st = ep.inner.lock();
+        if !st.always_poll.is_empty() {
+            let mut i = 0;
+            while i < st.always_poll.len() {
+                let fd = st.always_poll[i];
+                let keep = if let Some(it) = st.items.get_mut(&fd) {
+                    if it.file.strong_count() == 0 {
+                        false
+                    } else {
+                        if !it.in_ready { it.in_ready = true; st.ready.push_back(fd); }
+                        true
+                    }
+                } else { false };
+                if keep { i += 1; } else { st.always_poll.swap_remove(i); st.items.remove(&fd); }
+            }
+        }
+        let to_scan = st.ready.len();
+        for _ in 0..to_scan {
+            let Some(fd) = st.ready.pop_front() else { break };
+            let Some(it) = st.items.get_mut(&fd) else { continue };
+            it.in_ready = false;
+            let Some(f) = it.file.upgrade() else {
+                st.items.remove(&fd);
+                continue;
+            };
+            if it.disabled { continue }
+            let item = (fd, f, it.events, it.data, it.seen);
+            if ncand < cand_stack.len() {
+                cand_stack[ncand] = Some(item);
+                ncand += 1;
+            } else {
+                cand_heap.push(item);
+            }
+        }
+    }
+    if ncand == 0 && cand_heap.is_empty() {
+        return 0;
+    }
+
+    // Phase 2: poll each candidate WITHOUT holding `ep.inner.lock()`.
+    // Action tags: 0 = re-arm ready (level-triggered or unpolled overflow),
+    //              1 = disable (EPOLLONESHOT), 2 = update ET `seen` generation.
+    type Update = (i32, u8, u64);
+    let mut upd_stack = [(0i32, 0u8, 0u64); 64];
+    let mut nupd = 0usize;
+    let mut upd_heap: Vec<Update> = Vec::new();
+    let mut push_upd = |u: Update| {
+        if nupd < upd_stack.len() {
+            upd_stack[nupd] = u;
+            nupd += 1;
+        } else {
+            upd_heap.push(u);
+        }
+    };
+
     let mut n = 0usize;
-    let mut requeue_stack = [0i32; 64];
-    let mut nreq = 0usize;
-    let mut requeue_heap: Vec<i32> = Vec::new();
-    let mut st = ep.inner.lock();
-    // Ensure any waitqueue-less items are checked (normally empty)
-    if !st.always_poll.is_empty() {
-        let mut i = 0;
-        while i < st.always_poll.len() {
-            let fd = st.always_poll[i];
-            let keep = if let Some(it) = st.items.get_mut(&fd) {
-                if it.file.strong_count() == 0 {
-                    false
-                } else {
-                    if !it.in_ready { it.in_ready = true; st.ready.push_back(fd); }
-                    true
-                }
-            } else { false };
-            if keep { i += 1; } else { st.always_poll.swap_remove(i); st.items.remove(&fd); }
+    let mut process = |cand: Cand| {
+        let (fd, f, events, data, seen) = cand;
+        if n >= limit {
+            // Re-queue unpolled candidates for the next epoll_wait.
+            push_upd((fd, 0, 0));
+            return;
         }
-    }
-    let to_scan = st.ready.len();
-    for _ in 0..to_scan {
-        if n >= limit { break }
-        let Some(fd) = st.ready.pop_front() else { break };
-        let Some(it) = st.items.get_mut(&fd) else { continue };
-        it.in_ready = false;
-        let Some(f) = it.file.upgrade() else {
-            st.items.remove(&fd);
-            continue;
-        };
-        if it.disabled { continue }
-        let r = f.inode.poll(&f) & it.events;
-        if r == 0 { continue }
-        if it.events & EPOLLET != 0 {
-            let g = f.inode.wait_queue().map(|w| w.generation()).unwrap_or(it.seen.wrapping_add(1));
-            if g == it.seen { continue }
-            it.seen = g;
+        let r = f.inode.poll(&f) & events;
+        if r == 0 { return }
+        if events & EPOLLET != 0 {
+            let g = f.inode.wait_queue().map(|w| w.generation()).unwrap_or(seen.wrapping_add(1));
+            if g == seen { return }
+            push_upd((fd, 2, g));
         }
-        out[n] = (r, it.data);
+        out[n] = (r, data);
         n += 1;
-        if it.events & EPOLLONESHOT != 0 {
-            it.disabled = true;
-        } else if it.events & EPOLLET == 0 {
-            // Level-triggered and still ready: re-arm in ready queue for next epoll_wait.
-            it.in_ready = true;
-            if nreq < requeue_stack.len() { requeue_stack[nreq] = fd; nreq += 1; } else { requeue_heap.push(fd); }
+        if events & EPOLLONESHOT != 0 {
+            push_upd((fd, 1, 0));
+        } else if events & EPOLLET == 0 {
+            push_upd((fd, 0, 0));
         }
+    };
+    for slot in &mut cand_stack[..ncand] {
+        if let Some(c) = slot.take() { process(c); }
     }
-    for &fd in &requeue_stack[..nreq] { st.ready.push_back(fd); }
-    for fd in requeue_heap { st.ready.push_back(fd); }
+    for c in cand_heap {
+        process(c);
+    }
+
+    // Phase 3: apply state updates and re-arm level-triggered / overflow items.
+    if nupd > 0 || !upd_heap.is_empty() {
+        let mut st = ep.inner.lock();
+        let mut apply = |(fd, kind, val): Update| {
+            let Some(it) = st.items.get_mut(&fd) else { return };
+            match kind {
+                0 => {
+                    if !it.disabled && !it.in_ready {
+                        it.in_ready = true;
+                        st.ready.push_back(fd);
+                    }
+                }
+                1 => { it.disabled = true; }
+                2 => { it.seen = val; }
+                _ => {}
+            }
+        };
+        for &u in &upd_stack[..nupd] { apply(u); }
+        for u in upd_heap { apply(u); }
+    }
     n
 }
 

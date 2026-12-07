@@ -11,9 +11,21 @@ export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=sway
 export LIBSEAT_BACKEND=noop
 export FREETYPE_PROPERTIES="truetype:interpreter-version=40"
+export FC_ANTIALIAS=true
+export FC_HINTING=true
+export FC_HINTSTYLE=hintslight
+export FC_AUTOHINT=false
 export FC_RGBA=none
 export CAIRO_ANTIALIAS=gray
+export XFT_ANTIALIAS=1
+export XFT_HINTING=1
+export XFT_HINTSTYLE=hintslight
+export XFT_AUTOHINT=0
 export XFT_RGBA=none
+export GTK_THEME=Adwaita:dark
+export XCURSOR_THEME=Adwaita
+export XCURSOR_SIZE=24
+export ELECTRON_OZONE_PLATFORM_HINT=wayland
 mkdir -p -m 700 "$XDG_RUNTIME_DIR"
 
 SWAY_LOG="$XDG_RUNTIME_DIR/sway.log"
@@ -31,7 +43,7 @@ if [ -e /dev/nvidia0 ] && [ -e /dev/dri/renderD128 ] && [ "${WLR_RENDERER:-}" !=
   export __GLX_VENDOR_LIBRARY_NAME=nvidia
   export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json
   export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json
-  SCALE="${FERRITE_SCALE:-1.333333}"
+  SCALE="${FERRITE_SCALE:-1.3333334}"
   if [ -n "${FERRITE_MODE:-}" ]; then
     printf 'output * mode %s scale %s subpixel none\n' "$FERRITE_MODE" "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
   else
@@ -91,7 +103,7 @@ else
   if [ -n "${FERRITE_SCALE:-}" ]; then
     SCALE="$FERRITE_SCALE"
   elif [ "$W" -ge 3200 ]; then
-    SCALE=1.333333
+    SCALE=1.3333334
   else
     SCALE=1
   fi

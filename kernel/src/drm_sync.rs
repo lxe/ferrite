@@ -213,17 +213,30 @@ impl SyncObj {
     }
 
     pub fn signal_point(&self, point: u64) {
-        let mut s = self.st.lock();
-        if point == 0 {
-            if let Some(f) = &s.binary { f.signal(); } else { s.binary = Some(DrmFence::new(true)); }
-        } else {
-            if point > s.signaled_point { s.signaled_point = point; }
-            for (&pt, f) in s.timeline.iter() {
-                if pt <= point { f.signal(); }
+        // Collect fences to signal while holding `st`, then drop `st` BEFORE
+        // calling `f.signal()` because `add_point` callbacks re-acquire `st`.
+        let mut to_signal: Vec<Arc<DrmFence>> = Vec::new();
+        {
+            let mut s = self.st.lock();
+            if point == 0 {
+                if let Some(f) = &s.binary {
+                    to_signal.push(f.clone());
+                } else {
+                    s.binary = Some(DrmFence::new(true));
+                }
+            } else {
+                if point > s.signaled_point { s.signaled_point = point; }
+                for (&pt, f) in s.timeline.iter() {
+                    if pt <= point && !f.is_signaled() {
+                        to_signal.push(f.clone());
+                    }
+                }
+                s.timeline.insert(point, DrmFence::new(true));
             }
-            s.timeline.insert(point, DrmFence::new(true));
         }
-        drop(s);
+        for f in to_signal {
+            f.signal();
+        }
         self.wq.wake_all();
     }
 

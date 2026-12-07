@@ -18,6 +18,9 @@ for dev in 0000:01:00.0 0000:01:00.1; do
     echo vfio-pci | sudo tee "/sys/bus/pci/devices/$dev/driver_override" >/dev/null
     echo "$dev" | sudo tee /sys/bus/pci/drivers_probe >/dev/null
   fi
+  if [ -e "/sys/bus/pci/devices/$dev/power/control" ]; then
+    echo on | sudo tee "/sys/bus/pci/devices/$dev/power/control" >/dev/null
+  fi
 done
 
 GROUP="$(basename "$(readlink /sys/bus/pci/devices/0000:01:00.0/iommu_group)")"
