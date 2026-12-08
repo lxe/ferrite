@@ -26,31 +26,60 @@ fn trace_exit(nr: u64, r: &R) {
 
 #[cold]
 #[inline(never)]
-fn syscall_handler_strace(f: &mut TrapFrame) {
+fn syscall_handler_traced(f: &mut TrapFrame, sw: u8) {
     crate::arch::cpu::irq_enable();
-    let nr = f.rax;
+    let kstrace = sw & task::SW_KSTRACE != 0;
+    let ptrace_sys = sw & task::SW_PTRACE_SYSCALL != 0;
     let a = [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9];
-    trace_enter(nr, &a);
-    let r = dispatch(f, nr);
-    trace_exit(nr, &r);
-    match r {
-        Ok(v) => f.rax = v as u64,
-        Err(e) => f.rax = (-(e.0 as i64)) as u64,
+    if kstrace {
+        trace_enter(f.err, &a);
     }
+    let run_syscall = if ptrace_sys {
+        task::ptrace::on_syscall_enter(f)
+    } else {
+        true
+    };
+    let nr = f.err;
+    if run_syscall {
+        let cur = task::current();
+        if cur.seccomp_mode.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+            let ptr = cur.seccomp_head.load(core::sync::atomic::Ordering::Acquire);
+            let allowed = !ptr.is_null() && nr < 512 && unsafe {
+                ((*ptr).allow_bitmap[(nr >> 6) as usize] >> (nr & 63)) & 1 != 0
+            };
+            if !allowed {
+                crate::arch::cpu::irq_disable();
+                if !crate::seccomp::check_syscall_slow(f, ptr) {
+                    return;
+                }
+                crate::arch::cpu::irq_enable();
+            }
+        }
+        let r = dispatch(f, nr);
+        if kstrace {
+            trace_exit(nr, &r);
+        }
+        match r {
+            Ok(v) => f.rax = v as u64,
+            Err(e) => f.rax = (-(e.0 as i64)) as u64,
+        }
+    }
+    task::ptrace::on_syscall_exit(f);
     task::exit_to_user(f);
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn syscall_handler(f: &mut TrapFrame) {
-    if STRACE.load(core::sync::atomic::Ordering::Relaxed) {
-        syscall_handler_strace(f);
-        return;
-    }
     let cur = task::current();
-    if cur.seccomp_mode.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+    let sw = cur.syscall_work.load(core::sync::atomic::Ordering::Relaxed);
+    if sw != 0 {
+        if sw & (task::SW_PTRACE_SYSCALL | task::SW_PTRACE_SINGLESTEP | task::SW_KSTRACE) != 0 {
+            syscall_handler_traced(f, sw);
+            return;
+        }
+        // Seccomp-only fast path (no ptrace / kstrace): O(1) lock-free allow bitmap.
         let nr = f.rax;
         let ptr = cur.seccomp_head.load(core::sync::atomic::Ordering::Acquire);
-        // O(1) lock-free SECCOMP_CACHE_NR_ONLY bitmap fast path (no SpinLock, no Arc, no sti/cli).
         let allowed = !ptr.is_null() && nr < 512 && unsafe {
             ((*ptr).allow_bitmap[(nr >> 6) as usize] >> (nr & 63)) & 1 != 0
         };
@@ -148,7 +177,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         57 => sys_clone(f, 17, 0, 0, 0, 0),
         58 => sys_clone(f, 0x4000 | 0x100 | 17, 0, 0, 0, 0),
         59 => sys_execve(f, crate::fs::AT_FDCWD, f.rdi, f.rsi, f.rdx, 0),
-        60 => crate::task::process::exit_thread(((f.rdi & 0xff) << 8) as i32),
+        60 => crate::task::process::exit_thread_with_frame(((f.rdi & 0xff) << 8) as i32, Some(f)),
         61 => sys_wait4(i(f.rdi), f.rsi, f.rdx as u32, f.r10),
         62 => crate::task::signal::kill(i(f.rdi), f.rsi as u32).map(|_| 0),
         63 => sys_uname(f.rdi),
@@ -184,6 +213,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         98 => sys_getrusage(i(f.rdi), f.rsi),
         99 => sys_sysinfo(f.rdi),
         100 => sys_times(f.rdi),
+        101 => task::ptrace::sys_ptrace(f.rdi, i(f.rsi), f.rdx, f.r10),
         102 => Ok(task::current().proc.user_ns().from_kuid(task::current().proc.creds().uid) as i64),
         104 => Ok(task::current().proc.user_ns().from_kgid(task::current().proc.creds().gid) as i64),
         105 => sys_setresuid(f.rdi as u32, f.rdi as u32, f.rdi as u32),
@@ -247,7 +277,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         228 => sys_clock_gettime(i(f.rdi), f.rsi),
         229 => sys_clock_getres(i(f.rdi), f.rsi),
         230 => sys_clock_nanosleep(i(f.rdi), f.rsi as u32, f.rdx, f.r10),
-        231 => crate::task::process::exit_group(((f.rdi & 0xff) << 8) as i32),
+        231 => crate::task::process::exit_group_with_frame(((f.rdi & 0xff) << 8) as i32, Some(f)),
         232 => sys_epoll_pwait(i(f.rdi), f.rsi, i(f.rdx), i(f.r10) as i64, 0),
         233 => sys_epoll_ctl(i(f.rdi), i(f.rsi), i(f.rdx), f.r10),
         234 => sys_tgkill(i(f.rdi), i(f.rsi), f.rdx as u32),
@@ -294,7 +324,8 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         297 => sys_rt_sigqueueinfo(i(f.rsi), f.rdx as u32, f.r10),
         302 => sys_prlimit(i(f.rdi), f.rsi as u32, f.rdx, f.r10),
         309 => sys_getcpu(f.rdi, f.rsi),
-        310 | 311 => Err(ENOSYS), // process_vm_readv/writev
+        310 => task::ptrace::sys_process_vm_rw(i(f.rdi), f.rsi, f.rdx, f.r10, f.r8, f.r9, false),
+        311 => task::ptrace::sys_process_vm_rw(i(f.rdi), f.rsi, f.rdx, f.r10, f.r8, f.r9, true),
         316 => sys_renameat2(i(f.rdi), f.rsi, i(f.rdx), f.r10, f.r8 as u32),
         317 => crate::seccomp::sys_seccomp(f.rdi as u32, f.rsi as u32, f.rdx),
         318 => sys_getrandom(f.rdi, f.rsi as usize, f.rdx as u32),

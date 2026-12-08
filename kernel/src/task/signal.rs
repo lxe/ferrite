@@ -163,7 +163,7 @@ pub fn send_proc_ex(p: &Arc<Process>, sig: u32, info: Option<SigInfo>, from_ance
         let single = p.inner.lock().threads.len() <= 1;
         if single {
             let mut s = cur.sig.lock();
-            if ignored && s.mask & bit(sig) == 0 { return }
+            if ignored && !ptrace::is_traced(cur) && s.mask & bit(sig) == 0 { return }
             let si = info.unwrap_or_else(|| default_info_for(p, sig));
             if sig >= 32 { s.rt_queue.push((sig, si)); }
             s.set_info(sig, si);
@@ -176,8 +176,8 @@ pub fn send_proc_ex(p: &Arc<Process>, sig: u32, info: Option<SigInfo>, from_ance
     }
     let threads: alloc::vec::Vec<Arc<Task>> = p.inner.lock().threads.clone();
     if ignored {
-        let any_blocked = threads.iter().any(|t| t.sig.lock().mask & bit(sig) != 0);
-        if !any_blocked { return }
+        let any_blocked_or_traced = threads.iter().any(|t| ptrace::is_traced(t) || t.sig.lock().mask & bit(sig) != 0);
+        if !any_blocked_or_traced { return }
     }
     if let Some(t) = threads.first() {
         let mut s = t.sig.lock();
@@ -208,7 +208,7 @@ pub fn send_task(t: &Arc<Task>, sig: u32, info: Option<SigInfo>) {
     let ignored = is_ignored(&t.proc, sig) && sig != SIGKILL;
     {
         let mut s = t.sig.lock();
-        if ignored && s.mask & bit(sig) == 0 { return }
+        if ignored && !ptrace::is_traced(t) && s.mask & bit(sig) == 0 { return }
         let si = info.unwrap_or_else(|| default_info_for(&t.proc, sig));
         if sig >= 32 { s.rt_queue.push((sig, si)); }
         s.set_info(sig, si);
@@ -309,7 +309,13 @@ pub fn exception(f: &mut TrapFrame) {
     }
     let (sig, code) = match f.vector {
         0 => (SIGFPE, 1),          // FPE_INTDIV
-        1 | 3 => (SIGTRAP, 1),
+        1 => {
+            // #DB single-step / debug trap: clear RFLAGS.TF so tracee doesn't loop.
+            f.rflags &= !(1 << 8);
+            current().syscall_work.fetch_and(!SW_PTRACE_SINGLESTEP, Ordering::Release);
+            (SIGTRAP, 2)           // TRAP_TRACE
+        }
+        3 => (SIGTRAP, 1),         // TRAP_BRKPT (INT3)
         4 => (SIGSEGV, 128),
         5 => (SIGSEGV, 128),
         6 => (SIGILL, 2),          // ILL_ILLOPN
@@ -360,6 +366,14 @@ pub fn deliver(f: &mut TrapFrame) -> bool {
         };
         (sig, si)
     };
+    let (sig, info) = if ptrace::is_traced(&cur) && sig != SIGKILL {
+        match ptrace::on_signal_deliver(&cur, f, sig, info) {
+            Some(pair) => pair,
+            None => return true,
+        }
+    } else {
+        (sig, info)
+    };
     let act = cur.proc.sigactions.lock()[(sig - 1) as usize];
     let in_syscall = f.vector == u64::MAX;
     if act.handler == SIG_IGN || (act.handler == SIG_DFL && default_action(sig) == Default_::Ign) || (act.handler == SIG_DFL && default_action(sig) == Default_::Cont) {
@@ -371,8 +385,8 @@ pub fn deliver(f: &mut TrapFrame) -> bool {
                 do_stop(&cur, sig);
                 return true;
             }
-            Default_::Core => process::exit_group(sig as i32 | 0x80),
-            _ => process::exit_group(sig as i32),
+            Default_::Core => process::exit_group_with_frame(sig as i32 | 0x80, Some(f)),
+            _ => process::exit_group_with_frame(sig as i32, Some(f)),
         }
     }
     // syscall restart handling

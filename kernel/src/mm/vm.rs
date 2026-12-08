@@ -1291,6 +1291,93 @@ impl Mm {
         }
         out
     }
+
+    /// Read or write bytes in another (or current) address space, demand-faulting
+    /// valid pages and honoring `force` (`FOLL_FORCE`: allows COW writes to private
+    /// read-only pages such as `.text` for `PTRACE_POKETEXT` breakpoints).
+    /// Returns the number of bytes transferred (short transfer if an unmapped/inaccessible
+    /// address is reached after transferring >= 1 byte, or `Err(EFAULT)` if 0 bytes).
+    pub fn access_remote(&self, mut addr: u64, buf: &mut [u8], write: bool, force: bool) -> KResult<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut done = 0usize;
+        let mut need_flush: Option<(u64, u64)> = None;
+        while done < buf.len() {
+            if addr >= USER_END {
+                break;
+            }
+            let page = addr & !4095;
+            let off = (addr & 4095) as usize;
+            let n = (buf.len() - done).min(4096 - off);
+            let mut inner = self.inner.write();
+            let Some(vma) = find_vma(&inner.vmas, page).cloned() else {
+                break;
+            };
+            if vma.prot == 0 && !force {
+                break;
+            }
+            if write && !force && (vma.prot & PROT_WRITE == 0) {
+                break;
+            }
+            // Demand-fault the page in (only pass write=true if VMA permits writes;
+            // forced writes to RO private pages perform COW explicitly below).
+            let fault_w = write && (vma.prot & PROT_WRITE != 0);
+            if self.fault_locked(&mut inner, page, fault_w, false).is_err() {
+                break;
+            }
+            let Some(pte) = paging::walk(self.pml4, page, false) else {
+                break;
+            };
+            if *pte & P == 0 {
+                break;
+            }
+            let mut pfn = ((*pte & ADDR_MASK) >> 12) as usize;
+            if write && !vma.shared() && (*pte & W == 0) {
+                // Forced COW on a read-only private page (e.g. PTRACE_POKETEXT on .text).
+                if pfn == zero_pfn() || frame::refcount(pfn) > 1 {
+                    let np = frame::alloc_page().ok_or(ENOMEM)?;
+                    unsafe { core::ptr::copy_nonoverlapping(page_ptr(pfn), page_ptr(np), PAGE_SIZE) };
+                    let flags = *pte & !ADDR_MASK;
+                    *pte = ((np as u64) << 12) | flags;
+                    frame::put(pfn);
+                    pfn = np;
+                    need_flush = Some(match need_flush {
+                        Some((s, e)) => (s.min(page), e.max(page + 4096)),
+                        None => (page, page + 4096),
+                    });
+                }
+            }
+            unsafe {
+                let dst_ptr = page_ptr(pfn).add(off);
+                if write {
+                    core::ptr::copy_nonoverlapping(buf.as_ptr().add(done), dst_ptr, n);
+                } else {
+                    core::ptr::copy_nonoverlapping(dst_ptr, buf.as_mut_ptr().add(done), n);
+                }
+            }
+            drop(inner);
+            done += n;
+            addr = match addr.checked_add(n as u64) {
+                Some(a) => a,
+                None => break,
+            };
+        }
+        if let Some((start, end)) = need_flush {
+            // Bump tlb_gen unconditionally so PCID reloads stale RO mappings when
+            // switching back to this Mm (even on UP), and shoot down active CPUs.
+            self.tlb_gen.fetch_add(1, Ordering::SeqCst);
+            if gdt::percpu().active_mm == (self as *const Mm as u64) {
+                let mut a = start;
+                while a < end {
+                    unsafe { cpu::invlpg(a) };
+                    a += 4096;
+                }
+            }
+            self.shootdown_others(start, end);
+        }
+        if done == 0 { Err(EFAULT) } else { Ok(done) }
+    }
 }
 
 impl Drop for Mm {

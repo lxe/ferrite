@@ -282,6 +282,7 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
     f.ss = crate::arch::gdt::UDS as u64;
     f.rflags = 0x202;
     f.vector = 0;
+    ptrace::on_exec(&cur, f);
     Ok(())
 }
 

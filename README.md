@@ -112,7 +112,7 @@ Measured in identical QEMU/KVM configurations (`-cpu host,+invtsc`, pinned P-cor
 cargo build
 cargo build --release
 
-# Differential test suite: runs 35 tests on both Ferrite and host Linux and diffs output
+# Differential test suite: runs 36 tests on both Ferrite and host Linux and diffs output
 ./scripts/compare.sh
 
 # Full local regression sweep (differential suite + audio, networking, ext4/JBD2, USB, CUDA)

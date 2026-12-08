@@ -4,8 +4,15 @@ pub mod wait;
 pub mod signal;
 pub mod exec;
 pub mod process;
+pub mod ptrace;
 pub mod futex;
 pub mod kthread;
+
+/// Bitmask on `Task::syscall_work` (checked with a single relaxed load on syscall entry).
+pub const SW_SECCOMP: u8 = 1 << 0;
+pub const SW_PTRACE_SYSCALL: u8 = 1 << 1;
+pub const SW_PTRACE_SINGLESTEP: u8 = 1 << 2;
+pub const SW_KSTRACE: u8 = 1 << 3;
 
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
@@ -242,7 +249,10 @@ pub struct Task {
     pub fs_shared: AtomicBool,
     /// Fast-path gate for VFS walks: false when unchrooted and in `init_mnt_ns`.
     pub custom_vfs: AtomicBool,
-    /// Seccomp mode (0=disabled, 1=strict, 2=filter); checked on syscall entry.
+    /// Unified syscall-entry work mask (`SW_SECCOMP | SW_PTRACE_* | SW_KSTRACE`).
+    /// Single relaxed load on every syscall replaces separate seccomp + strace checks.
+    pub syscall_work: AtomicU8,
+    /// Seccomp mode (0=disabled, 1=strict, 2=filter).
     pub seccomp_mode: AtomicU8,
     /// Sticky `PR_SET_NO_NEW_PRIVS` flag (survives fork/clone/exec).
     pub no_new_privs: AtomicBool,
@@ -251,6 +261,11 @@ pub struct Task {
     /// lock-free owner reads on every syscall.
     pub seccomp: SpinLock<Option<Arc<crate::seccomp::SeccompFilter>>>,
     pub seccomp_head: AtomicPtr<crate::seccomp::SeccompFilter>,
+    /// Host PID of current ptrace tracer (`0` when untraced; guards cold `ptrace` lock).
+    pub tracer_tid: AtomicI32,
+    /// Cold ptrace state (`None` on untraced tasks -> zero heap allocation on fork/clone).
+    pub ptrace: SpinLock<Option<alloc::boxed::Box<ptrace::PtraceState>>>,
+    pub ptrace_wq: WaitQueue,
     /// Namespace proxy (`mnt_ns`, `pid_ns_for_children`, `net_ns`).
     pub ns: SpinLock<Arc<crate::ns::NsProxy>>,
     /// Packed return-to-user work flags (signal hint + deferred FPU restore).
@@ -306,6 +321,7 @@ impl Task {
         let mm_ptr = AtomicPtr::new(Arc::as_ptr(&mm) as *mut Mm);
         let files_ptr = AtomicPtr::new(Arc::as_ptr(&files) as *mut LazyBrRwLock<FdTable>);
         let custom_vfs = !ns.mnt_ns.is_init || fs.lock().chrooted.load(Ordering::Acquire);
+        let init_sw = if crate::syscall::STRACE.load(Ordering::Relaxed) { SW_KSTRACE } else { 0 };
         let now = crate::time::now();
         let t = Arc::new(Task {
             tid, vtid, ns_tids, kstack, ctx_rsp: UnsafeCell::new(0), state: AtomicU32::new(State::New as u32),
@@ -314,8 +330,12 @@ impl Task {
             proc, mm: SpinLock::new(mm), pml4: AtomicU64::new(pml4), mm_ptr,
             files: SpinLock::new(files), files_ptr, files_shared: AtomicBool::new(false),
             fs_shared: AtomicBool::new(false), custom_vfs: AtomicBool::new(custom_vfs),
+            syscall_work: AtomicU8::new(init_sw),
             seccomp_mode: AtomicU8::new(0), no_new_privs: AtomicBool::new(false),
             seccomp: SpinLock::new(None), seccomp_head: AtomicPtr::new(core::ptr::null_mut()),
+            tracer_tid: AtomicI32::new(0),
+            ptrace: SpinLock::new(None),
+            ptrace_wq: WaitQueue::new(),
             ns: SpinLock::new(ns),
             user_flags: UserFlags::new(), exec_killed: AtomicBool::new(false), fs: SpinLock::new(fs),
             sig: SpinLock::new(ThreadSig::new()),
@@ -533,6 +553,13 @@ impl Task {
         r
     }
     #[inline] pub fn kick_signals(&self) { self.user_flags.sig_hint.store(true, Ordering::Release); }
+    #[inline]
+    pub fn set_seccomp_mode(&self, mode: u8) {
+        self.seccomp_mode.store(mode, Ordering::Release);
+        if mode != 0 {
+            self.syscall_work.fetch_or(SW_SECCOMP, Ordering::Release);
+        }
+    }
 }
 
 impl Drop for Task {
@@ -584,6 +611,12 @@ fn exit_to_user_slow(f: &mut TrapFrame) {
             continue;
         }
         let cur = current();
+        if cur.tracer_tid.load(Ordering::Relaxed) != 0 {
+            cpu::irq_enable();
+            let cur_arc = current_arc();
+            if ptrace::check_pending_interrupt(&cur_arc, f) { continue }
+            cpu::irq_disable();
+        }
         if cur.signal_pending() {
             cpu::irq_enable();
             if signal::deliver(f) { continue }

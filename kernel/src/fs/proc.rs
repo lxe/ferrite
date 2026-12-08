@@ -591,13 +591,14 @@ fn pid_status(pid: i32, pid_ns: &Arc<crate::ns::PidNs>) -> KResult<Vec<u8>> {
     let vtgid = p.pid_in_ns(pid_ns);
     let vpid = t.as_ref().map(|x| x.tid_in_ns(pid_ns)).unwrap_or(vtgid);
     let vppid = p.inner.lock().parent.upgrade().map(|par| par.pid_in_ns(pid_ns)).unwrap_or(0);
+    let tracer_pid = t.as_ref().map(|x| crate::task::ptrace::tracer_pid_in_ns(x, pid_ns)).unwrap_or(0);
     // NSpid: outer-to-inner starting at viewer's pid_ns level
     let chain = p.ns_pid_chain();
     let start_lvl = (pid_ns.level as usize).min(chain.len().saturating_sub(1));
     let nspid_str: Vec<String> = chain[start_lvl..].iter().map(|x| format!("{}", x)).collect();
     let nspid_line = nspid_str.join("\t");
-    Ok(format!("Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{}\nNStgid:\t{}\nNSpid:\t{}\nVmSize:\t{:8} kB\nVmRSS:\t{:8} kB\nThreads:\t{}\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nNoNewPrivs:\t{}\nSeccomp:\t{}\nCpus_allowed:\t1\nCpus_allowed_list:\t0\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
-        comm, st, vtgid, vpid, vppid, u, eu, su, eu, g, eg, sg, eg, groups_str, nspid_line, nspid_line, vsize_kb, rss_kb, nthreads, pend,
+    Ok(format!("Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{}\nNStgid:\t{}\nNSpid:\t{}\nVmSize:\t{:8} kB\nVmRSS:\t{:8} kB\nThreads:\t{}\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nNoNewPrivs:\t{}\nSeccomp:\t{}\nCpus_allowed:\t1\nCpus_allowed_list:\t0\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
+        comm, st, vtgid, vpid, vppid, tracer_pid, u, eu, su, eu, g, eg, sg, eg, groups_str, nspid_line, nspid_line, vsize_kb, rss_kb, nthreads, pend,
         p.shared_pending.load(core::sync::atomic::Ordering::Relaxed), mask, sig_ign, sig_cgt,
         c.cap_inheritable, c.cap_permitted, c.cap_effective, c.cap_bounding, nnp, secc).into_bytes())
 }

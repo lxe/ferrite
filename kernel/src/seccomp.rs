@@ -696,12 +696,12 @@ pub fn attach_filter(fprog_ptr: u64, flags: u32) -> KResult<i64> {
             }
             *t.seccomp.lock() = Some(new_flt.clone());
             t.seccomp_head.store(new_ptr, Ordering::Release);
-            t.seccomp_mode.store(SECCOMP_MODE_FILTER, Ordering::Release);
+            t.set_seccomp_mode(SECCOMP_MODE_FILTER);
         }
     } else {
         *cur.seccomp.lock() = Some(new_flt);
         cur.seccomp_head.store(new_ptr, Ordering::Release);
-        cur.seccomp_mode.store(SECCOMP_MODE_FILTER, Ordering::Release);
+        cur.set_seccomp_mode(SECCOMP_MODE_FILTER);
     }
     Ok(0)
 }
@@ -712,7 +712,7 @@ pub fn set_mode_strict() -> KResult<i64> {
     if mode != SECCOMP_MODE_DISABLED {
         return Err(EINVAL);
     }
-    cur.seccomp_mode.store(SECCOMP_MODE_STRICT, Ordering::Release);
+    cur.set_seccomp_mode(SECCOMP_MODE_STRICT);
     Ok(0)
 }
 

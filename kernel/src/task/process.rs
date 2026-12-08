@@ -16,6 +16,9 @@ pub struct ProcInner {
     pub parent: Weak<Process>,
     pub children: Vec<Arc<Process>>,
     pub threads: Vec<Arc<Task>>,
+    pub tracees: Vec<Weak<Task>>,
+    /// Exit statuses of detached-on-exit non-child or non-leader tracees: `(tid_in_ns, status, is_clone)`.
+    pub tracee_exits: Vec<(i32, i32, bool)>,
     pub pgid: i32,
     pub sid: i32,
     pub exit_status: Option<i32>, // wait status once the group is dead
@@ -125,7 +128,7 @@ impl Process {
             fsize_limit: AtomicU64::new(RLIM_INF),
             nice: core::sync::atomic::AtomicI32::new(0),
             inner: SpinLock::new(ProcInner {
-                parent, children: Vec::new(), threads: Vec::new(), pgid, sid, exit_status: None, exit_signal: 17,
+                parent, children: Vec::new(), threads: Vec::new(), tracees: Vec::new(), tracee_exits: Vec::new(), pgid, sid, exit_status: None, exit_signal: 17,
                 group_exiting: None, creds: Creds::default(), groups: Vec::new(), stop_report: None,
                 rlimits: default_rlimits(), cutime: 0, ctty: None, dumpable: 1, pdeathsig: 0, subreaper: false,
             }),
@@ -260,7 +263,7 @@ fn alloc_ns_chain(ns: &Arc<crate::ns::PidNs>) -> KResult<(i32, Option<alloc::box
     Ok((v, Some(chain.into_boxed_slice())))
 }
 
-pub fn clone(f: &TrapFrame, a: CloneArgs) -> KResult<i32> {
+pub fn clone(f: &mut TrapFrame, a: CloneArgs) -> KResult<i32> {
     let cur = current_arc();
     let fl = a.flags;
     if fl & CLONE_THREAD != 0 && fl & CLONE_SIGHAND == 0 { return Err(EINVAL) }
@@ -372,7 +375,7 @@ pub fn clone(f: &TrapFrame, a: CloneArgs) -> KResult<i32> {
             }
             *t.seccomp.lock() = flt;
         }
-        t.seccomp_mode.store(sm, Ordering::Release);
+        t.set_seccomp_mode(sm);
     }
     {
         let cs = cur.sig.lock();
@@ -401,9 +404,19 @@ pub fn clone(f: &TrapFrame, a: CloneArgs) -> KResult<i32> {
         Some(c)
     } else { None };
     proc.inner.lock().threads.push(t.clone());
+    let ptrace_ev = ptrace::on_clone_attach(&cur, &t, fl);
     sched::wake(&t);
+    if let Some((ev, child_tid)) = ptrace_ev {
+        let _ = ptrace::ptrace_stop_event(&cur, f, ev, child_tid);
+    }
     if let Some(c) = vfork {
         wait_uninterruptible(&[&c.0], || if c.1.load(Ordering::Acquire) != 0 { Some(()) } else { None });
+        if ptrace::is_traced(&cur) {
+            let want_vfd = cur.ptrace.lock().as_ref().map(|p| p.options & ptrace::PTRACE_O_TRACEVFORKDONE != 0).unwrap_or(false);
+            if want_vfd {
+                let _ = ptrace::ptrace_stop_event(&cur, f, ptrace::PTRACE_EVENT_VFORK_DONE, ret_tid as u64);
+            }
+        }
     }
     Ok(ret_tid)
 }
@@ -510,7 +523,12 @@ pub fn release_vfork(t: &Task) {
 
 /// Terminate the calling thread. If it is the last one, the process becomes a zombie.
 pub fn exit_thread(status: i32) -> ! {
+    exit_thread_with_frame(status, None)
+}
+
+pub fn exit_thread_with_frame(status: i32, f: Option<&mut TrapFrame>) -> ! {
     let cur = current_arc();
+    ptrace::on_tracee_exit(&cur, f, status);
     release_vfork(&cur);
     let ctid = cur.clear_child_tid.swap(0, Ordering::Relaxed);
     if ctid != 0 {
@@ -549,6 +567,7 @@ pub static KERNEL_MM: crate::sync::Once<Arc<Mm>> = crate::sync::Once::new();
 static EMPTY_FDT: crate::sync::Once<Arc<LazyBrRwLock<FdTable>>> = crate::sync::Once::new();
 
 fn exit_process(proc: &Arc<Process>, status: i32) {
+    ptrace::on_tracer_exit(proc);
     crate::fs::locks::release_all_posix(proc.pid);
     let status = proc.inner.lock().group_exiting.unwrap_or(status);
 
@@ -659,6 +678,10 @@ fn exit_process(proc: &Arc<Process>, status: i32) {
 
 /// Kill all threads of the group and exit (exit_group / fatal signal).
 pub fn exit_group(status: i32) -> ! {
+    exit_group_with_frame(status, None)
+}
+
+pub fn exit_group_with_frame(status: i32, f: Option<&mut TrapFrame>) -> ! {
     let cur = current_arc();
     let others: Vec<Arc<Task>> = {
         let mut pi = cur.proc.inner.lock();
@@ -668,11 +691,12 @@ pub fn exit_group(status: i32) -> ! {
     for t in others {
         t.sig.lock().pending |= 1 << (signal::SIGKILL - 1);
         t.kick_signals();
+        t.ptrace_wq.wake_all();
         sched::wake(&t);
         sched::kick_task_signal(&t);
     }
     drop(cur);
-    exit_thread(status)
+    exit_thread_with_frame(status, f)
 }
 
 pub const WNOHANG: u32 = 1;
@@ -690,8 +714,13 @@ pub fn wait(target: WaitTarget, options: u32) -> KResult<(i32, i32, Option<(u64,
     let cur = current_arc();
     let me = cur.proc.clone();
     wait_until(&[&me.child_wq], None, || {
+        // Check ptrace tracees first (includes per-TID stops and non-child attached tracees).
+        let (traced_any, traced_report) = ptrace::poll_tracee_wait(&me, &target, options);
+        if let Some((pid, st)) = traced_report {
+            return Some(Ok((pid, st, None)));
+        }
         let mut mi = me.inner.lock();
-        let mut found_any = false;
+        let mut found_any = traced_any;
         let mut idx = None;
         let mut report = None;
         for (i, c) in mi.children.iter().enumerate() {
