@@ -164,8 +164,11 @@ static void test_pidfd_and_sysfs_uevent(void) {
     CHECK("statfs /sys SYSFS_MAGIC", statfs("/sys", &sf) == 0 && (unsigned long)sf.f_type == 0x62656572UL);
     struct statx stx;
     memset(&stx, 0, sizeof stx);
-    CHECK("statx STATX_MNT_ID", syscall(SYS_statx, AT_FDCWD, "/sys", 0, STATX_BASIC_STATS | STATX_MNT_ID, &stx) == 0 &&
-          (stx.stx_mask & STATX_MNT_ID) && stx.stx_mnt_id > 0);
+#if defined(STATX_MNT_ID) && (defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 36)))
+    CHECK("statx STATX_MNT_ID", syscall(SYS_statx, AT_FDCWD, "/sys", 0,
+        STATX_BASIC_STATS | STATX_MNT_ID, &stx) == 0 &&
+            (stx.stx_mask & STATX_MNT_ID) && stx.stx_mnt_id > 0);
+#endif
 
     /* 3. NETLINK_KOBJECT_UEVENT multicast group 2 + SO_PASSCRED */
     int rx = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
