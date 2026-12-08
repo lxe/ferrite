@@ -331,7 +331,9 @@ fn enumerate_device(
                         1 // Full-Speed
                     };
                     let child_route = route_string | ((hp as u32 & 0xf) << (depth * 4));
-                    let (tt_slot, tt_port) = if speed == 3 && parent_hub_slot == 0 {
+                    // xHCI 1.2 §6.2.2: TT Hub Slot/Port for a LS/FS downstream device MUST be
+                    // the nearest upstream High-Speed hub (including nested HS hubs like 1-8 -> 1-8.2).
+                    let (tt_slot, tt_port) = if speed == 3 {
                         (slot, hp)
                     } else {
                         (parent_hub_slot, parent_port)

@@ -2196,6 +2196,7 @@ pub fn init() {
         });
     }
 
+    let any_connected = connectors.iter().any(|c| c.connected);
     NV_DRM_DEV.set(NvDrmDev {
         gpu_id: gid,
         pci_bdf: bdf.clone(),
@@ -2222,6 +2223,25 @@ pub fn init() {
     // Register BOTH /dev/dri/card0 (taking over from simpledrm) AND /dev/dri/renderD128!
     drm::register_minor(0, open_nv_card, Some(&bdf));
     drm::register_minor(128, open_nv_render, Some(&bdf));
+    if any_connected {
+        // Power down any idle secondary Intel/AMD iGPU (e.g. UEFI GOP 1 on UHD 770) via
+        // standard PCI PM D3hot so its stale boot sync signal drops and dual-cable monitors
+        // with Auto Source Switch automatically flip to the active NVIDIA display output.
+        for pci in crate::pci::devices() {
+            if (pci.class >> 16) == 0x03 && (pci.vendor == 0x8086 || pci.vendor == 0x1002) {
+                if let Some(pm) = pci.cap(0x01) {
+                    let cmd = pci.r16(0x04);
+                    pci.w16(0x04, cmd & !0x0007); // disable IO/Mem/BusMaster
+                    let pmcsr = pci.r16(pm + 4);
+                    pci.w16(pm + 4, (pmcsr & !0x0003) | 0x0003); // D3hot
+                    crate::println!(
+                        "nvidia-drm: suspended idle secondary iGPU {} ({:04x}:{:04x}) to D3hot",
+                        pci.name(), pci.vendor, pci.device
+                    );
+                }
+            }
+        }
+    }
     crate::println!(
         "nvidia-drm: /dev/dri/card0 + /dev/dri/renderD128 READY on {} ({} heads, vidmem={}, semsurf_stride={})",
         bdf, num_heads, has_vidmem, semsurf_stride

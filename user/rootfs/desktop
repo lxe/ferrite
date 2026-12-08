@@ -28,46 +28,6 @@ export XCURSOR_SIZE=24
 export ELECTRON_OZONE_PLATFORM_HINT=wayland
 mkdir -p -m 700 "$XDG_RUNTIME_DIR"
 
-# Auto-route default ALSA playback (USB DAC) and capture (Blue Mic / USB mic)
-# using asym + plug (zero SysV IPC dependency, automatic rate/channel conversion).
-if [ -r /proc/asound/cards ] && [ -w /etc ]; then
-  # Give async USB hub enumeration up to ~1s to register USB audio devices
-  _t=0
-  while [ "$_t" -lt 4 ] && ! grep -q "USB-Audio" /proc/asound/cards 2>/dev/null; do
-    sleep 0.25
-    _t=$((_t + 1))
-  done
-  PB_CARD=$(awk '/USB Audio/{print $1; exit}' /proc/asound/cards 2>/dev/null)
-  if [ -z "$PB_CARD" ]; then
-    PB_CARD=$(awk '/USB-Audio/{print $1; exit}' /proc/asound/cards 2>/dev/null)
-  fi
-  [ -z "$PB_CARD" ] && PB_CARD=0
-
-  CAP_CARD=$(awk '/Blue/{print $1; exit}' /proc/asound/cards 2>/dev/null)
-  if [ -z "$CAP_CARD" ]; then
-    CAP_CARD=$(awk '/Lumina|Microphone|USB-Audio/{print $1; exit}' /proc/asound/cards 2>/dev/null)
-  fi
-  [ -z "$CAP_CARD" ] && CAP_CARD="$PB_CARD"
-
-  cat > /etc/asound.conf <<ASOUND_EOF
-pcm.!default {
-    type asym
-    playback.pcm {
-        type plug
-        slave.pcm "hw:${PB_CARD},0"
-    }
-    capture.pcm {
-        type plug
-        slave.pcm "hw:${CAP_CARD},0"
-    }
-}
-ctl.!default {
-    type hw
-    card ${PB_CARD}
-}
-ASOUND_EOF
-fi
-
 SWAY_LOG="$XDG_RUNTIME_DIR/sway.log"
 if [ -w /var/log/ferrite-sway.log ]; then
   SWAY_LOG="/var/log/ferrite-sway.log"
