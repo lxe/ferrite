@@ -37,7 +37,7 @@ for l in /usr/lib/libcuda.so.1 /usr/lib/libdl.so.2 /usr/lib/libpthread.so.0 /usr
 (cd $T && find . | sort | cpio -o -H newc -R 0:0 --quiet) > $S/extra.cpio
 cat $S/base.cpio $S/extra.cpio > $S/cuda.cpio
 A="nvidia ${NVARGS:-}"; [ -n "${STRACE:-}" ] && A="$A strace"
-MEM=${MEM:-2G} TIMEOUT=${TIMEOUT:-60} ${WRAP:-} ./scripts/run.sh ferrite $S/cuda.cpio $A 2>&1 | tr -d '\r' | grep -v '^$' > $S/out.txt || true
+MEM=${MEM:-2G} TIMEOUT=${TIMEOUT:-60} ${WRAP:-} ./scripts/run.sh ferrite $S/cuda.cpio $A </dev/null 2>&1 | tr -d '\r' | grep -v '^$' > $S/out.txt || true
 tail -${LINES:-40} $S/out.txt
 fail() { echo "cuda-smoke: FAIL: $*"; exit 1; }
 grep -q '^@@END' $S/out.txt || fail "the guest did not finish (no @@END)"
