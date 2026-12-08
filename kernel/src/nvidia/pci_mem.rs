@@ -45,11 +45,6 @@ use super::{
 };
 
 const NV_VENDOR: u16 = 0x10de;
-const NV_VERSION: &str = "620.73.04";
-
-// `nv_state_t::flags` bits (verified directly from nv.h via layout.c)
-pub const NV_FLAG_USES_MSI: i32 = NV_FLAG_USES_MSI_VAL as i32;
-pub const NV_FLAG_USES_MSIX: i32 = NV_FLAG_USES_MSIX_VAL as i32;
 
 unsafe extern "C" {
     fn rm_wait_for_bar_firewall(sp: *mut c_void, domain: u32, bus: u8, device: u8, function: u8, dev_id: u16, subsys_id: u16) -> u8;
@@ -88,7 +83,7 @@ pub struct NvAlloc {
     pub phys: Vec<u64>,
     /// Buddy allocation order if allocated as a single contiguous run (`Some(order)`).
     pub contig_order: Option<usize>,
-    /// `NV_MEMORY_CACHED=0`, `UNCACHED=1`, `WRITECOMBINED=2`.
+    /// `NV_MEMORY_CACHED`, `NV_MEMORY_UNCACHED` or `NV_MEMORY_WRITECOMBINED`.
     pub cache_type: u32,
     pub contiguous: bool,
     /// True if `NvAlloc` owns and must free the underlying RAM frames.
@@ -572,8 +567,8 @@ pub unsafe extern "C" fn nv_set_dma_address_size(nv: *mut c_void, bits: u32) {
     if nv.is_null() { return }
     let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
     unsafe {
-        *((nv as *mut u8).add(NV_STATE_DMA_MASK) as *mut u64) = mask;
-        let ddev = *((nv as *const u8).add(NV_STATE_DMA_DEV) as *const *mut NvDmaDevice);
+        NV_STATE_DMA_MASK.write(nv as *mut u8, mask);
+        let ddev = NV_STATE_DMA_DEV.read_ptr::<NvDmaDevice>(nv as *const u8);
         if !ddev.is_null() { (*ddev).addr_limit = mask; }
     }
 }
@@ -860,7 +855,7 @@ pub unsafe extern "C" fn nv_start_rc_timer(nv: *mut c_void) -> i32 {
     if nv.is_null() { return -1 }
     let dev = unsafe { NvDevice::from_nv(nv) };
     if dev.rc_timer_running.swap(true, Ordering::AcqRel) { return -1 }
-    unsafe { *((nv as *mut u8).add(NV_STATE_RC_TIMER_ENABLED) as *mut u32) = 1 };
+    unsafe { NV_STATE_RC_TIMER_ENABLED.write(nv as *mut u8, 1) };
     arm_rc_timer(nv as usize);
     0
 }
@@ -870,7 +865,7 @@ pub unsafe extern "C" fn nv_stop_rc_timer(nv: *mut c_void) -> i32 {
     if nv.is_null() { return -1 }
     let dev = unsafe { NvDevice::from_nv(nv) };
     if !dev.rc_timer_running.swap(false, Ordering::AcqRel) { return -1 }
-    unsafe { *((nv as *mut u8).add(NV_STATE_RC_TIMER_ENABLED) as *mut u32) = 0 };
+    unsafe { NV_STATE_RC_TIMER_ENABLED.write(nv as *mut u8, 0) };
     if let Some(k) = dev.rc_timer_key.lock().take() { time::cancel_timer(k); }
     0
 }
@@ -1142,7 +1137,7 @@ pub unsafe extern "C" fn nv_log_error(nv: *mut c_void, err_num: u32, fmt: *const
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_pci_read_gpu_pdi_from_dvsec(nv: *mut c_void, pdi: *mut u64) -> NvStatus {
     if nv.is_null() || pdi.is_null() { return NV_ERR_INVALID_ARGUMENT }
-    let handle = unsafe { *((nv as *const u8).add(NV_STATE_HANDLE) as *const *mut c_void) };
+    let handle = unsafe { NV_STATE_HANDLE.read(nv as *const u8) };
     let Some(d) = unpack_pci_handle(handle) else { return NV_ERR_INVALID_ARGUMENT };
     // Walk PCIe extended capabilities (0x100..0x1000) looking for DVSEC (0x23) with
     // NVIDIA vendor ID (0x10de) and Designated ID 3 (GPU PDI, cap len >= 0x14).
@@ -1348,39 +1343,40 @@ pub fn probe_gpus() {
         // Populate nv_state_t fields required before rm_init_private_state
         unsafe {
             // cached_gpu_info.vbios_version = "??.??.??.??.??\0"
-            let vb = b"??.??.??.??.??\0";
-            core::ptr::copy_nonoverlapping(vb.as_ptr(), nv.add(NV_STATE_VBIOS_VERSION), vb.len());
+            const VB: &[u8] = b"??.??.??.??.??\0";
+            const _: () = assert!(VB.len() <= NV_STATE_VBIOS_VERSION_LEN);
+            core::ptr::copy_nonoverlapping(VB.as_ptr(), nv.add(NV_STATE_VBIOS_VERSION), VB.len());
 
             // pci_info
             let pi = nv.add(NV_STATE_PCI_INFO);
-            *(pi.add(NV_PCI_INFO_DOMAIN) as *mut u32) = 0;
-            *(pi.add(NV_PCI_INFO_BUS) as *mut u8) = pci.bus;
-            *(pi.add(NV_PCI_INFO_SLOT) as *mut u8) = pci.dev;
-            *(pi.add(NV_PCI_INFO_FUNCTION) as *mut u8) = pci.func;
-            *(pi.add(NV_PCI_INFO_VENDOR_ID) as *mut u16) = pci.vendor;
-            *(pi.add(NV_PCI_INFO_DEVICE_ID) as *mut u16) = pci.device;
-            *(nv.add(NV_STATE_SUBSYSTEM_ID) as *mut u16) = pci.sub_device;
-            *(nv.add(NV_STATE_SUBSYSTEM_VENDOR) as *mut u16) = pci.sub_vendor;
-            *(nv.add(NV_STATE_HANDLE) as *mut *mut c_void) = pack_pci_handle(pci.bus, pci.dev, pci.func);
-            *(nv.add(NV_STATE_DMA_DEV) as *mut *mut NvDmaDevice) = d.dma_dev_ptr();
-            *(nv.add(NV_STATE_DMA_MASK) as *mut u64) = 0xffff_ffff;
-            *(nv.add(NV_STATE_CPU_NUMA_NODE_ID) as *mut i32) = -1;
-            *(nv.add(NV_STATE_PRIMARY_VGA) as *mut u8) = is_boot_vga as u8;
+            NV_PCI_INFO_DOMAIN.write(pi, 0);
+            NV_PCI_INFO_BUS.write(pi, pci.bus);
+            NV_PCI_INFO_SLOT.write(pi, pci.dev);
+            NV_PCI_INFO_FUNCTION.write(pi, pci.func);
+            NV_PCI_INFO_VENDOR_ID.write(pi, pci.vendor);
+            NV_PCI_INFO_DEVICE_ID.write(pi, pci.device);
+            NV_STATE_SUBSYSTEM_ID.write(nv, pci.sub_device);
+            NV_STATE_SUBSYSTEM_VENDOR.write(nv, pci.sub_vendor);
+            NV_STATE_HANDLE.write(nv, pack_pci_handle(pci.bus, pci.dev, pci.func));
+            NV_STATE_DMA_DEV.write_ptr(nv, d.dma_dev_ptr());
+            NV_STATE_DMA_MASK.write(nv, 0xffff_ffff);
+            NV_STATE_CPU_NUMA_NODE_ID.write(nv, -1);
+            NV_STATE_PRIMARY_VGA.write(nv, is_boot_vga as u8);
 
             // Collect memory BARs into nv->bars[0..3] (REGS=0, FB=1, IMEM=2)
             let mut mmio_idx = 0usize;
             for (bar_slot, b) in pci.bars.iter().enumerate() {
                 if !b.mmio || b.addr == 0 || b.size == 0 || mmio_idx >= NV_GPU_NUM_BARS { continue }
                 let ap = nv.add(NV_STATE_BARS + mmio_idx * NV_APERTURE_SIZE);
-                *(ap.add(NV_APERTURE_CPU_ADDRESS) as *mut u64) = b.addr;
-                *(ap.add(NV_APERTURE_LEN) as *mut u64) = b.size;
-                *(ap.add(NV_APERTURE_OFFSET) as *mut u32) = 0x10 + (bar_slot as u32) * 4;
+                NV_APERTURE_CPU_ADDRESS.write(ap, b.addr);
+                NV_APERTURE_LEN.write(ap, b.size);
+                NV_APERTURE_OFFSET.write(ap, 0x10 + (bar_slot as u32) * 4); // PCI_BASE_ADDRESS_<bar_slot>
                 mmio_idx += 1;
             }
             let regs_ap = nv.add(NV_STATE_BARS + NV_GPU_BAR_INDEX_REGS * NV_APERTURE_SIZE);
             let fb_ap = nv.add(NV_STATE_BARS + NV_GPU_BAR_INDEX_FB * NV_APERTURE_SIZE);
-            *(nv.add(NV_STATE_REGS) as *mut *mut u8) = regs_ap;
-            *(nv.add(NV_STATE_FB) as *mut *mut u8) = fb_ap;
+            NV_STATE_REGS.write_ptr(nv, regs_ap);
+            NV_STATE_FB.write_ptr(nv, fb_ap);
         }
 
         if unsafe { rm_init_event_locks(core::ptr::null_mut(), nv as *mut c_void) } == 0 {
@@ -1404,7 +1400,7 @@ pub fn probe_gpus() {
 
         // Start per-GPU workqueue and bottom-half ISR worker
         let wq = NvWorkQueue::spawn("nv_gpu_wq");
-        unsafe { *(nv.add(NV_STATE_QUEUE) as *mut *const NvWorkQueue) = wq };
+        unsafe { NV_STATE_QUEUE.write_ptr(nv, wq) };
         spawn_irq_bh_thread(d);
 
         // Configure MSI-X (up to 9 vectors) or MSI fallback
@@ -1424,7 +1420,7 @@ pub fn probe_gpus() {
             }
             if !vecs.is_empty() && pci.enable_msix(&vecs) {
                 d.flags().fetch_or(NV_FLAG_USES_MSIX, Ordering::AcqRel);
-                unsafe { *(nv.add(NV_STATE_INTERRUPT_LINE) as *mut u32) = vecs[0] as u32 };
+                unsafe { NV_STATE_INTERRUPT_LINE.write(nv, vecs[0] as u32) };
                 crate::println!("nvidia: {}: enabled {} MSI-X vector(s) ({}..={})", pci.name(), vecs.len(), vecs[0], vecs[vecs.len() - 1]);
                 irq_ok = true;
             } else {
@@ -1435,7 +1431,7 @@ pub fn probe_gpus() {
             if let Some(v) = crate::irq::alloc_msi_ctx(gpu_irq_handler, nv_ctx) {
                 if pci.enable_msi(v) {
                     d.flags().fetch_or(NV_FLAG_USES_MSI, Ordering::AcqRel);
-                    unsafe { *(nv.add(NV_STATE_INTERRUPT_LINE) as *mut u32) = v as u32 };
+                    unsafe { NV_STATE_INTERRUPT_LINE.write(nv, v as u32) };
                     crate::println!("nvidia: {}: enabled MSI vector {}", pci.name(), v);
                     irq_ok = true;
                 } else {
@@ -1447,7 +1443,7 @@ pub fn probe_gpus() {
             crate::println!("nvidia: {}: WARNING: no MSI-X/MSI vectors allocated", pci.name());
         }
 
-        let req_fw = unsafe { *(nv.add(NV_STATE_REQUEST_FIRMWARE) as *const u8) };
+        let req_fw = unsafe { NV_STATE_REQUEST_FIRMWARE.read(nv) };
         let flags_now = d.flags().load(Ordering::Acquire);
         crate::println!(
             "nvidia: {}: calling rm_init_adapter (GSP-RM boot, request_fw={}, flags={:#x})...",
@@ -1478,7 +1474,7 @@ pub fn probe_gpus() {
         }
 
         let _ = unsafe { rm_get_gpu_uuid_raw(core::ptr::null_mut(), nv as *mut c_void) };
-        d.flags().fetch_or(dev::NV_FLAG_INITIALIZED, Ordering::AcqRel);
+        d.flags().fetch_or(NV_FLAG_INITIALIZED, Ordering::AcqRel);
         dev::publish_gpu(d);
         unsafe { rm_notify_gpu_addition(core::ptr::null_mut(), nv as *mut c_void) };
         crate::println!(

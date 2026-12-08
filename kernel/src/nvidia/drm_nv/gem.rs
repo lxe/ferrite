@@ -56,14 +56,13 @@ impl NvGem {
         let map_mem: FnMapMem = dev.kapi.fn_ptr(NVKMS_KAPI_FN_MAP_MEM);
         let unmap: FnUnmapMem = dev.kapi.fn_ptr(NVKMS_KAPI_FN_UNMAP_MEM);
         let _ = gc6_inc(dev.p_dev);
-        // NVKMS_KAPI_MAPPING_TYPE_USER = 1
-        if map_mem(dev.p_dev, self.kapi_mem, 1, &mut pa_ptr) != 0 && !pa_ptr.is_null() {
+        if map_mem(dev.p_dev, self.kapi_mem, NVKMS_KAPI_MAPPING_TYPE_USER, &mut pa_ptr) != 0 && !pa_ptr.is_null() {
             let pa = pa_ptr as u64;
             match self.vidmem_pa.compare_exchange(0, pa, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => Some(pa),
                 Err(existing) => {
                     // Lost race against concurrent mapper: release duplicate BAR1 + GC6 ref.
-                    unmap(dev.p_dev, self.kapi_mem, 1, pa_ptr as *const c_void);
+                    unmap(dev.p_dev, self.kapi_mem, NVKMS_KAPI_MAPPING_TYPE_USER, pa_ptr as *const c_void);
                     let _ = gc6_dec(dev.p_dev);
                     Some(existing)
                 }
@@ -132,7 +131,7 @@ impl Drop for NvGem {
             if pa != 0 {
                 let unmap: FnUnmapMem = dev.kapi.fn_ptr(NVKMS_KAPI_FN_UNMAP_MEM);
                 let gc6_dec: FnGc6 = dev.kapi.fn_ptr(NVKMS_KAPI_FN_GC6_DEC);
-                unmap(dev.p_dev, self.kapi_mem, 1, pa as *const c_void);
+                unmap(dev.p_dev, self.kapi_mem, NVKMS_KAPI_MAPPING_TYPE_USER, pa as *const c_void);
                 let _ = gc6_dec(dev.p_dev);
             }
             let free_mem: FnFreeMem = dev.kapi.fn_ptr(NVKMS_KAPI_FN_FREE_MEM);

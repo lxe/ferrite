@@ -6,7 +6,7 @@
 use alloc::format;
 use alloc::string::String;
 use core::ffi::c_void;
-use super::os::*;
+use super::{layout::NV_OK, os::*};
 
 /// (name, default). Order and names follow nv_parms[] in nv-reg.h.
 /// Two ferrite choices differ from Linux's defaults: ModifyDeviceFiles is 0
@@ -65,6 +65,10 @@ static mut VALUES: [u32; N] = {
 };
 
 #[repr(C)] pub struct NvParm { name: *const u8, data: *mut u32 }
+const _: () = assert!(
+    size_of::<NvParm>() == super::layout::NV_PARM_SIZE
+        && core::mem::offset_of!(NvParm, data) == super::layout::NV_PARM_DATA
+);
 unsafe impl Sync for NvParm {}
 
 /// nv_parm_t nv_parms[]: the RM core walks it (rm_parse_option_string).

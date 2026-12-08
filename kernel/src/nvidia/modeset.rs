@@ -31,10 +31,6 @@ use super::{
     pci_mem::rm_kernel_rmapi_op,
 };
 
-const NVKMS_CLIENT_USER_SPACE: u32 = 0;
-const NVKMS_CLIENT_KERNEL_SPACE: u32 = 1;
-const NVKMS_IOCTL_IOWR: u32 = 0xc010_6d00;
-const NV_VERSION_CSTR: &[u8] = b"620.73.04\0";
 
 unsafe extern "C" {
     fn nvKmsModuleLoad() -> u8;
@@ -133,8 +129,11 @@ unsafe impl Sync for KapiTable {}
 
 impl KapiTable {
     #[inline]
-    pub fn fn_ptr<F: Copy>(&self, offset: usize) -> F {
-        unsafe { core::ptr::read_unaligned(self.raw.as_ptr().add(offset) as *const F) }
+    /// The function pointer in slot `f`, as the KAPI signature `F` (an
+    /// `extern "C" fn` type, so the same size as the slot).
+    pub fn fn_ptr<F: Copy>(&self, f: Field<*mut c_void>) -> F {
+        const { assert!(size_of::<F>() == size_of::<*mut c_void>()) };
+        unsafe { core::ptr::read_unaligned(f.ptr(self.raw.as_ptr()) as *const F) }
     }
 }
 
@@ -156,13 +155,13 @@ pub fn init() {
 
     let mut tbl = KapiTable { raw: [0u8; NVKMS_KAPI_FUNCS_SIZE] };
     unsafe {
-        *(tbl.raw.as_mut_ptr().add(NVKMS_KAPI_FN_VERSION) as *mut *const u8) = NV_VERSION_CSTR.as_ptr();
+        NVKMS_KAPI_FN_VERSION.write_ptr(tbl.raw.as_mut_ptr(), NV_VERSION_CSTR.as_ptr());
     }
     let got = unsafe { nvKmsKapiGetFunctionsTableInternal(tbl.raw.as_mut_ptr()) };
     if got != 0 {
         KAPI_TABLE.set(tbl);
         NVKMS_READY.store(true, Ordering::Release);
-        crate::println!("nvidia-modeset: NvKmsKapiFunctionsTable ready (620.73.04)");
+        crate::println!("nvidia-modeset: NvKmsKapiFunctionsTable ready ({NV_VERSION})");
     } else {
         crate::println!("nvidia-modeset: nvKmsKapiGetFunctionsTableInternal FAILED");
     }

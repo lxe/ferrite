@@ -66,7 +66,6 @@ impl NvDrmFile {
         let raw_tok = Arc::into_raw(tok.clone()) as *mut c_void;
         let mut cb_handle: *mut c_void = core::ptr::null_mut();
         let reg: FnRegSemCb = d.kapi.fn_ptr(NVKMS_KAPI_FN_REG_SEM_CB);
-        // 0=FAILED, 1=SUCCESS, 2=ALREADY_SIGNALLED
         let res = reg(
             d.p_dev,
             ctx_gem.semsurf,
@@ -78,7 +77,7 @@ impl NvDrmFile {
             &mut cb_handle,
         );
         match res {
-            1 => {
+            NVKMS_KAPI_REG_WAITER_SUCCESS => {
                 let mut cbs = ctx_gem.semsurf_cbs.lock();
                 cbs.retain(|(_, _, t)| !t.fired.load(Ordering::Acquire));
                 if !tok.fired.load(Ordering::Acquire) {
@@ -86,7 +85,7 @@ impl NvDrmFile {
                 }
                 Ok(fence)
             }
-            2 => {
+            NVKMS_KAPI_REG_WAITER_ALREADY_SIGNALLED => {
                 // Already signaled; reclaim the Arc ref we passed to callback
                 drop(unsafe { Arc::from_raw(raw_tok as *const SemCbToken) });
                 fence.signal();
@@ -99,14 +98,15 @@ impl NvDrmFile {
         }
     }
 
-    /// Handle all `DRM_IOCTL_NVIDIA_*` driver-private ioctls (`0x40..=0x5e`).
+    /// Handle all `DRM_IOCTL_NVIDIA_*` driver-private ioctls (`0x40..=0x5f`).
+    /// Struct fields come from `nv_drm_common_ioctl.h` via layout.c.
     fn nvidia_ioctl(&self, nr: u32, b: &mut [u8]) -> KResult<i64> {
         let d = Self::dev();
         match nr {
-            0x41 => { // GEM_IMPORT_NVKMS_MEMORY
-                let mem_size = g64(b, 0);
-                let params_ptr = g64(b, 8);
-                let params_sz = g64(b, 16);
+            DRM_NVIDIA_GEM_IMPORT_NVKMS_MEMORY => {
+                let mem_size = GEM_IMPORT_NVKMS_MEM_SIZE.get(b);
+                let params_ptr = GEM_IMPORT_NVKMS_PARAMS_PTR.get(b);
+                let params_sz = GEM_IMPORT_NVKMS_PARAMS_SIZE.get(b);
                 let imp: FnImportMem = d.kapi.fn_ptr(NVKMS_KAPI_FN_IMPORT_MEM);
                 let is_vm: FnIsBoolMem = d.kapi.fn_ptr(NVKMS_KAPI_FN_IS_VIDMEM);
                 let mem = imp(d.p_dev, mem_size, params_ptr, params_sz);
@@ -125,11 +125,11 @@ impl NvDrmFile {
                     semsurf_index: 0,
                     semsurf_cbs: SpinLock::new(Vec::new()),
                 });
-                p32(b, 24, self.add_gem(g));
+                GEM_IMPORT_NVKMS_HANDLE.set(b, self.add_gem(g));
             }
-            0x42 => { // GEM_IMPORT_USERSPACE_MEMORY
-                let size = g64(b, 0);
-                let addr = g64(b, 8);
+            DRM_NVIDIA_GEM_IMPORT_USERSPACE_MEMORY => {
+                let size = GEM_IMPORT_USER_SIZE.get(b);
+                let addr = GEM_IMPORT_USER_ADDRESS.get(b);
                 if size == 0 || (addr & 0xfff) != 0 || (size & 0xfff) != 0 { return Err(EINVAL) }
                 let npages = (size / 4096) as usize;
                 let pfns = crate::task::current().mm().pin_user_pages(addr, npages, true)?;
@@ -148,64 +148,73 @@ impl NvDrmFile {
                     semsurf_index: 0,
                     semsurf_cbs: SpinLock::new(Vec::new()),
                 });
-                p32(b, 16, self.add_gem(g));
+                GEM_IMPORT_USER_HANDLE.set(b, self.add_gem(g));
             }
-            0x43 => { // GET_DEV_INFO (36B)
-                p32(b, 0, d.gpu_id);
-                p32(b, 4, 0); // mig_device
-                p32(b, 8, 0); // primary_index
-                p32(b, 12, 1); // supports_alloc
-                p32(b, 16, d.generic_page_kind as u32);
-                p32(b, 20, if d.generic_page_kind == 0x06 { 2 } else { 0 });
-                p32(b, 24, 1); // sector_layout
-                p32(b, 28, 1); // supports_sync_fd
-                p32(b, 32, (d.semsurf_stride != 0) as u32);
+            DRM_NVIDIA_GET_DEV_INFO => {
+                DEV_INFO_GPU_ID.set(b, d.gpu_id);
+                DEV_INFO_MIG_DEVICE.set(b, 0);
+                DEV_INFO_PRIMARY_INDEX.set(b, 0);
+                DEV_INFO_SUPPORTS_ALLOC.set(b, 1);
+                DEV_INFO_GENERIC_PAGE_KIND.set(b, d.generic_page_kind as u32);
+                DEV_INFO_PAGE_KIND_GENERATION.set(b, if d.generic_page_kind == 0x06 { 2 } else { 0 });
+                DEV_INFO_SECTOR_LAYOUT.set(b, 1);
+                DEV_INFO_SUPPORTS_SYNC_FD.set(b, 1);
+                DEV_INFO_SUPPORTS_SEMSURF.set(b, (d.semsurf_stride != 0) as u32);
             }
-            0x44 | 0x4f => {} // FENCE_SUPPORTED / DMABUF_SUPPORTED -> 0
-            0x48 => { // GET_CLIENT_CAPABILITY
+            DRM_NVIDIA_FENCE_SUPPORTED | DRM_NVIDIA_DMABUF_SUPPORTED => {} // -> 0
+            DRM_NVIDIA_GET_CLIENT_CAPABILITY => {
                 if self.is_render { return Err(EACCES) }
-                let v = match g64(b, 0) {
+                let v = match CLIENT_CAP_CAPABILITY.get(b) {
                     1 => self.stereo_cap.load(Ordering::Relaxed) as u64,
                     2 => self.univ_planes_cap.load(Ordering::Relaxed) as u64,
                     3 => self.atomic_cap.load(Ordering::Relaxed) as u64,
                     _ => return Err(EINVAL),
                 };
-                p64(b, 8, v);
+                CLIENT_CAP_VALUE.set(b, v);
             }
-            0x49 | 0x4d => { // GEM_EXPORT_NVKMS_MEMORY / GEM_EXPORT_DMABUF_MEMORY
-                if g32(b, 4) != 0 { return Err(EINVAL) }
-                let gem = self.gem(g32(b, 0))?;
+            DRM_NVIDIA_GEM_EXPORT_NVKMS_MEMORY | DRM_NVIDIA_GEM_EXPORT_DMABUF_MEMORY => {
+                const _: () = assert!(
+                    GEM_EXPORT_NVKMS_HANDLE.off == GEM_EXPORT_DMABUF_HANDLE.off
+                        && GEM_EXPORT_NVKMS_PAD.off == GEM_EXPORT_DMABUF_PAD.off
+                        && GEM_EXPORT_NVKMS_PARAMS_PTR.off == GEM_EXPORT_DMABUF_PARAMS_PTR.off
+                        && GEM_EXPORT_NVKMS_PARAMS_SIZE.off == GEM_EXPORT_DMABUF_PARAMS_SIZE.off
+                );
+                if GEM_EXPORT_NVKMS_PAD.get(b) != 0 { return Err(EINVAL) }
+                let gem = self.gem(GEM_EXPORT_NVKMS_HANDLE.get(b))?;
                 if gem.kapi_mem.is_null() { return Err(EINVAL) }
                 let exp: FnExportMem = d.kapi.fn_ptr(NVKMS_KAPI_FN_EXPORT_MEM);
-                if exp(d.p_dev, gem.kapi_mem, g64(b, 8), g64(b, 16)) == 0 { return Err(EINVAL) }
+                if exp(d.p_dev, gem.kapi_mem, GEM_EXPORT_NVKMS_PARAMS_PTR.get(b), GEM_EXPORT_NVKMS_PARAMS_SIZE.get(b)) == 0 {
+                    return Err(EINVAL);
+                }
             }
-            0x4a => { // GEM_MAP_OFFSET
-                if g32(b, 4) != 0 { return Err(EINVAL) }
-                let gem = self.gem(g32(b, 0))?;
-                p64(b, 8, gem.id << 32);
+            DRM_NVIDIA_GEM_MAP_OFFSET => {
+                if GEM_MAP_OFFSET_PAD.get(b) != 0 { return Err(EINVAL) }
+                let gem = self.gem(GEM_MAP_OFFSET_HANDLE.get(b))?;
+                GEM_MAP_OFFSET_OFFSET.set(b, gem.id << 32);
             }
-            0x4b => { // GEM_ALLOC_NVKMS_MEMORY (24B)
-                let block_linear = b[4];
-                let mut compressible = b[5];
-                let pad0 = u16::from_ne_bytes([b[6], b[7]]);
-                let mem_size = g64(b, 8);
-                let flags = g32(b, 16);
-                let pad1 = g32(b, 20);
-                if pad0 != 0 || pad1 != 0 || mem_size == 0 { return Err(EINVAL) }
-                let no_scanout = (flags & 1) != 0;
+            DRM_NVIDIA_GEM_ALLOC_NVKMS_MEMORY => {
+                let block_linear = GEM_ALLOC_BLOCK_LINEAR.get(b);
+                let mut compressible = GEM_ALLOC_COMPRESSIBLE.get(b);
+                let mem_size = GEM_ALLOC_MEMORY_SIZE.get(b);
+                let flags = GEM_ALLOC_FLAGS.get(b);
+                if GEM_ALLOC_PAD0.get(b) != 0 || GEM_ALLOC_PAD1.get(b) != 0 || mem_size == 0 { return Err(EINVAL) }
+                let no_scanout = (flags & NV_GEM_ALLOC_NO_SCANOUT) != 0;
                 let mut params = [0u8; NVKMS_ALLOC_MEM_SIZE];
-                p32(&mut params, NVKMS_ALLOC_MEM_LAYOUT, if block_linear != 0 { 0 } else { 1 });
-                p32(&mut params, NVKMS_ALLOC_MEM_TYPE, if no_scanout { 2 } else { 0 });
-                p64(&mut params, NVKMS_ALLOC_MEM_BYTES, mem_size);
-                params[NVKMS_ALLOC_MEM_NO_CACHE] = 0;
-                params[NVKMS_ALLOC_MEM_VIDMEM] = d.has_vidmem as u8;
-                unsafe { *(params.as_mut_ptr().add(NVKMS_ALLOC_MEM_COMPR) as *mut *mut u8) = &mut compressible };
+                NVKMS_ALLOC_MEM_LAYOUT.set(&mut params, if block_linear != 0 { NVKMS_LAYOUT_BLOCK_LINEAR } else { NVKMS_LAYOUT_PITCH });
+                NVKMS_ALLOC_MEM_TYPE.set(
+                    &mut params,
+                    if no_scanout { NVKMS_KAPI_ALLOCATION_TYPE_OFFSCREEN } else { NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT },
+                );
+                NVKMS_ALLOC_MEM_BYTES.set(&mut params, mem_size);
+                NVKMS_ALLOC_MEM_NO_CACHE.set(&mut params, 0);
+                NVKMS_ALLOC_MEM_VIDMEM.set(&mut params, d.has_vidmem as u8);
+                NVKMS_ALLOC_MEM_COMPR.set_ptr(&mut params, &raw mut compressible);
 
                 let alloc_mem: FnAllocMem = d.kapi.fn_ptr(NVKMS_KAPI_FN_ALLOC_MEM);
                 let is_vm: FnIsBoolMem = d.kapi.fn_ptr(NVKMS_KAPI_FN_IS_VIDMEM);
                 let mut mem = alloc_mem(d.p_dev, params.as_mut_ptr());
                 if mem.is_null() && no_scanout && d.has_vidmem {
-                    params[NVKMS_ALLOC_MEM_VIDMEM] = 0;
+                    NVKMS_ALLOC_MEM_VIDMEM.set(&mut params, 0);
                     mem = alloc_mem(d.p_dev, params.as_mut_ptr());
                 }
                 if mem.is_null() { return Err(ENOMEM) }
@@ -223,57 +232,69 @@ impl NvDrmFile {
                     semsurf_index: 0,
                     semsurf_cbs: SpinLock::new(Vec::new()),
                 });
-                p32(b, 0, self.add_gem(g));
-                b[5] = compressible;
+                GEM_ALLOC_HANDLE.set(b, self.add_gem(g));
+                GEM_ALLOC_COMPRESSIBLE.set(b, compressible);
             }
-            0x4e => { // GEM_IDENTIFY_OBJECT
-                let ty = match self.gem(g32(b, 0)) {
+            DRM_NVIDIA_GEM_IDENTIFY_OBJECT => {
+                let ty = match self.gem(GEM_IDENTIFY_HANDLE.get(b)) {
                     Ok(g) => match g.kind {
-                        GemKind::NvKms => 0u32,
-                        GemKind::DmaBuf => 1,
-                        GemKind::UserMemory => 2,
-                        GemKind::SemSurfFenceCtx => 0x7fff_ffff,
+                        GemKind::NvKms => NV_GEM_OBJECT_NVKMS,
+                        GemKind::DmaBuf => NV_GEM_OBJECT_DMABUF,
+                        GemKind::UserMemory => NV_GEM_OBJECT_USERMEMORY,
+                        GemKind::SemSurfFenceCtx => NV_GEM_OBJECT_UNKNOWN,
                     },
-                    Err(_) => 0x7fff_ffff,
+                    Err(_) => NV_GEM_OBJECT_UNKNOWN,
                 };
-                p32(b, 4, ty);
+                GEM_IDENTIFY_OBJECT_TYPE.set(b, ty);
             }
-            0x50 => { // GET_DPY_ID_FOR_CONNECTOR_ID
-                let cid = g32(b, 0);
+            DRM_NVIDIA_GET_DPY_ID_FOR_CONNECTOR_ID => {
+                let cid = DPY_FOR_CONN_CONNECTOR_ID.get(b);
                 let k = d.kms.lock();
                 let dpy = k.connectors.iter().find(|c| c.id == cid).map(|c| c.dpy_handle).ok_or(ENOENT)?;
-                p32(b, 4, dpy);
+                DPY_FOR_CONN_DPY_ID.set(b, dpy);
             }
-            0x51 => { // GET_CONNECTOR_ID_FOR_DPY_ID
-                let dpy = g32(b, 0);
+            DRM_NVIDIA_GET_CONNECTOR_ID_FOR_DPY_ID => {
+                let dpy = CONN_FOR_DPY_DPY_ID.get(b);
                 let k = d.kms.lock();
                 let cid = k.connectors.iter().find(|c| c.dpy_handle == dpy).map(|c| c.id).ok_or(ENOENT)?;
-                p32(b, 4, cid);
+                CONN_FOR_DPY_CONNECTOR_ID.set(b, cid);
             }
-            0x52 => { // GRANT_PERMISSIONS
+            DRM_NVIDIA_GRANT_PERMISSIONS => {
                 if !self.is_master() { return Err(EACCES) }
-                let (fd, dpy, ty) = (g32(b, 0) as i32, g32(b, 4), g32(b, 8));
-                let ok = match ty {
-                    2 => { let f: FnGrantPerms = d.kapi.fn_ptr(NVKMS_KAPI_FN_GRANT_PERMS); f(fd, d.p_dev, 0, dpy) }
-                    3 => { let f: FnGrantSub = d.kapi.fn_ptr(NVKMS_KAPI_FN_GRANT_SUB_OWNER); f(fd, d.p_dev) }
+                let (fd, dpy) = (GRANT_PERMS_FD.get(b), GRANT_PERMS_DPY_ID.get(b));
+                let ok = match GRANT_PERMS_TYPE.get(b) {
+                    NV_DRM_PERMISSIONS_TYPE_MODESET => {
+                        let f: FnGrantPerms = d.kapi.fn_ptr(NVKMS_KAPI_FN_GRANT_PERMS);
+                        f(fd, d.p_dev, 0, dpy)
+                    }
+                    NV_DRM_PERMISSIONS_TYPE_SUB_OWNER => {
+                        let f: FnGrantSub = d.kapi.fn_ptr(NVKMS_KAPI_FN_GRANT_SUB_OWNER);
+                        f(fd, d.p_dev)
+                    }
                     _ => return Err(EINVAL),
                 };
                 if ok == 0 { return Err(EINVAL) }
             }
-            0x53 => { // REVOKE_PERMISSIONS
+            DRM_NVIDIA_REVOKE_PERMISSIONS => {
                 if !self.is_master() { return Err(EACCES) }
-                let (dpy, ty) = (g32(b, 0), g32(b, 4));
-                let ok = match ty {
-                    2 => { let f: FnRevokePerms = d.kapi.fn_ptr(NVKMS_KAPI_FN_REVOKE_PERMS); f(d.p_dev, 0, dpy) }
-                    3 => { let f: FnRevokeSub = d.kapi.fn_ptr(NVKMS_KAPI_FN_REVOKE_SUB_OWNER); f(d.p_dev) }
+                let dpy = REVOKE_PERMS_DPY_ID.get(b);
+                let ok = match REVOKE_PERMS_TYPE.get(b) {
+                    NV_DRM_PERMISSIONS_TYPE_MODESET => {
+                        let f: FnRevokePerms = d.kapi.fn_ptr(NVKMS_KAPI_FN_REVOKE_PERMS);
+                        f(d.p_dev, 0, dpy)
+                    }
+                    NV_DRM_PERMISSIONS_TYPE_SUB_OWNER => {
+                        let f: FnRevokeSub = d.kapi.fn_ptr(NVKMS_KAPI_FN_REVOKE_SUB_OWNER);
+                        f(d.p_dev)
+                    }
                     _ => return Err(EINVAL),
                 };
                 if ok == 0 { return Err(EINVAL) }
             }
-            0x54 => { // SEMSURF_FENCE_CTX_CREATE (32B)
-                let index = g64(b, 0);
-                let ptr = g64(b, 8);
-                let sz = g64(b, 16);
+            DRM_NVIDIA_SEMSURF_FENCE_CTX_CREATE => {
+                let index = SEMSURF_CTX_INDEX.get(b);
+                let ptr = SEMSURF_CTX_PARAMS_PTR.get(b);
+                let sz = SEMSURF_CTX_PARAMS_SIZE.get(b);
                 let imp: FnImportSemSurf = d.kapi.fn_ptr(NVKMS_KAPI_FN_IMPORT_SEMSURF);
                 let mut sem_map: *mut c_void = core::ptr::null_mut();
                 let mut max_map: *mut c_void = core::ptr::null_mut();
@@ -293,20 +314,20 @@ impl NvDrmFile {
                     semsurf_index: index,
                     semsurf_cbs: SpinLock::new(Vec::new()),
                 });
-                p32(b, 24, self.add_gem(g));
+                SEMSURF_CTX_HANDLE.set(b, self.add_gem(g));
             }
-            0x55 => { // SEMSURF_FENCE_CREATE (24B)
-                let ctx = self.gem(g32(b, 0))?;
-                let wait_val = g64(b, 8);
+            DRM_NVIDIA_SEMSURF_FENCE_CREATE => {
+                let ctx = self.gem(SEMSURF_CREATE_CTX_HANDLE.get(b))?;
+                let wait_val = SEMSURF_CREATE_WAIT_VALUE.get(b);
                 let fence = self.create_semsurf_fence(&ctx, wait_val)?;
                 let fd = SyncFile::create_fd(fence, true)?;
-                p32(b, 16, fd as u32);
+                SEMSURF_CREATE_FD.set(b, fd);
             }
-            0x56 => { // SEMSURF_FENCE_WAIT (24B)
-                let ctx = self.gem(g32(b, 0))?;
-                let fd = g32(b, 4) as i32;
-                let pre = g64(b, 8);
-                let post = g64(b, 16);
+            DRM_NVIDIA_SEMSURF_FENCE_WAIT => {
+                let ctx = self.gem(SEMSURF_WAIT_CTX_HANDLE.get(b))?;
+                let fd = SEMSURF_WAIT_FD.get(b);
+                let pre = SEMSURF_WAIT_PRE_VALUE.get(b);
+                let post = SEMSURF_WAIT_POST_VALUE.get(b);
                 if pre >= post || ctx.semsurf.is_null() { return Err(EINVAL) }
                 let fence = SyncFile::from_fd(fd)?;
                 // Hold Arc<NvGem> to prevent UAF and defer NVKMS KAPI registration onto
@@ -326,30 +347,30 @@ impl NvDrmFile {
                     });
                 });
             }
-            0x57 => { // SEMSURF_FENCE_ATTACH (24B)
-                let target = self.gem(g32(b, 0))?;
-                let ctx = self.gem(g32(b, 4))?;
-                let wait_val = g64(b, 16);
+            DRM_NVIDIA_SEMSURF_FENCE_ATTACH => {
+                let target = self.gem(SEMSURF_ATTACH_HANDLE.get(b))?;
+                let ctx = self.gem(SEMSURF_ATTACH_CTX_HANDLE.get(b))?;
+                let wait_val = SEMSURF_ATTACH_WAIT_VALUE.get(b);
                 let fence = self.create_semsurf_fence(&ctx, wait_val)?;
                 *target.resv_fence.lock() = Some(fence);
             }
-            0x58 => { // GET_DRM_FILE_UNIQUE_ID
-                p64(b, 0, self.unique_id);
+            DRM_NVIDIA_GET_DRM_FILE_UNIQUE_ID => {
+                FILE_UNIQUE_ID.set(b, self.unique_id);
             }
-            0x5d => { // SEMSURF_EXPORT_TO_SYNCOBJ_POINT (24B)
-                let ctx = self.gem(g32(b, 0))?;
-                let so = self.syncobjs.get(g32(b, 4))?;
-                let wait_val = g64(b, 8);
-                let pt = g64(b, 16);
+            DRM_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT => {
+                let ctx = self.gem(SEMSURF_EXPORT_CTX_HANDLE.get(b))?;
+                let so = self.syncobjs.get(SEMSURF_EXPORT_SYNCOBJ.get(b))?;
+                let wait_val = SEMSURF_EXPORT_WAIT_VALUE.get(b);
+                let pt = SEMSURF_EXPORT_POINT.get(b);
                 let fence = self.create_semsurf_fence(&ctx, wait_val)?;
                 so.add_point(pt, fence);
             }
-            0x5e => { // SYNCOBJ_GET_SYNCFD (16B)
-                let so = self.syncobjs.get(g32(b, 0))?;
-                let pt = g64(b, 8);
+            DRM_NVIDIA_SYNCOBJ_GET_SYNCFD => {
+                let so = self.syncobjs.get(SYNCOBJ_SYNCFD_HANDLE.get(b))?;
+                let pt = SYNCOBJ_SYNCFD_POINT.get(b);
                 let fence = so.find_fence(pt).ok_or(ENOENT)?;
                 let fd = SyncFile::create_fd(fence, true)?;
-                p32(b, 4, fd as u32);
+                SYNCOBJ_SYNCFD_FD.set(b, fd);
             }
             _ => return Err(EINVAL),
         }
@@ -363,29 +384,26 @@ impl NvDrmFile {
         let mut surface: *mut c_void = core::ptr::null_mut();
         if !gem.kapi_mem.is_null() {
             let mut sp = [0u8; NVKMS_CREATE_SURF_SIZE];
-            unsafe {
-                let p0 = sp.as_mut_ptr().add(NVKMS_CREATE_SURF_PLANES);
-                *(p0 as *mut *mut c_void) = gem.kapi_mem;
-                *(p0.add(8) as *mut u32) = offset;
-                *(p0.add(12) as *mut u32) = pitch;
-            }
-            p32(&mut sp, NVKMS_CREATE_SURF_W, w);
-            p32(&mut sp, NVKMS_CREATE_SURF_H, h);
-            p32(&mut sp, NVKMS_CREATE_SURF_FMT, nvkms_fmt);
+            NVKMS_CREATE_SURF_PLANE0_MEM.set(&mut sp, gem.kapi_mem);
+            NVKMS_CREATE_SURF_PLANE0_OFFSET.set(&mut sp, offset);
+            NVKMS_CREATE_SURF_PLANE0_PITCH.set(&mut sp, pitch);
+            NVKMS_CREATE_SURF_W.set(&mut sp, w);
+            NVKMS_CREATE_SURF_H.set(&mut sp, h);
+            NVKMS_CREATE_SURF_FMT.set(&mut sp, nvkms_fmt);
             if has_mod {
                 // Reject DRM_FORMAT_MOD_INVALID (0x00ff_ffff_ffff_ffff)
                 if modifier == 0x00ff_ffff_ffff_ffff { return Err(EINVAL) }
-                sp[NVKMS_CREATE_SURF_EXPLICIT] = 1;
+                NVKMS_CREATE_SURF_EXPLICIT.set(&mut sp, 1);
                 if modifier == 0 {
-                    p32(&mut sp, NVKMS_CREATE_SURF_LAYOUT, 1); // Pitch
+                    NVKMS_CREATE_SURF_LAYOUT.set(&mut sp, NVKMS_LAYOUT_PITCH);
                 } else {
                     // Require NVIDIA vendor (0x03<<56), 2D block-linear (0x10),
                     // and uncompressed (compression bits [25:23] == 0).
                     if (modifier >> 56) != 0x03 || (modifier & 0x10) == 0 || ((modifier >> 23) & 0x7) != 0 {
                         return Err(EINVAL);
                     }
-                    p32(&mut sp, NVKMS_CREATE_SURF_LAYOUT, 0); // BlockLinear
-                    sp[NVKMS_CREATE_SURF_LOG2Y] = (modifier & 0xf) as u8;
+                    NVKMS_CREATE_SURF_LAYOUT.set(&mut sp, NVKMS_LAYOUT_BLOCK_LINEAR);
+                    NVKMS_CREATE_SURF_LOG2Y.set(&mut sp, (modifier & 0xf) as u8);
                 }
             }
             let create: FnCreateSurf = d.kapi.fn_ptr(NVKMS_KAPI_FN_CREATE_SURF);
@@ -409,7 +427,7 @@ impl NvDrmFile {
         fb: Option<&Arc<NvFb>>,
         rect: Option<(u16, u16, u16, u16, i16, i16, u16, u16)>,
         in_fence: Option<Arc<DrmFence>>,
-        mode_flags: u8,
+        mode_flags: u16,
         hw_flip_event: bool,
         want_event: Option<u64>,
         test_only: bool,
@@ -421,37 +439,33 @@ impl NvDrmFile {
         }
         let mut req = vec![0u8; NVKMS_REQ_CFG_SIZE];
         let mut reply = vec![0u8; NVKMS_REPLY_CFG_SIZE];
-        p32(&mut req, NVKMS_REQ_CFG_HEADS_MASK, 1u32 << head);
+        NVKMS_REQ_CFG_HEADS_MASK.set(&mut req, 1u32 << head);
 
-        let h_off = NVKMS_REQ_CFG_HEADS + (head as usize) * NVKMS_HEAD_CFG_SIZE;
-        let mc_off = h_off + NVKMS_HEAD_CFG_MODECFG;
-        // Per nvidia-drm-crtc.c / nvidia-drm-connector.c / nvkms-kapi.c:
-        // - olutFpNormScale MUST default to NVKMS_OLUT_FP_NORM_SCALE_DEFAULT (0xFFFF_FFFF)
-        // - colorFormat MUST default to NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN (3)
-        p32(&mut req, mc_off + NVKMS_HEAD_MODECFG_OLUT_SCALE, 0xFFFF_FFFF);
-        p32(&mut req, mc_off + NVKMS_HEAD_MODECFG_COLOR_FMT, 3);
-        req[mc_off + NVKMS_HEAD_MODECFG_ACTIVE] = active as u8;
+        // This head's NvKmsKapiHeadRequestedConfig.
+        let hc = &mut req[NVKMS_REQ_CFG_HEADS + (head as usize) * NVKMS_HEAD_CFG_SIZE..][..NVKMS_HEAD_CFG_SIZE];
+        // Per nvidia-drm-crtc.c / nvidia-drm-connector.c / nvkms-kapi.c, olutFpNormScale
+        // and colorFormat MUST start at these defaults.
+        NVKMS_HEAD_OLUT_SCALE.set(hc, NVKMS_OLUT_FP_NORM_SCALE_DEFAULT);
+        NVKMS_HEAD_COLOR_FMT.set(hc, NV_KMS_REQUESTED_COLOR_FORMAT_UNKNOWN);
+        NVKMS_HEAD_ACTIVE.set(hc, active as u8);
         if active {
-            let ndpy = displays.len().min(16);
-            p32(&mut req, mc_off + NVKMS_HEAD_MODECFG_NUM_DPY, ndpy as u32);
+            let ndpy = displays.len().min(NVKMS_KAPI_MAX_CLONE_DISPLAYS);
+            NVKMS_HEAD_NUM_DPY.set(hc, ndpy as u32);
             for (i, &dpy) in displays.iter().take(ndpy).enumerate() {
-                p32(&mut req, mc_off + NVKMS_HEAD_MODECFG_DPYS + i * 4, dpy);
+                NVKMS_HEAD_DPY0.at(i * size_of::<u32>()).set(hc, dpy);
             }
             if let Some(m) = mode {
-                req[mc_off + NVKMS_HEAD_MODECFG_MODE..mc_off + NVKMS_HEAD_MODECFG_MODE + NVKMS_DPY_MODE_SIZE]
-                    .copy_from_slice(&m.raw_kapi);
+                hc[NVKMS_HEAD_MODE..NVKMS_HEAD_MODE + NVKMS_DPY_MODE_SIZE].copy_from_slice(&m.raw_kapi);
             }
         }
-        req[h_off + NVKMS_HEAD_CFG_FLAGS] = mode_flags;
+        NVKMS_HEAD_CFG_FLAGS.set(hc, mode_flags);
 
-        // Primary layer (layer 0): NvKmsKapiLayerConfig uses u16/i16 for src/dst geometry,
-        // and MUST carry NVKMS_IDENTITY_CSC_MATRIX (0x10000 on 3x4 diagonal) or KmsSetMode
-        // programs an all-zero CSC matrix resulting in a 100% black screen!
-        let l_off = h_off + NVKMS_HEAD_CFG_LAYERS;
-        let csc_off = l_off + NVKMS_LAYER_CFG_CSC;
-        p32(&mut req, csc_off + 0, 0x0001_0000);  // m[0][0] = 1.0 (S15.16)
-        p32(&mut req, csc_off + 20, 0x0001_0000); // m[1][1] = 1.0 (S15.16)
-        p32(&mut req, csc_off + 40, 0x0001_0000); // m[2][2] = 1.0 (S15.16)
+        // Primary layer (layer 0) MUST carry NVKMS_IDENTITY_CSC_MATRIX (1.0 in S15.16 on the
+        // 3x4 diagonal) or KmsSetMode programs an all-zero CSC matrix: a 100% black screen.
+        let lc = &mut hc[NVKMS_HEAD_LAYER0..];
+        NVKMS_LAYER_CSC_M00.set(lc, 0x0001_0000);
+        NVKMS_LAYER_CSC_M11.set(lc, 0x0001_0000);
+        NVKMS_LAYER_CSC_M22.set(lc, 0x0001_0000);
         if let Some(fb) = fb {
             let (sx, sy, sw, sh, dx, dy, dw, dh) = rect.unwrap_or((
                 0,
@@ -463,22 +477,28 @@ impl NvDrmFile {
                 mode.map(|m| m.w as u16).unwrap_or(fb.w as u16),
                 mode.map(|m| m.h as u16).unwrap_or(fb.h as u16),
             ));
-            unsafe { *(req.as_mut_ptr().add(l_off + NVKMS_LAYER_CFG_SURFACE) as *mut *mut c_void) = fb.surface };
-            req[l_off + NVKMS_LAYER_CFG_MIN_PRESENT] = 1;
-            req[l_off + NVKMS_LAYER_CFG_TEARING] = 0;
-            p16(&mut req, l_off + NVKMS_LAYER_CFG_SRCX, sx);
-            p16(&mut req, l_off + NVKMS_LAYER_CFG_SRCY, sy);
-            p16(&mut req, l_off + NVKMS_LAYER_CFG_SRCW, if sw == 0 { fb.w as u16 } else { sw });
-            p16(&mut req, l_off + NVKMS_LAYER_CFG_SRCH, if sh == 0 { fb.h as u16 } else { sh });
-            p16(&mut req, l_off + NVKMS_LAYER_CFG_DSTX, dx as u16);
-            p16(&mut req, l_off + NVKMS_LAYER_CFG_DSTY, dy as u16);
-            p16(&mut req, l_off + NVKMS_LAYER_CFG_DSTW, if dw == 0 { mode.map(|m| m.w as u16).unwrap_or(fb.w as u16) } else { dw });
-            p16(&mut req, l_off + NVKMS_LAYER_CFG_DSTH, if dh == 0 { mode.map(|m| m.h as u16).unwrap_or(fb.h as u16) } else { dh });
-            // surfaceChanged | srcXYChanged | srcWHChanged | dstXYChanged | dstWHChanged = 0x1f
-            req[l_off + NVKMS_LAYER_CFG_FLAGS] = 0x1f;
+            NVKMS_LAYER_SURFACE.set(lc, fb.surface);
+            NVKMS_LAYER_MIN_PRESENT.set(lc, 1);
+            NVKMS_LAYER_TEARING.set(lc, 0);
+            NVKMS_LAYER_SRCX.set(lc, sx);
+            NVKMS_LAYER_SRCY.set(lc, sy);
+            NVKMS_LAYER_SRCW.set(lc, if sw == 0 { fb.w as u16 } else { sw });
+            NVKMS_LAYER_SRCH.set(lc, if sh == 0 { fb.h as u16 } else { sh });
+            NVKMS_LAYER_DSTX.set(lc, dx);
+            NVKMS_LAYER_DSTY.set(lc, dy);
+            NVKMS_LAYER_DSTW.set(lc, if dw == 0 { mode.map(|m| m.w as u16).unwrap_or(fb.w as u16) } else { dw });
+            NVKMS_LAYER_DSTH.set(lc, if dh == 0 { mode.map(|m| m.h as u16).unwrap_or(fb.h as u16) } else { dh });
+            NVKMS_LAYER_FLAGS.set(
+                lc,
+                NVKMS_LAYER_FLAG_SURFACE_CHANGED
+                    | NVKMS_LAYER_FLAG_SRC_XY_CHANGED
+                    | NVKMS_LAYER_FLAG_SRC_WH_CHANGED
+                    | NVKMS_LAYER_FLAG_DST_XY_CHANGED
+                    | NVKMS_LAYER_FLAG_DST_WH_CHANGED,
+            );
         } else if active {
             // Blanking an active CRTC (FB_ID=0 with mode_flags==0): mark surfaceChanged with surface=NULL
-            req[l_off + NVKMS_LAYER_CFG_FLAGS] = 0x01;
+            NVKMS_LAYER_FLAGS.set(lc, NVKMS_LAYER_FLAG_SURFACE_CHANGED);
         }
 
         // Wait for any explicit/implicit GPU rendering fence before scanout flip
@@ -509,7 +529,7 @@ impl NvDrmFile {
         let apply: FnApplyCfg = d.kapi.fn_ptr(NVKMS_KAPI_FN_APPLY_MODESET);
         let ok = apply(d.p_dev, req.as_ptr(), reply.as_mut_ptr(), (!test_only) as u8);
         if ok == 0 {
-            let flip_res = g32(&reply, 0);
+            let flip_res = NVKMS_REPLY_FLIP_RESULT.get(&reply);
             if !test_only {
                 crate::println!(
                     "nvidia-drm: apply_modeset FAILED head={} active={} dpys={:?} mode={:?} fb={} flags={:#x} flipResult={}",
@@ -522,8 +542,8 @@ impl NvDrmFile {
                     let _ = c.pending_flips.pop_back();
                 }
             }
-            // NV_KMS_FLIP_RESULT_IN_PROGRESS = 2 -> EBUSY so wlroots retries cleanly
-            return Err(if flip_res == 2 { EBUSY } else { EINVAL });
+            // A flip still in progress -> EBUSY so wlroots retries cleanly
+            return Err(if flip_res == NV_KMS_FLIP_RESULT_IN_PROGRESS { EBUSY } else { EINVAL });
         }
         if !test_only {
             static FIRST_MODESET_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -767,14 +787,12 @@ impl NvDrmFile {
                 let size = (pitch as u64 * h as u64).next_multiple_of(4096);
                 let mut params = [0u8; NVKMS_ALLOC_MEM_SIZE];
                 let mut compressible: u8 = 0;
-                p32(&mut params, NVKMS_ALLOC_MEM_LAYOUT, 1); // Pitch
-                p32(&mut params, NVKMS_ALLOC_MEM_TYPE, 0);   // SCANOUT
-                p64(&mut params, NVKMS_ALLOC_MEM_BYTES, size);
-                params[NVKMS_ALLOC_MEM_NO_CACHE] = 1;
-                params[NVKMS_ALLOC_MEM_VIDMEM] = d.has_vidmem as u8;
-                unsafe {
-                    *(params.as_mut_ptr().add(NVKMS_ALLOC_MEM_COMPR) as *mut *mut u8) = &mut compressible;
-                }
+                NVKMS_ALLOC_MEM_LAYOUT.set(&mut params, NVKMS_LAYOUT_PITCH);
+                NVKMS_ALLOC_MEM_TYPE.set(&mut params, NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT);
+                NVKMS_ALLOC_MEM_BYTES.set(&mut params, size);
+                NVKMS_ALLOC_MEM_NO_CACHE.set(&mut params, 1);
+                NVKMS_ALLOC_MEM_VIDMEM.set(&mut params, d.has_vidmem as u8);
+                NVKMS_ALLOC_MEM_COMPR.set_ptr(&mut params, &raw mut compressible);
                 let alloc_mem: FnAllocMem = d.kapi.fn_ptr(NVKMS_KAPI_FN_ALLOC_MEM);
                 let is_vm: FnIsBoolMem = d.kapi.fn_ptr(NVKMS_KAPI_FN_IS_VIDMEM);
                 let mem = alloc_mem(d.p_dev, params.as_mut_ptr());
@@ -1029,10 +1047,14 @@ impl NvDrmFile {
                     if !old_cr.active && !cr.active {
                         continue;
                     }
-                    let mut mode_flags = 0u8;
-                    if cr.active != old_cr.active { mode_flags |= 1 << 0; }
-                    if dpys != old_dpys || (allow_modeset && cr.active != old_cr.active) { mode_flags |= 1 << 1; }
-                    if cr.mode_blob_id != old_cr.mode_blob_id || (allow_modeset && cr.active && !old_cr.active) { mode_flags |= 1 << 2; }
+                    let mut mode_flags = 0u16;
+                    if cr.active != old_cr.active { mode_flags |= NVKMS_HEAD_FLAG_ACTIVE_CHANGED; }
+                    if dpys != old_dpys || (allow_modeset && cr.active != old_cr.active) {
+                        mode_flags |= NVKMS_HEAD_FLAG_DISPLAYS_CHANGED;
+                    }
+                    if cr.mode_blob_id != old_cr.mode_blob_id || (allow_modeset && cr.active && !old_cr.active) {
+                        mode_flags |= NVKMS_HEAD_FLAG_MODE_CHANGED;
+                    }
                     let hw_ev = old_cr.active && old_cr.fb_id != 0 && cr.active;
                     let fb = if cr.active { fbs_snap.get(&cr.fb_id).cloned() } else { None };
                     let rect = prop_planes.iter()

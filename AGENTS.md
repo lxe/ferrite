@@ -25,7 +25,9 @@ Read this file first so you have the full architecture, tooling, safety rules, a
    - `kernel/src/pci.rs` (`PCI_BLOCKLIST`) explicitly blocks the host Linux LUKS NVMe drive and motherboard SPI flash controller from BAR sizing, decoding, or driver binding. **Never remove or weaken `PCI_BLOCKLIST`.**
    - `kernel/src/nvme/policy.rs` enforces strict partition-range write grants (`nvme.rw=PARTUUID=...`); all other LBAs remain strictly read-only. **Never bypass NVMe write-grant checks.**
 2. **Never Hardcode NVIDIA Header Constants**:
-   - All `nv_state_t` offsets, `NV_FLAG_*` bitmasks, and `NvKmsKapi*` struct layouts must be probed from NVIDIA's `620.73.04` headers via `kernel/src/nvidia/layout.c` (compiled by `kernel/build.rs`).
+   - Every NVIDIA struct offset and size, enum value, flag bit, ioctl number, status code and version string used in `kernel/src/nvidia/` comes from NVIDIA's headers through `kernel/src/nvidia/layout.c` (plus `probe/rmapi.c`), which `kernel/build.rs` compiles and runs on the host. Need a new one? Add a line to `layout.c`; never write the number in Rust.
+   - Struct members are typed `Field<T>` values (`kernel/src/nvidia/layout.rs`): `layout.c` fails to compile if NVIDIA's member is not exactly `size_of::<T>()` bytes, and Rust rejects writing any other type into it. Read and write them with `.get`/`.set` on byte images and `.read`/`.write` on raw pointers.
+   - The NVIDIA release is pinned once, in `NV_VERSION` in `kernel/build.rs` (`620.73.04`). `scripts/fetch-nvidia.sh` fetches that tag and checks its commit, and the build stops if `build/nvidia/src` holds any other version. The host's own NVIDIA driver version does not matter.
 3. **Keep Serial / `kmsg` / Logs Pure Plain Text**:
    - COM1 serial, `/proc/kmsg`, and `/var/log/ferrite-*.log` must never contain ANSI escape codes. All boot colorization and stage formatting lives strictly in `kernel/src/klog.rs` -> `fbcon`.
 4. **Zero PII in the Public Repository**:
@@ -40,7 +42,8 @@ Read this file first so you have the full architecture, tooling, safety rules, a
 ```
 kernel/
   build.rs               Selects linker.ld (2 MiB) or linker-nvidia.ld (32 MiB); links
-                         nv-kernel.o + nv-modeset-kernel.o + standalone nv_stubs.o; runs layout.c
+                         nv-kernel.o + nv-modeset-kernel.o + standalone nv_stubs.o; runs the
+                         layout.c probe and checks the NVIDIA version (NV_VERSION)
   linker.ld              Standard kernel link script (KVMA + 0x200000)
   linker-nvidia.ld       NVIDIA kernel link script (KVMA + 0x2000000, clears OVMF firmware holes)
   src/
@@ -67,8 +70,10 @@ kernel/
       dev.rs             /dev/nvidiactl, /dev/nvidia0, /dev/nvidia-uvm, BAR0/BAR1 & sysmem mmap_object
       params.rs          NVreg_* module parameters & /proc/driver/nvidia/params
       modeset.rs         All 61 nvkms_* callbacks, /dev/nvidia-modeset, nvKmsModuleLoad(), NvKmsKapiFunctionsTable
-      drm_nv.rs          "nvidia-drm" Atomic KMS, GEM, PRIME dma-buf, DRM_IOCTL_NVIDIA_* (0x40..=0x5e), semsurf sync
-      layout.c           Host C probe generating exact struct offsets & NV_FLAG_* constants from NVIDIA headers
+      drm_nv/            "nvidia-drm" Atomic KMS, GEM, PRIME dma-buf, DRM_IOCTL_NVIDIA_* (0x40..=0x5e), semsurf sync
+      layout.c           Host C probe: prints NVIDIA's struct layouts, constants and version as Rust
+      probe/             layout.c's helpers: probe.h macros, rmapi.c (RM SDK structs), <drm/drm.h> stand-in
+      layout.rs          Typed Field<T> accessors + the generated nv_layout.rs
 loader/                  UEFI PVH bootloader (ferrite-loader.efi)
 user/                    rootfs init script, tools (ferrite-kexec, inputbridge), tests, cuda smoke
 scripts/                 QEMU/OVMF boot, compare.sh (30/30 Linux parity), cuda-smoke.sh, fuzz/smoke suites

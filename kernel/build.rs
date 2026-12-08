@@ -116,24 +116,60 @@ fn nvidia(dir: &str, out: &str) {
     assert!(as_st.success(), "nv_stubs.s failed to assemble");
     println!("cargo:rustc-link-arg={stubs_o}");
 
-    // Struct layouts from NVIDIA's own headers (see src/nvidia/layout.c).
-    let inc = format!("{dir}/../build/nvidia/src/kernel-open/common/inc");
-    let inc_kms = format!("{dir}/../build/nvidia/src/kernel-open/nvidia-modeset");
-    let inc_drm = format!("{dir}/../build/nvidia/src/kernel-open/nvidia-drm");
+    // Struct layouts, constants and the version from NVIDIA's own headers
+    // (src/nvidia/layout.c and probe/rmapi.c, read by src/nvidia/layout.rs).
+    // The two C files see different NVIDIA include directories: the kernel
+    // interface headers and the RM SDK headers each carry a copy of rs_access.h.
+    let nv = format!("{dir}/../build/nvidia/src");
+    let probe_dir = format!("{dir}/src/nvidia/probe"); // probe.h, and <drm/drm.h> stand-in
+    let units = [
+        ("layout.c", vec![
+            probe_dir.clone(),
+            format!("{nv}/kernel-open/common/inc"),
+            format!("{nv}/kernel-open/nvidia-modeset"),
+            format!("{nv}/kernel-open/nvidia-drm"),
+            format!("{nv}/kernel-open/nvidia-uvm"),
+            format!("{nv}/src/common/inc"),
+            format!("{nv}/src/nvidia/arch/nvalloc/unix/include"),
+        ]),
+        ("probe/rmapi.c", vec![probe_dir.clone(), format!("{nv}/src/common/sdk/nvidia/inc")]),
+    ];
+    // Header changes come with new nv-kernel.o / nv-modeset-kernel.o builds, which
+    // already rerun this script; the version header catches a swapped tree.
+    for f in ["layout.c", "probe/rmapi.c", "probe/probe.h", "probe/drm/drm.h"] {
+        println!("cargo:rerun-if-changed={dir}/src/nvidia/{f}");
+    }
+    println!("cargo:rerun-if-changed={nv}/src/common/inc/nvUnixVersion.h");
+    let mut objs = Vec::new();
+    for (src, incs) in &units {
+        let obj = format!("{out}/nv_probe_{}.o", objs.len());
+        let mut c = Command::new(&cc);
+        c.args(["-c", "-std=gnu11", "-DNVRM", "-DNV_DRM_FREEBSD_LKPI", "-o", &obj]);
+        for i in incs {
+            c.arg("-I").arg(i);
+        }
+        let st = c.arg(format!("{dir}/src/nvidia/{src}"))
+            .env_remove("CFLAGS")
+            .status()
+            .expect("host cc for the NVIDIA layout probe");
+        assert!(st.success(), "src/nvidia/{src} failed to compile against {nv}");
+        objs.push(obj);
+    }
     let probe = format!("{out}/nv_layout_probe");
-    println!("cargo:rerun-if-changed={dir}/src/nvidia/layout.c");
-    let st = Command::new(&cc)
-        .args([
-            "-DNVRM", "-DNV_DRM_FREEBSD_LKPI", "-DNVCPU_X86_64",
-            "-I", &inc, "-I", &inc_kms, "-I", &inc_drm,
-            "-o", &probe,
-        ])
-        .arg(format!("{dir}/src/nvidia/layout.c"))
-        .env_remove("CFLAGS")
-        .status()
-        .expect("host cc for nvidia/layout.c");
-    assert!(st.success(), "nvidia/layout.c failed to compile");
+    let st = Command::new(&cc).arg("-o").arg(&probe).args(&objs).env_remove("LDFLAGS").status().expect("link probe");
+    assert!(st.success(), "the NVIDIA layout probe failed to link");
     let o = Command::new(&probe).output().expect("run nv_layout_probe");
     assert!(o.status.success());
-    std::fs::write(format!("{out}/nv_layout.rs"), o.stdout).unwrap();
+    let layout = String::from_utf8(o.stdout).unwrap();
+    let want = format!("pub const NV_VERSION: &str = \"{NV_VERSION}\";");
+    assert!(
+        layout.lines().any(|l| l == want),
+        "build/nvidia/src is not NVIDIA {NV_VERSION}: run scripts/fetch-nvidia.sh and rebuild nv-kernel.o and nv-modeset-kernel.o",
+    );
+    std::fs::write(format!("{out}/nv_layout.rs"), layout).unwrap();
 }
+
+/// The NVIDIA open kernel modules release Ferrite is written against: the
+/// headers in build/nvidia/src and the userspace on the root filesystem must
+/// both be this version. scripts/fetch-nvidia.sh fetches the same one.
+const NV_VERSION: &str = "620.73.04";

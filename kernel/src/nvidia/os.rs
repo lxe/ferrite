@@ -18,21 +18,9 @@ use core::ffi::c_void;
 #[unsafe(no_mangle)] pub static mut nvidia_caps_root: *mut c_void = core::ptr::null_mut();
 
 
-// ---- status codes ----
+// ---- status codes: NV_OK and NV_ERR_* come from nvstatuscodes.h via layout.c ----
 pub type NvStatus = u32;
-pub const NV_OK: NvStatus = 0;
-pub const NV_ERR_GENERIC: NvStatus = 0xffff;
-pub const NV_ERR_ILLEGAL_ACTION: NvStatus = 0x16;
-pub const NV_ERR_INVALID_ARGUMENT: NvStatus = 0x1f;
-pub const NV_ERR_NO_MEMORY: NvStatus = 0x51;
-pub const NV_ERR_NOT_READY: NvStatus = 0x55;
-pub const NV_ERR_NOT_SUPPORTED: NvStatus = 0x56;
-pub const NV_ERR_OBJECT_NOT_FOUND: NvStatus = 0x57;
-pub const NV_ERR_OPERATING_SYSTEM: NvStatus = 0x59;
-pub const NV_ERR_INVALID_ADDRESS: NvStatus = 0x1e;
-pub const NV_ERR_INVALID_STATE: NvStatus = 0x40;
-pub const NV_ERR_TIMEOUT: NvStatus = 0x65;
-pub const NV_ERR_BUSY_RETRY: NvStatus = 0x03;
+use super::layout::*;
 
 use alloc::alloc::{alloc, dealloc, Layout};
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -220,8 +208,8 @@ pub(super) fn print_c(fmt: *const u8, a: &mut dyn Args) {
     unsafe { format(&mut |c| line.push(c), fmt, a) };
     crate::print!("{}", core::str::from_utf8(&line).unwrap_or("<nvrm: bad utf8>"));
 }
-/// NV_DBG_INFO=1, SETUP=2, USERERRORS=3, WARNINGS=4, ERRORS=5
-static NV_DEBUG_LEVEL: AtomicI32 = AtomicI32::new(4);
+/// Lowest `NV_DBG_*` level `nv_printf` prints: errors only.
+static NV_DEBUG_LEVEL: AtomicI32 = AtomicI32::new(NV_DBG_ERRORS);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_printf(level: u32, fmt: *const u8, mut args: ...) -> i32 {
     if (level as i32) < NV_DEBUG_LEVEL.load(Ordering::Relaxed) { return 0 }
@@ -292,6 +280,14 @@ fn euid() -> u32 { if in_task() { crate::task::current().proc.creds().euid } els
 
 // ---- platform facts ----
 #[repr(C)] pub struct OsVersionInfo { major: u32, minor: u32, build: u32, version: *const u8, date: *const u8 }
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<OsVersionInfo>() == OS_VERSION_INFO_SIZE);
+    assert!(offset_of!(OsVersionInfo, minor) == OS_VERSION_INFO_MINOR);
+    assert!(offset_of!(OsVersionInfo, build) == OS_VERSION_INFO_BUILD);
+    assert!(offset_of!(OsVersionInfo, version) == OS_VERSION_INFO_VERSION);
+    assert!(offset_of!(OsVersionInfo, date) == OS_VERSION_INFO_DATE);
+};
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn os_get_version_info(v: *mut OsVersionInfo) -> NvStatus {
     unsafe { *v = OsVersionInfo { major: 7, minor: 3, build: 6, version: b"7.3.6-ferrite\0".as_ptr(), date: b"#1 SMP PREEMPT_DYNAMIC ferrite\0".as_ptr() } };
@@ -327,10 +323,6 @@ pub unsafe extern "C" fn os_get_random_bytes(b: *mut u8, n: u16) -> NvStatus {
 #[unsafe(no_mangle)] pub extern "C" fn os_io_write_dword(p: u32, v: u32) { unsafe { cpu::outl(p as u16, v) } }
 
 // ---- MMIO mappings ----
-/// NV_MEMORY_* cache types (os/nv_memory_type.h): CACHED=0, UNCACHED=1, WRITECOMBINED=2.
-pub const NV_MEMORY_CACHED: u32 = 0;
-pub const NV_MEMORY_UNCACHED: u32 = 1;
-pub const NV_MEMORY_WRITECOMBINED: u32 = 2;
 #[unsafe(no_mangle)]
 pub extern "C" fn os_map_kernel_space(start: u64, size: u64, mode: u32) -> *mut c_void {
     if mode == NV_MEMORY_CACHED {

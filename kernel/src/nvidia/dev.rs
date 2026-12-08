@@ -10,7 +10,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use crate::errno::*;
 use crate::fs::{alloc_ino, File, Inode, Stat, POLLERR, POLLIN, POLLPRI, S_IFCHR};
 use crate::mm::{frame, paging::{PCD, PWT}, uaccess};
@@ -27,21 +27,6 @@ pub const NV_MODESET_MINOR: u64 = 254;
 /// nvidia-uvm gets a dynamic major on Linux; 237 is what this host's Linux picked.
 pub const UVM_MAJOR: u64 = 237;
 
-pub const NV_FLAG_INITIALIZED: i32 = NV_FLAG_INITIALIZED_VAL as i32;
-pub const NV_FLAG_CONTROL: i32 = NV_FLAG_CONTROL_VAL as i32;
-
-const NV_IOCTL_BASE: u32 = 200;
-const NV_ESC_CARD_INFO: u32 = NV_IOCTL_BASE;
-const NV_ESC_CHECK_VERSION_STR: u32 = NV_IOCTL_BASE + 10;
-const NV_ESC_IOCTL_XFER_CMD: u32 = NV_IOCTL_BASE + 11;
-const NV_ESC_ATTACH_GPUS_TO_FD: u32 = NV_IOCTL_BASE + 12;
-const NV_ESC_QUERY_DEVICE_INTR: u32 = NV_IOCTL_BASE + 13;
-const NV_ESC_SYS_PARAMS: u32 = NV_IOCTL_BASE + 14;
-const NV_ESC_NUMA_INFO: u32 = NV_IOCTL_BASE + 15;
-const NV_ESC_SET_NUMA_STATUS: u32 = NV_IOCTL_BASE + 16;
-const NV_ESC_EXPORT_TO_DMABUF_FD: u32 = NV_IOCTL_BASE + 17;
-const NV_ESC_WAIT_OPEN_COMPLETE: u32 = NV_IOCTL_BASE + 18;
-const NV_ERR_INVALID_COMMAND: NvStatus = 0x24;
 
 unsafe extern "C" {
     fn rm_ioctl(sp: *mut c_void, nv: *mut c_void, nvfp: *mut c_void, cmd: u32, data: *mut c_void, size: u32) -> NvStatus;
@@ -103,7 +88,7 @@ impl NvDevice {
             all_mappings_revoked: AtomicBool::new(true),
             removed: AtomicBool::new(false),
         }));
-        unsafe { *(d.nv_ptr().add(NV_STATE_OS_STATE) as *mut *const NvDevice) = d };
+        unsafe { NV_STATE_OS_STATE.write_ptr(d.nv_ptr(), d) };
         d
     }
     pub fn new_gpu(minor: u32, bus: u8, dev: u8, func: u8) -> &'static NvDevice {
@@ -111,11 +96,11 @@ impl NvDevice {
     }
     pub fn nv_ptr(&self) -> *mut u8 { self.nv.as_ptr() as *mut u8 }
     pub fn dma_dev_ptr(&self) -> *mut NvDmaDevice { &self.dma_dev as *const NvDmaDevice as *mut NvDmaDevice }
-    pub fn flags(&self) -> &AtomicI32 { unsafe { &*(self.nv_ptr().add(NV_STATE_FLAGS) as *const AtomicI32) } }
+    pub fn flags(&self) -> &AtomicU32 { unsafe { AtomicU32::from_ptr(NV_STATE_FLAGS.ptr(self.nv_ptr())) } }
     pub fn is_ctl(&self) -> bool { self.flags().load(Ordering::Relaxed) & NV_FLAG_CONTROL != 0 }
     /// `NV_GET_NVL_FROM_NV_STATE`.
     pub unsafe fn from_nv<'a>(nv: *const c_void) -> &'a NvDevice {
-        unsafe { &**((nv as *const u8).add(NV_STATE_OS_STATE) as *const *const NvDevice) }
+        unsafe { &*NV_STATE_OS_STATE.read_ptr::<NvDevice>(nv as *const u8) }
     }
 }
 
@@ -125,7 +110,7 @@ fn ctl() -> &'static NvDevice { unsafe { &*CTL.load(Ordering::Acquire) } }
 /// Probed & initialized GPUs (`minor = 0, 1, ...`).
 static GPUS: SpinLock<Vec<&'static NvDevice>> = SpinLock::new(Vec::new());
 
-pub fn gpu_id(d: &NvDevice) -> u32 { unsafe { *(d.nv_ptr().add(NV_STATE_GPU_ID) as *const u32) } }
+pub fn gpu_id(d: &NvDevice) -> u32 { unsafe { NV_STATE_GPU_ID.read(d.nv_ptr()) } }
 pub fn gpu_count() -> usize { GPUS.lock().len() }
 pub fn gpu_by_index(idx: usize) -> Option<&'static NvDevice> { GPUS.lock().get(idx).copied() }
 
@@ -172,12 +157,12 @@ pub unsafe fn enumerate_gpus_for_nvkms(out: *mut u8) -> u32 {
         let slot = unsafe { out.add(i * NV_GPU_INFO_SIZE) };
         unsafe {
             core::ptr::write_bytes(slot, 0, NV_GPU_INFO_SIZE);
-            *(slot.add(NV_GPU_INFO_GPU_ID) as *mut u32) = gpu_id(g);
-            *(slot.add(NV_GPU_INFO_PCI_DOMAIN) as *mut u32) = 0;
-            *(slot.add(NV_GPU_INFO_PCI_BUS) as *mut u8) = g.pci_bus;
-            *(slot.add(NV_GPU_INFO_PCI_SLOT) as *mut u8) = g.pci_dev;
-            *(slot.add(NV_GPU_INFO_PCI_FUNC) as *mut u8) = g.pci_func;
-            *(slot.add(NV_GPU_INFO_OS_DEV_PTR) as *mut *const NvDevice) = *g;
+            NV_GPU_INFO_GPU_ID.write(slot, gpu_id(g));
+            NV_GPU_INFO_PCI_DOMAIN.write(slot, 0);
+            NV_GPU_INFO_PCI_BUS.write(slot, g.pci_bus);
+            NV_GPU_INFO_PCI_SLOT.write(slot, g.pci_dev);
+            NV_GPU_INFO_PCI_FUNC.write(slot, g.pci_func);
+            NV_GPU_INFO_OS_DEV_PTR.write_ptr(slot, *g);
         }
     }
     n as u32
@@ -207,7 +192,7 @@ struct NvMmapObj {
     page_index: usize,
     /// Physical ranges `(start_pa, size_bytes)` for MMIO/BAR mappings.
     ranges: Vec<(u64, u64)>,
-    /// `NV_MEMORY_CACHED=0`, `UNCACHED=1`, `WRITECOMBINED=2`.
+    /// `NV_MEMORY_CACHED`, `NV_MEMORY_UNCACHED` or `NV_MEMORY_WRITECOMBINED`.
     caching: u32,
 }
 unsafe impl Send for NvMmapObj {}
@@ -279,7 +264,7 @@ unsafe impl Sync for NvFile {}
 
 struct Events { queue: VecDeque<[u8; NV_EVENT_SIZE]>, dataless_pending: bool }
 
-const _: () = assert!(NVFP_SIZE % 8 == 0);
+const _: () = assert!(NVFP_SIZE % 8 == 0 && core::mem::offset_of!(NvFile, nvfp) == 0);
 
 impl NvFile {
     fn new(dev: Option<&'static NvDevice>, rdev: u64) -> Arc<NvFile> {
@@ -305,10 +290,10 @@ impl NvFile {
         if nr == NV_ESC_IOCTL_XFER_CMD {
             let mut x = [0u8; XFER_SIZE];
             uaccess::copy_from_user(&mut x, arg)?;
-            nr = u32::from_ne_bytes(x[0..4].try_into().unwrap());
-            size = u32::from_ne_bytes(x[4..8].try_into().unwrap()) as usize;
-            ptr = u64::from_ne_bytes(x[8..16].try_into().unwrap());
-            if size > ABSOLUTE_MAX_IOCTL_SIZE { return Err(EINVAL) }
+            nr = XFER_CMD.get(&x);
+            size = XFER_LEN.get(&x) as usize;
+            ptr = XFER_PTR.get(&x);
+            if size > NV_ABSOLUTE_MAX_IOCTL_SIZE { return Err(EINVAL) }
             if validate(nr, size) != NV_OK { return Err(EINVAL) }
         }
         let mut buf = vec![0u64; size.div_ceil(8).max(1)];
@@ -337,31 +322,22 @@ impl NvFile {
                 for (i, g) in gpus.iter().enumerate() {
                     let slot = &mut a[i * CARD_INFO_SIZE..(i + 1) * CARD_INFO_SIZE];
                     let nv = g.nv_ptr();
+                    CARD_INFO_VALID.set(slot, 1);
+                    // nv_pci_info_t, verbatim
+                    slot[CARD_INFO_PCI_INFO..CARD_INFO_PCI_INFO + NV_PCI_INFO_SIZE].copy_from_slice(unsafe {
+                        core::slice::from_raw_parts(nv.add(NV_STATE_PCI_INFO), NV_PCI_INFO_SIZE)
+                    });
+                    CARD_INFO_GPU_ID.set(slot, gpu_id(g));
+                    CARD_INFO_INTERRUPT_LINE.set(slot, unsafe { NV_STATE_INTERRUPT_LINE.read(nv) } as u16);
+                    let regs_ap = nv.wrapping_add(NV_STATE_BARS + NV_GPU_BAR_INDEX_REGS * NV_APERTURE_SIZE);
+                    let fb_ap = nv.wrapping_add(NV_STATE_BARS + NV_GPU_BAR_INDEX_FB * NV_APERTURE_SIZE);
                     unsafe {
-                        // valid = 1
-                        slot[CARD_INFO_VALID] = 1;
-                        // copy nv_pci_info_t verbatim
-                        core::ptr::copy_nonoverlapping(
-                            nv.add(NV_STATE_PCI_INFO),
-                            slot.as_mut_ptr().add(CARD_INFO_PCI_INFO),
-                            NV_PCI_INFO_SIZE,
-                        );
-                        let gid = gpu_id(g);
-                        slot[CARD_INFO_GPU_ID..CARD_INFO_GPU_ID + 4].copy_from_slice(&gid.to_ne_bytes());
-                        let irq = *(nv.add(NV_STATE_INTERRUPT_LINE) as *const u32);
-                        slot[CARD_INFO_INTERRUPT_LINE..CARD_INFO_INTERRUPT_LINE + 2].copy_from_slice(&(irq as u16).to_ne_bytes());
-                        let regs_ap = nv.add(NV_STATE_BARS + NV_GPU_BAR_INDEX_REGS * NV_APERTURE_SIZE);
-                        let fb_ap = nv.add(NV_STATE_BARS + NV_GPU_BAR_INDEX_FB * NV_APERTURE_SIZE);
-                        let reg_a = *(regs_ap.add(NV_APERTURE_CPU_ADDRESS) as *const u64);
-                        let reg_s = *(regs_ap.add(NV_APERTURE_LEN) as *const u64);
-                        let fb_a = *(fb_ap.add(NV_APERTURE_CPU_ADDRESS) as *const u64);
-                        let fb_s = *(fb_ap.add(NV_APERTURE_LEN) as *const u64);
-                        slot[CARD_INFO_REG_ADDRESS..CARD_INFO_REG_ADDRESS + 8].copy_from_slice(&reg_a.to_ne_bytes());
-                        slot[CARD_INFO_REG_SIZE..CARD_INFO_REG_SIZE + 8].copy_from_slice(&reg_s.to_ne_bytes());
-                        slot[CARD_INFO_FB_ADDRESS..CARD_INFO_FB_ADDRESS + 8].copy_from_slice(&fb_a.to_ne_bytes());
-                        slot[CARD_INFO_FB_SIZE..CARD_INFO_FB_SIZE + 8].copy_from_slice(&fb_s.to_ne_bytes());
-                        slot[CARD_INFO_MINOR_NUMBER..CARD_INFO_MINOR_NUMBER + 4].copy_from_slice(&g.minor.to_ne_bytes());
+                        CARD_INFO_REG_ADDRESS.set(slot, NV_APERTURE_CPU_ADDRESS.read(regs_ap));
+                        CARD_INFO_REG_SIZE.set(slot, NV_APERTURE_LEN.read(regs_ap));
+                        CARD_INFO_FB_ADDRESS.set(slot, NV_APERTURE_CPU_ADDRESS.read(fb_ap));
+                        CARD_INFO_FB_SIZE.set(slot, NV_APERTURE_LEN.read(fb_ap));
                     }
+                    CARD_INFO_MINOR_NUMBER.set(slot, g.minor);
                 }
                 Ok(())
             }
@@ -436,17 +412,14 @@ fn trace(nr: u32, a: &[u8], r: &KResult<()>) {
     }
 }
 
-const NV_ESC_RM_CONTROL: u32 = 0x2a;
-const NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_CAPABILITIES: u32 = 0xcb33_0101;
-const NV_ERR_INVALID_LOCK_STATE: u32 = 0x2f;
 
 fn zero_gpu_cc_caps(a: &mut [u8]) -> KResult<()> {
-    let w = |o: usize| u32::from_ne_bytes(a[o..o + 4].try_into().unwrap());
-    if a.len() < 32 || w(8) != NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_CAPABILITIES || w(28) != NV_ERR_INVALID_LOCK_STATE
-        || w(24) != 6 || !GPUS.lock().is_empty() { return Ok(()) }
-    let params = u64::from_ne_bytes(a[16..24].try_into().unwrap());
-    uaccess::copy_to_user(params, &[0u8; 6])?;
-    a[28..32].copy_from_slice(&NV_OK.to_ne_bytes());
+    const N: usize = NV_CONF_COMPUTE_GET_CAPABILITIES_PARAMS_SIZE;
+    if a.len() < NVOS54_SIZE || NVOS54_CMD.get(a) != NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_CAPABILITIES
+        || NVOS54_STATUS.get(a) != NV_ERR_INVALID_LOCK_STATE
+        || NVOS54_PARAMS_SIZE.get(a) as usize != N || !GPUS.lock().is_empty() { return Ok(()) }
+    uaccess::copy_to_user(NVOS54_PARAMS.get(a), &[0u8; N])?;
+    NVOS54_STATUS.set(a, NV_OK);
     Ok(())
 }
 
@@ -456,7 +429,7 @@ fn validate(nr: u32, size: usize) -> NvStatus {
     let (want, array) = match nr {
         NV_ESC_CHECK_VERSION_STR => (RM_API_VERSION_SIZE, false),
         NV_ESC_IOCTL_XFER_CMD => (XFER_SIZE, false),
-        NV_ESC_ATTACH_GPUS_TO_FD => (4, true),
+        NV_ESC_ATTACH_GPUS_TO_FD => (ATTACH_GPUS_ENTRY_SIZE, true),
         NV_ESC_CARD_INFO => (CARD_INFO_SIZE, true),
         NV_ESC_QUERY_DEVICE_INTR => (QUERY_DEVICE_INTR_SIZE, false),
         NV_ESC_SYS_PARAMS => (SYS_PARAMS_SIZE, false),
@@ -500,36 +473,35 @@ impl Inode for NvFile {
             let mut first_valid: *mut c_void = core::ptr::null_mut();
             while !node.is_null() {
                 unsafe {
-                    let valid = *((node as *const u8).add(MAPPING_NODE_VALID)) != 0;
-                    if valid {
+                    let nb = node as *const u8;
+                    if MAPPING_NODE_VALID.read(nb) != 0 {
                         if first_valid.is_null() { first_valid = node; }
-                        let num_ranges = *((node as *const u8).add(MAPPING_NODE_NUM_RANGES) as *const u64);
-                        let p_ranges = *((node as *const u8).add(MAPPING_NODE_PRANGES) as *const *const u8);
+                        let num_ranges = MAPPING_NODE_NUM_RANGES.read(nb);
+                        let p_ranges = MAPPING_NODE_PRANGES.read_ptr::<u8>(nb);
                         if num_ranges > 0 && !p_ranges.is_null() {
-                            let start = *(p_ranges.add(MEMORY_RANGE_START) as *const u64);
+                            let start = MEMORY_RANGE_START.read(p_ranges);
                             if (start & !0xfff) == (target_addr & !0xfff) {
                                 chosen = node;
                                 break;
                             }
                         }
                     }
-                    node = *((node as *const u8).add(MAPPING_NODE_NEXT) as *const *mut c_void);
+                    node = MAPPING_NODE_NEXT.read(nb);
                 }
             }
             let n = if !chosen.is_null() { chosen } else if !first_valid.is_null() { first_valid } else { return Err(EINVAL) };
             unsafe {
-                let alloc = *((n as *const u8).add(MAPPING_NODE_ALLOC) as *const *mut NvAlloc);
-                let page_index = *((n as *const u8).add(MAPPING_NODE_PAGE_INDEX) as *const u64) as usize;
-                let mut caching = *((n as *const u8).add(MAPPING_NODE_CACHING) as *const u32);
+                let nb = n as *const u8;
+                let alloc = MAPPING_NODE_ALLOC.read_ptr::<NvAlloc>(nb);
+                let page_index = MAPPING_NODE_PAGE_INDEX.read(nb) as usize;
+                let mut caching = MAPPING_NODE_CACHING.read(nb);
                 let mut ranges = Vec::new();
                 if alloc.is_null() {
-                    let num_ranges = *((n as *const u8).add(MAPPING_NODE_NUM_RANGES) as *const u64) as usize;
-                    let p_ranges = *((n as *const u8).add(MAPPING_NODE_PRANGES) as *const *const u8);
+                    let num_ranges = MAPPING_NODE_NUM_RANGES.read(nb) as usize;
+                    let p_ranges = MAPPING_NODE_PRANGES.read_ptr::<u8>(nb);
                     for i in 0..num_ranges {
                         let r = p_ranges.add(i * MEMORY_RANGE_SIZE);
-                        let start = *(r.add(MEMORY_RANGE_START) as *const u64);
-                        let rlen = *(r.add(MEMORY_RANGE_LEN) as *const u64);
-                        ranges.push((start, rlen));
+                        ranges.push((MEMORY_RANGE_START.read(r), MEMORY_RANGE_LEN.read(r)));
                     }
                     if let Some(d) = self.dev {
                         if !d.is_ctl() { d.all_mappings_revoked.store(false, Ordering::Release); }
@@ -574,13 +546,13 @@ impl Drop for NvFile {
         for id in ids {
             if id != 0 { close_gpu_by_id(id); }
         }
-        let posting = unsafe { &*((self.nvfp.as_ptr() as *const u8).add(NVFP_EVENT_POSTING_REFCOUNT) as *const AtomicI32) };
+        let posting = unsafe { AtomicI32::from_ptr(NVFP_EVENT_POSTING_REFCOUNT.ptr(self.nvfp.as_ptr() as *const u8)) };
         while posting.load(Ordering::Acquire) != 0 { core::hint::spin_loop() }
         let mut n = self.file_mapping_list;
         while !n.is_null() {
             unsafe {
-                let next = *((n as *const u8).add(MAPPING_NODE_NEXT) as *const *mut c_void);
-                let ranges = *((n as *const u8).add(MAPPING_NODE_PRANGES) as *const *mut c_void);
+                let next = MAPPING_NODE_NEXT.read(n as *const u8);
+                let ranges = MAPPING_NODE_PRANGES.read(n as *const u8);
                 if !ranges.is_null() { os_free_mem(ranges) }
                 os_free_mem(n);
                 n = next;
@@ -591,15 +563,16 @@ impl Drop for NvFile {
 }
 
 struct UvmRefusing { ino: u64, rdev: u64 }
-const UVM_INITIALIZE: u32 = 0x3000_0001;
-const UVM_DEINITIALIZE: u32 = 0x3000_0002;
 impl Inode for UvmRefusing {
     fn stat(&self) -> Stat { Stat { dev: 5, ino: self.ino, mode: S_IFCHR | 0o666, nlink: 1, rdev: self.rdev, blksize: 4096, ..Default::default() } }
     fn kind(&self) -> u32 { S_IFCHR }
     fn seekable(&self) -> bool { false }
     fn ioctl(&self, _f: &File, cmd: u32, arg: u64) -> KResult<i64> {
         match cmd {
-            UVM_INITIALIZE => { uaccess::copy_to_user(arg + 8, &NV_ERR_NOT_SUPPORTED.to_ne_bytes())?; Ok(0) }
+            UVM_INITIALIZE => {
+                uaccess::copy_to_user(arg + UVM_INITIALIZE_RM_STATUS.off as u64, &NV_ERR_NOT_SUPPORTED.to_ne_bytes())?;
+                Ok(0)
+            }
             UVM_DEINITIALIZE => Ok(0),
             _ => Err(ENOTTY),
         }
@@ -689,17 +662,17 @@ pub unsafe extern "C" fn nv_release_file_va(nvfp: *mut c_void, write: u8) {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_post_event(event: *const u8, handle: u32, index: u32, info32: u32, info16: u16, data_valid: u8) {
-    let nvfp = unsafe { *(event.add(NV_EVENT_NVFP) as *const *const c_void) };
+    let nvfp = unsafe { NV_EVENT_NVFP.read(event) };
     let f = unsafe { NvFile::from_nvfp(nvfp) };
     {
         let mut e = f.events.lock();
         if data_valid != 0 {
             let mut ev = [0u8; NV_EVENT_SIZE];
             unsafe { core::ptr::copy_nonoverlapping(event, ev.as_mut_ptr(), NV_EVENT_SIZE) };
-            ev[NV_EVENT_HOBJECT..NV_EVENT_HOBJECT + 4].copy_from_slice(&handle.to_ne_bytes());
-            ev[NV_EVENT_INDEX..NV_EVENT_INDEX + 4].copy_from_slice(&index.to_ne_bytes());
-            ev[NV_EVENT_INFO32..NV_EVENT_INFO32 + 4].copy_from_slice(&info32.to_ne_bytes());
-            ev[NV_EVENT_INFO16..NV_EVENT_INFO16 + 2].copy_from_slice(&info16.to_ne_bytes());
+            NV_EVENT_HOBJECT.set(&mut ev, handle);
+            NV_EVENT_INDEX.set(&mut ev, index);
+            NV_EVENT_INFO32.set(&mut ev, info32);
+            NV_EVENT_INFO16.set(&mut ev, info16);
             e.queue.push_back(ev);
         } else {
             e.dataless_pending = true;

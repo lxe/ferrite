@@ -115,12 +115,12 @@ const PROPS: &[PropDef] = &[
 
 fn fourcc_to_nvkms(fmt: u32) -> Option<u32> {
     Some(match fmt {
-        AR24 => 4, // A8R8G8B8
-        XR24 => 5, // X8R8G8B8
-        AB30 => 6, // A2B10G10R10
-        XB30 => 7, // X2B10G10R10
-        AB24 => 8, // A8B8G8R8
-        XB24 => 9, // X8B8G8R8
+        AR24 => NVKMS_FORMAT_A8R8G8B8,
+        XR24 => NVKMS_FORMAT_X8R8G8B8,
+        AB30 => NVKMS_FORMAT_A2B10G10R10,
+        XB30 => NVKMS_FORMAT_X2B10G10R10,
+        AB24 => NVKMS_FORMAT_A8B8G8R8,
+        XB24 => NVKMS_FORMAT_X8B8G8R8,
         _ => return None,
     })
 }
@@ -320,31 +320,26 @@ unsafe impl Sync for NvDrmDev {}
 static NV_DRM_DEV: Once<NvDrmDev> = Once::new();
 
 fn kapi_mode_to_drm(raw: &[u8; NVKMS_DPY_MODE_SIZE], preferred: bool) -> NvMode {
-    let pclk_hz = g32(raw, NVKMS_DPY_MODE_PCLK);
+    let pclk_hz = NVKMS_DPY_MODE_PCLK.get(raw);
     let clock_khz = pclk_hz.saturating_add(500) / 1000;
-    let hvis = g32(raw, NVKMS_DPY_MODE_HVIS) as u16;
-    let hss = g32(raw, NVKMS_DPY_MODE_HSYNC_S) as u16;
-    let hse = g32(raw, NVKMS_DPY_MODE_HSYNC_E) as u16;
-    let htot = g32(raw, NVKMS_DPY_MODE_HTOTAL) as u16;
-    let hskew = g32(raw, NVKMS_DPY_MODE_HSKEW) as u16;
-    let vvis = g32(raw, NVKMS_DPY_MODE_VVIS) as u16;
-    let vss = g32(raw, NVKMS_DPY_MODE_VSYNC_S) as u16;
-    let vse = g32(raw, NVKMS_DPY_MODE_VSYNC_E) as u16;
-    let vtot = g32(raw, NVKMS_DPY_MODE_VTOTAL) as u16;
-    let refresh_mhz = g32(raw, NVKMS_DPY_MODE_REFRESH);
+    let hvis = NVKMS_DPY_MODE_HVIS.get(raw) as u16;
+    let hss = NVKMS_DPY_MODE_HSYNC_S.get(raw) as u16;
+    let hse = NVKMS_DPY_MODE_HSYNC_E.get(raw) as u16;
+    let htot = NVKMS_DPY_MODE_HTOTAL.get(raw) as u16;
+    let hskew = NVKMS_DPY_MODE_HSKEW.get(raw) as u16;
+    let vvis = NVKMS_DPY_MODE_VVIS.get(raw) as u16;
+    let vss = NVKMS_DPY_MODE_VSYNC_S.get(raw) as u16;
+    let vse = NVKMS_DPY_MODE_VSYNC_E.get(raw) as u16;
+    let vtot = NVKMS_DPY_MODE_VTOTAL.get(raw) as u16;
+    let refresh_mhz = NVKMS_DPY_MODE_REFRESH.get(raw);
     let hz = if refresh_mhz > 1000 { (refresh_mhz + 500) / 1000 } else { refresh_mhz.max(60) };
-    let kflags = g32(raw, NVKMS_DPY_MODE_FLAGS);
-    // Bitfield layout in NvKmsKapiDisplayModeTimings::flags:
-    // bit0=interlaced, bit1=doubleScan, bit2=hSyncPos, bit3=hSyncNeg, bit4=vSyncPos, bit5=vSyncNeg
+    let kflags = NVKMS_DPY_MODE_FLAGS.get(raw);
     let mut drm_flags = 0u32;
-    if (kflags & (1 << 2)) != 0 { drm_flags |= 1 << 0; } // DRM_MODE_FLAG_PHSYNC
-    if (kflags & (1 << 3)) != 0 { drm_flags |= 1 << 1; } // DRM_MODE_FLAG_NHSYNC
-    if (kflags & (1 << 4)) != 0 { drm_flags |= 1 << 2; } // DRM_MODE_FLAG_PVSYNC
-    if (kflags & (1 << 5)) != 0 { drm_flags |= 1 << 3; } // DRM_MODE_FLAG_NVSYNC
-    if (kflags & (1 << 0)) != 0 { drm_flags |= 1 << 4; } // DRM_MODE_FLAG_INTERLACE
-    if (kflags & (1 << 1)) != 0 { drm_flags |= 1 << 5; } // DRM_MODE_FLAG_DBLSCAN
-    let width_mm = g32(raw, NVKMS_DPY_MODE_WIDTH_MM);
-    let height_mm = g32(raw, NVKMS_DPY_MODE_HEIGHT_MM);
+    for (nv, drm) in MODE_FLAGS {
+        if kflags & nv != 0 { drm_flags |= drm; }
+    }
+    let width_mm = NVKMS_DPY_MODE_WIDTH_MM.get(raw);
+    let height_mm = NVKMS_DPY_MODE_HEIGHT_MM.get(raw);
     let mut out = [0u8; 68];
     p32(&mut out, 0, clock_khz);
     for (i, v) in [hvis, hss, hse, htot, hskew, vvis, vss, vse, vtot, 0u16].iter().enumerate() {
@@ -358,6 +353,16 @@ fn kapi_mode_to_drm(raw: &[u8; NVKMS_DPY_MODE_SIZE], preferred: bool) -> NvMode 
     out[36..36 + name.len().min(31)].copy_from_slice(&name.as_bytes()[..name.len().min(31)]);
     NvMode { raw_kapi: *raw, drm_mode: out, w: hvis as u32, h: vvis as u32, hz, preferred, width_mm, height_mm }
 }
+
+/// `NvKmsKapiDisplayModeTimings::flags` bits and the `DRM_MODE_FLAG_*` each one is.
+const MODE_FLAGS: [(u32, u32); 6] = [
+    (NVKMS_MODE_FLAG_HSYNC_POS, 1 << 0),   // DRM_MODE_FLAG_PHSYNC
+    (NVKMS_MODE_FLAG_HSYNC_NEG, 1 << 1),   // DRM_MODE_FLAG_NHSYNC
+    (NVKMS_MODE_FLAG_VSYNC_POS, 1 << 2),   // DRM_MODE_FLAG_PVSYNC
+    (NVKMS_MODE_FLAG_VSYNC_NEG, 1 << 3),   // DRM_MODE_FLAG_NVSYNC
+    (NVKMS_MODE_FLAG_INTERLACED, 1 << 4),  // DRM_MODE_FLAG_INTERLACE
+    (NVKMS_MODE_FLAG_DOUBLE_SCAN, 1 << 5), // DRM_MODE_FLAG_DBLSCAN
+];
 
 /// Convert a raw 68-byte `struct drm_mode_modeinfo` into `NvMode` when a user-supplied
 /// mode blob isn't an exact entry in the cached connector modelist (mirrors `nvidia-drm-utils.c`).
@@ -376,12 +381,9 @@ fn drm_mode_to_kapi(b: &[u8]) -> NvMode {
     let vrefresh = g32(b, 24);
     let dflags = g32(b, 28);
     let mut kflags = 0u32;
-    if (dflags & (1 << 4)) != 0 { kflags |= 1 << 0; }
-    if (dflags & (1 << 5)) != 0 { kflags |= 1 << 1; }
-    if (dflags & (1 << 0)) != 0 { kflags |= 1 << 2; }
-    if (dflags & (1 << 1)) != 0 { kflags |= 1 << 3; }
-    if (dflags & (1 << 2)) != 0 { kflags |= 1 << 4; }
-    if (dflags & (1 << 3)) != 0 { kflags |= 1 << 5; }
+    for (nv, drm) in MODE_FLAGS {
+        if dflags & drm != 0 { kflags |= nv; }
+    }
     let mut raw = [0u8; NVKMS_DPY_MODE_SIZE];
     let hz = if vrefresh > 0 {
         vrefresh
@@ -390,18 +392,18 @@ fn drm_mode_to_kapi(b: &[u8]) -> NvMode {
     } else {
         60
     };
-    p32(&mut raw, NVKMS_DPY_MODE_REFRESH, hz * 1000);
-    p32(&mut raw, NVKMS_DPY_MODE_PCLK, clock_khz.saturating_mul(1000));
-    p32(&mut raw, NVKMS_DPY_MODE_HVIS, hvis);
-    p32(&mut raw, NVKMS_DPY_MODE_HSYNC_S, hss);
-    p32(&mut raw, NVKMS_DPY_MODE_HSYNC_E, hse);
-    p32(&mut raw, NVKMS_DPY_MODE_HTOTAL, htot);
-    p32(&mut raw, NVKMS_DPY_MODE_HSKEW, hskew);
-    p32(&mut raw, NVKMS_DPY_MODE_VVIS, vvis);
-    p32(&mut raw, NVKMS_DPY_MODE_VSYNC_S, vss);
-    p32(&mut raw, NVKMS_DPY_MODE_VSYNC_E, vse);
-    p32(&mut raw, NVKMS_DPY_MODE_VTOTAL, vtot);
-    p32(&mut raw, NVKMS_DPY_MODE_FLAGS, kflags);
+    NVKMS_DPY_MODE_REFRESH.set(&mut raw, hz * 1000);
+    NVKMS_DPY_MODE_PCLK.set(&mut raw, clock_khz.saturating_mul(1000));
+    NVKMS_DPY_MODE_HVIS.set(&mut raw, hvis);
+    NVKMS_DPY_MODE_HSYNC_S.set(&mut raw, hss);
+    NVKMS_DPY_MODE_HSYNC_E.set(&mut raw, hse);
+    NVKMS_DPY_MODE_HTOTAL.set(&mut raw, htot);
+    NVKMS_DPY_MODE_HSKEW.set(&mut raw, hskew);
+    NVKMS_DPY_MODE_VVIS.set(&mut raw, vvis);
+    NVKMS_DPY_MODE_VSYNC_S.set(&mut raw, vss);
+    NVKMS_DPY_MODE_VSYNC_E.set(&mut raw, vse);
+    NVKMS_DPY_MODE_VTOTAL.set(&mut raw, vtot);
+    NVKMS_DPY_MODE_FLAGS.set(&mut raw, kflags);
     let mut drm_mode = [0u8; 68];
     drm_mode.copy_from_slice(&b[..68]);
     NvMode { raw_kapi: raw, drm_mode, w: hvis, h: vvis, hz, preferred: false, width_mm: 0, height_mm: 0 }
@@ -482,10 +484,9 @@ fn build_in_formats_blob(generic_page_kind: u8) -> Vec<u8> {
 extern "C" fn nvkms_event_callback(event: *const u8) {
     if event.is_null() { return }
     let Some(dev) = NV_DRM_DEV.try_get() else { return };
-    let ev_type = unsafe { *(event.add(NVKMS_EVENT_TYPE) as *const u32) };
-    // NVKMS_EVENT_TYPE_FLIP_OCCURRED = 5
-    if ev_type == 5 {
-        let head = unsafe { *(event.add(NVKMS_EVENT_FLIP_HEAD) as *const u32) };
+    let ev_type = unsafe { NVKMS_EVENT_TYPE.read(event) };
+    if ev_type == NVKMS_EVENT_TYPE_FLIP_OCCURRED {
+        let head = unsafe { NVKMS_EVENT_FLIP_HEAD.read(event) };
         let completed = {
             let mut k = dev.kms.lock();
             k.crtcs.iter_mut()
@@ -551,10 +552,8 @@ pub fn init() {
     let bdf = format!("0000:{:02x}:{:02x}.{}", gpu.pci_bus, gpu.pci_dev, gpu.pci_func);
 
     let mut alloc_p = [0u8; NVKMS_ALLOC_DEV_SIZE];
-    p32(&mut alloc_p, NVKMS_ALLOC_DEV_GPU_ID, gid);
-    unsafe {
-        *(alloc_p.as_mut_ptr().add(NVKMS_ALLOC_DEV_CB) as *mut extern "C" fn(*const u8)) = nvkms_event_callback;
-    }
+    NVKMS_ALLOC_DEV_GPU_ID.set(&mut alloc_p, gid);
+    NVKMS_ALLOC_DEV_CB.set(&mut alloc_p, nvkms_event_callback as extern "C" fn(*const u8) as *mut c_void);
     let alloc_dev: FnAllocDev = kapi.fn_ptr(NVKMS_KAPI_FN_ALLOC_DEV);
     let p_dev = alloc_dev(alloc_p.as_ptr());
     if p_dev.is_null() {
@@ -571,20 +570,24 @@ pub fn init() {
         return;
     }
 
-    let num_heads = g32(&res, NVKMS_DEV_RES_NUM_HEADS).clamp(1, 4);
-    let min_w = g32(&res, NVKMS_DEV_RES_MIN_W);
-    let max_w = g32(&res, NVKMS_DEV_RES_MAX_W);
-    let min_h = g32(&res, NVKMS_DEV_RES_MIN_H);
-    let max_h = g32(&res, NVKMS_DEV_RES_MAX_H);
-    let pitch_align = g32(&res, NVKMS_DEV_RES_PITCH_ALIGN).max(64);
-    let has_vidmem = g32(&res, NVKMS_DEV_RES_HAS_VIDMEM) != 0;
-    let num_disp_sems = g32(&res, NVKMS_DEV_RES_NUM_DISP_SEMS);
-    let generic_page_kind = res[NVKMS_DEV_RES_PAGE_KIND];
-    let semsurf_stride = g64(&res, NVKMS_DEV_RES_SEMSURF_STRIDE);
+    let num_heads = NVKMS_DEV_RES_NUM_HEADS.get(&res).clamp(1, NVKMS_KAPI_MAX_HEADS as u32);
+    let min_w = NVKMS_DEV_RES_MIN_W.get(&res);
+    let max_w = NVKMS_DEV_RES_MAX_W.get(&res);
+    let min_h = NVKMS_DEV_RES_MIN_H.get(&res);
+    let max_h = NVKMS_DEV_RES_MAX_H.get(&res);
+    let pitch_align = NVKMS_DEV_RES_PITCH_ALIGN.get(&res).max(64);
+    let has_vidmem = NVKMS_DEV_RES_HAS_VIDMEM.get(&res) != 0;
+    let num_disp_sems = NVKMS_DEV_RES_NUM_DISP_SEMS.get(&res);
+    let generic_page_kind = NVKMS_DEV_RES_PAGE_KIND.get(&res);
+    let semsurf_stride = NVKMS_DEV_RES_SEMSURF_STRIDE.get(&res);
 
-    // Declare event interest: DPY_CHANGED(1) | DYNAMIC_DPY_CONNECTED(2) | FLIP_OCCURRED(32)
     let decl_ev: FnDeclareEv = kapi.fn_ptr(NVKMS_KAPI_FN_DECLARE_EVENT);
-    let _ = decl_ev(p_dev, (1 << 0) | (1 << 1) | (1 << 5));
+    let _ = decl_ev(
+        p_dev,
+        (1 << NVKMS_EVENT_TYPE_DPY_CHANGED)
+            | (1 << NVKMS_EVENT_TYPE_DYNAMIC_DPY_CONNECTED)
+            | (1 << NVKMS_EVENT_TYPE_FLIP_OCCURRED),
+    );
 
     let mut next_id = 30u32;
     let mut blobs = BTreeMap::new();
@@ -634,21 +637,20 @@ pub fn init() {
         let dpy = dpy_handles[i];
         let mut sinfo = vec![0u8; NVKMS_STATIC_DPY_SIZE];
         if get_static(p_dev, dpy, sinfo.as_mut_ptr()) == 0 { continue }
-        let conn_h = g32(&sinfo, NVKMS_STATIC_DPY_CONN);
-        let head_mask = g32(&sinfo, NVKMS_STATIC_DPY_HEADMASK);
+        let conn_h = NVKMS_STATIC_DPY_CONN.get(&sinfo);
+        let head_mask = NVKMS_STATIC_DPY_HEADMASK.get(&sinfo);
 
         let mut cinfo = vec![0u8; NVKMS_CONN_INFO_SIZE];
         let mut drm_conn_type = 11u32; // HDMI-A default
         if get_conn(p_dev, conn_h, cinfo.as_mut_ptr()) != 0 {
-            // NvKmsConnectorType (nvkms-api-types.h): DP=0->10, VGA=1->1, DVI-I=2->2, DVI-D=3->3, LVDS=5->7, HDMI=6->11, USBC=7->10
-            drm_conn_type = match g32(&cinfo, NVKMS_CONN_INFO_TYPE) {
-                0 | 7 => 10, // DisplayPort / USB-C DP
-                1 => 1,      // VGA
-                2 => 2,      // DVI-I
-                3 => 3,      // DVI-D
-                5 => 7,      // LVDS
-                6 => 11,     // HDMI-A
-                _ => 11,
+            // NvKmsConnectorType -> DRM_MODE_CONNECTOR_*
+            drm_conn_type = match NVKMS_CONN_INFO_TYPE.get(&cinfo) {
+                NVKMS_CONNECTOR_TYPE_DP | NVKMS_CONNECTOR_TYPE_USBC => 10, // DisplayPort
+                NVKMS_CONNECTOR_TYPE_VGA => 1,
+                NVKMS_CONNECTOR_TYPE_DVI_I => 2,
+                NVKMS_CONNECTOR_TYPE_DVI_D => 3,
+                NVKMS_CONNECTOR_TYPE_LVDS => 7,
+                _ => 11, // HDMI-A
             };
         }
         let type_id = {
@@ -658,14 +660,14 @@ pub fn init() {
         };
 
         let mut dyn_p = vec![0u8; NVKMS_DYN_DPY_SIZE];
-        p32(&mut dyn_p, NVKMS_DYN_DPY_HANDLE, dpy);
-        let connected = get_dyn(p_dev, dyn_p.as_mut_ptr()) != 0 && g32(&dyn_p, NVKMS_DYN_DPY_CONNECTED) != 0;
+        NVKMS_DYN_DPY_HANDLE.set(&mut dyn_p, dpy);
+        let connected = get_dyn(p_dev, dyn_p.as_mut_ptr()) != 0 && NVKMS_DYN_DPY_CONNECTED.get(&dyn_p) != 0;
         let mut edid_blob_id = 0u32;
         let mut edid_mm = (0u32, 0u32);
         let mut modes = Vec::new();
         if connected {
-            let edid_len = u16::from_ne_bytes([dyn_p[NVKMS_DYN_DPY_EDID_SIZE], dyn_p[NVKMS_DYN_DPY_EDID_SIZE + 1]]) as usize;
-            if edid_len > 0 && edid_len <= 2048 {
+            let edid_len = NVKMS_DYN_DPY_EDID_SIZE.get(&dyn_p) as usize;
+            if edid_len > 0 && edid_len <= NVKMS_DYN_DPY_EDID_BUF_LEN {
                 let edid_bytes = &dyn_p[NVKMS_DYN_DPY_EDID_BUF..NVKMS_DYN_DPY_EDID_BUF + edid_len];
                 if edid_len >= 23 && edid_bytes[21] > 0 && edid_bytes[22] > 0 {
                     // Standard EDID 1.3/1.4 Basic Display Parameters: max H/V image size in cm -> mm.
