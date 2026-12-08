@@ -162,10 +162,14 @@ static void test_pidfd_and_sysfs_uevent(void) {
     /* 2. sysfs magic + statx STATX_MNT_ID */
     struct statfs sf;
     CHECK("statfs /sys SYSFS_MAGIC", statfs("/sys", &sf) == 0 && (unsigned long)sf.f_type == 0x62656572UL);
-    struct statx stx;
+    /* Older musl (Ubuntu's) has no stx_mnt_id member, so read it at its
+     * kernel ABI offset (0x90) instead. */
+    union { struct statx s; unsigned char raw[256]; } stx;
     memset(&stx, 0, sizeof stx);
-    CHECK("statx STATX_MNT_ID", syscall(SYS_statx, AT_FDCWD, "/sys", 0, STATX_BASIC_STATS | STATX_MNT_ID, &stx) == 0 &&
-          (stx.stx_mask & STATX_MNT_ID) && stx.stx_mnt_id > 0);
+    int stx_rc = (int)syscall(SYS_statx, AT_FDCWD, "/sys", 0, STATX_BASIC_STATS | STATX_MNT_ID, &stx);
+    uint64_t stx_mnt_id;
+    memcpy(&stx_mnt_id, stx.raw + 0x90, sizeof stx_mnt_id);
+    CHECK("statx STATX_MNT_ID", stx_rc == 0 && (stx.s.stx_mask & STATX_MNT_ID) && stx_mnt_id > 0);
 
     /* 3. NETLINK_KOBJECT_UEVENT multicast group 2 + SO_PASSCRED */
     int rx = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
