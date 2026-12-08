@@ -3,14 +3,26 @@
  * 2. madvise(MADV_DONTNEED) on PROT_NONE pages (SW_PROTNONE must drop & zero-fill)
  * 3. AF_NETLINK NETLINK_ROUTE (RTM_GETLINK, RTM_GETADDR, RTM_GETROUTE dump framing)
  */
+#define _GNU_SOURCE
 #include "common.h"
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/statfs.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
+#include <linux/stat.h>
+
+#ifndef P_PIDFD
+#define P_PIDFD 3
+#endif
 
 static void test_epoll_del_reuse(void) {
     int ep = epoll_create1(EPOLL_CLOEXEC);
@@ -115,9 +127,77 @@ static void test_netlink_route(void) {
     close(fd);
 }
 
+static void test_pidfd_and_sysfs_uevent(void) {
+    /* 1. pidfd_open + pidfd_send_signal + poll + waitid(P_PIDFD) */
+    int pfd_pipe[2];
+    pipe(pfd_pipe);
+    pid_t child = fork();
+    if (child == 0) {
+        close(pfd_pipe[1]);
+        char c;
+        (void)read(pfd_pipe[0], &c, 1);
+        _exit(0);
+    }
+    close(pfd_pipe[0]);
+    int pidfd = (int)syscall(SYS_pidfd_open, child, 0);
+    CHECK("pidfd_open >= 0", pidfd >= 0);
+    struct pollfd p = { .fd = pidfd, .events = POLLIN };
+    CHECK("pidfd poll alive == 0", poll(&p, 1, 0) == 0);
+    CHECK("pidfd_send_signal SIGTERM", syscall(SYS_pidfd_send_signal, pidfd, SIGTERM, NULL, 0) == 0);
+    CHECK("pidfd poll dead == 1", poll(&p, 1, 2000) == 1 && (p.revents & POLLIN));
+    siginfo_t si;
+    memset(&si, 0, sizeof si);
+    CHECK("waitid P_PIDFD", waitid(P_PIDFD, pidfd, &si, WEXITED) == 0 && si.si_pid == child);
+    close(pidfd);
+    close(pfd_pipe[1]);
+
+    /* 2. sysfs magic + statx STATX_MNT_ID */
+    struct statfs sf;
+    CHECK("statfs /sys SYSFS_MAGIC", statfs("/sys", &sf) == 0 && (unsigned long)sf.f_type == 0x62656572UL);
+    struct statx stx;
+    memset(&stx, 0, sizeof stx);
+    CHECK("statx STATX_MNT_ID", syscall(SYS_statx, AT_FDCWD, "/sys", 0, STATX_BASIC_STATS | STATX_MNT_ID, &stx) == 0 &&
+          (stx.stx_mask & STATX_MNT_ID) && stx.stx_mnt_id > 0);
+
+    /* 3. NETLINK_KOBJECT_UEVENT multicast group 2 + SO_PASSCRED */
+    int rx = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
+    int tx = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
+    CHECK("uevent sockets", rx >= 0 && tx >= 0);
+    int one = 1;
+    CHECK("uevent SO_PASSCRED", setsockopt(rx, SOL_SOCKET, SO_PASSCRED, &one, sizeof one) == 0);
+    struct sockaddr_nl sa_rx = { .nl_family = AF_NETLINK, .nl_groups = 2 };
+    CHECK("uevent bind group 2", bind(rx, (struct sockaddr *)&sa_rx, sizeof sa_rx) == 0);
+
+    const char msg[] = "libudev\0test-uevent";
+    struct sockaddr_nl dst = { .nl_family = AF_NETLINK, .nl_groups = 2 };
+    CHECK("uevent sendto group 2", sendto(tx, msg, sizeof msg, 0, (struct sockaddr *)&dst, sizeof dst) == (ssize_t)sizeof msg);
+
+    char rbuf[64] = {0};
+    char cbuf[64] = {0};
+    struct sockaddr_nl src = {0};
+    struct iovec iov = { rbuf, sizeof rbuf };
+    struct msghdr mh = {
+        .msg_name = &src, .msg_namelen = sizeof src,
+        .msg_iov = &iov, .msg_iovlen = 1,
+        .msg_control = cbuf, .msg_controllen = sizeof cbuf,
+    };
+    ssize_t rn = recvmsg(rx, &mh, MSG_DONTWAIT);
+    int got_cred = 0;
+    for (struct cmsghdr *cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm)) {
+        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_CREDENTIALS) {
+            struct ucred *uc = (struct ucred *)CMSG_DATA(cm);
+            if (uc->pid == getpid() && uc->uid == 0) got_cred = 1;
+        }
+    }
+    CHECK("uevent recvmsg + SCM_CREDENTIALS", rn == (ssize_t)sizeof msg && memcmp(rbuf, msg, sizeof msg) == 0 && got_cred);
+    close(rx);
+    close(tx);
+}
+
 int main(void) {
     test_epoll_del_reuse();
     test_madvise_protnone();
     test_netlink_route();
+    test_pidfd_and_sysfs_uevent();
     return 0;
 }

@@ -548,7 +548,7 @@ pub fn sys_fstatat(dirfd: i32, path: u64, buf: u64, flags: u32) -> R {
     Ok(0)
 }
 
-pub fn sys_statx(dirfd: i32, path: u64, flags: u32, _mask: u32, buf: u64) -> R {
+pub fn sys_statx(dirfd: i32, path: u64, flags: u32, mask: u32, buf: u64) -> R {
     if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | 0x800 | 0x6000) != 0 { return Err(EINVAL) }
     let mut storage = core::mem::MaybeUninit::<[u8; 256]>::uninit();
     let p = uaccess::read_cstr_into(path, 4096, &mut storage)?;
@@ -563,7 +563,9 @@ pub fn sys_statx(dirfd: i32, path: u64, flags: u32, _mask: u32, buf: u64) -> R {
     let mut b = [0u8; 256];
     let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_ne_bytes());
     let w64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_ne_bytes());
-    w32(&mut b, 0, 0x7ff); // STATX_BASIC_STATS
+    // Report STATX_MNT_ID_UNIQUE (0x4000) if requested, else STATX_MNT_ID (0x1000).
+    let mnt_flag = if mask & 0x4000 != 0 { 0x4000 } else { 0x1000 };
+    w32(&mut b, 0, 0x7ff | mnt_flag); // STATX_BASIC_STATS | STATX_MNT_ID[_UNIQUE]
     w32(&mut b, 4, s.blksize);
     let (uid, gid) = if current().proc.in_init_userns() {
         (s.uid, s.gid)
@@ -585,6 +587,7 @@ pub fn sys_statx(dirfd: i32, path: u64, flags: u32, _mask: u32, buf: u64) -> R {
     w32(&mut b, 132, (s.rdev & 0xff) as u32);
     w32(&mut b, 136, (s.dev >> 8) as u32);
     w32(&mut b, 140, (s.dev & 0xff) as u32);
+    w64(&mut b, 144, s.dev.max(1)); // stx_mnt_id
     uaccess::copy_to_user(buf, &b)?;
     Ok(0)
 }

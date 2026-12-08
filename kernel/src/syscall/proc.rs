@@ -45,7 +45,19 @@ pub fn sys_wait4(pid: i32, status: u64, options: u32, rusage: u64) -> R {
 }
 
 pub fn sys_waitid(idtype: u32, id: i32, info: u64, options: u32, rusage: u64) -> R {
-    let target = match idtype { 0 => WaitTarget::Any, 1 => WaitTarget::Pid(id), 2 => WaitTarget::Pgid(if id == 0 { current().proc.pgid() } else { id }), _ => return Err(EINVAL) };
+    let target = match idtype {
+        0 => WaitTarget::Any,
+        1 => WaitTarget::Pid(id),
+        2 => WaitTarget::Pgid(if id == 0 { current().proc.pgid() } else { id }),
+        3 => {
+            // P_PIDFD
+            let f = super::fs::file(id)?;
+            let pf = f.inode.as_any().downcast_ref::<PidFd>().ok_or(EINVAL)?;
+            let p = pf.proc.upgrade().ok_or(ECHILD)?;
+            WaitTarget::Pid(p.pid_in_ns(&current().proc.pid_ns))
+        }
+        _ => return Err(EINVAL),
+    };
     if options & (WEXITED | WUNTRACED | WCONTINUED) == 0 { return Err(EINVAL) }
     let (p, st, _) = process::wait(target, options)?;
     if info != 0 {
@@ -235,7 +247,109 @@ pub fn sys_tgkill(tgid: i32, tid: i32, sig: u32) -> R {
     send_task(&t, sig, Some(si));
     Ok(0)
 }
-pub fn sys_pidfd_send_signal(_fd: i32, _sig: u32) -> R { Err(ENOSYS) }
+/// Linux `pidfd` inode (`pidfd_open(2)` / `pidfd_send_signal(2)` / `waitid(P_PIDFD)`).
+pub struct PidFd {
+    pub ino: u64,
+    pub proc: alloc::sync::Weak<Process>,
+    pub exit_wq: alloc::sync::Arc<crate::task::wait::WaitQueue>,
+}
+
+impl crate::fs::Inode for PidFd {
+    fn stat(&self) -> crate::fs::Stat {
+        crate::fs::Stat { dev: 9, ino: self.ino, mode: 0o600, nlink: 1, ..Default::default() }
+    }
+    fn seekable(&self) -> bool { false }
+    fn poll(&self, _f: &crate::fs::File) -> u32 {
+        let dead = self.proc.upgrade().map(|p| p.inner.lock().exit_status.is_some()).unwrap_or(true);
+        if dead { crate::fs::POLLIN | crate::fs::POLLRDNORM } else { 0 }
+    }
+    fn ioctl(&self, _f: &crate::fs::File, cmd: u32, arg: u64) -> KResult<i64> {
+        // PIDFD_GET_INFO: _IOWR(0xFF, 11, struct pidfd_info) (sizes 64..=88 across VER0..VER3)
+        if (cmd & 0xffff) == 0xff0b {
+            let sz = ((cmd >> 16) & 0x3fff) as usize;
+            if sz < 64 { return Err(EINVAL) }
+            let req_mask: u64 = uaccess::read(arg)?;
+            let p = self.proc.upgrade().ok_or(ESRCH)?;
+            let cur = current();
+            let vpid = p.pid_in_ns(&cur.proc.pid_ns) as u32;
+            let vppid = p.inner.lock().parent.upgrade().map(|par| par.pid_in_ns(&cur.proc.pid_ns)).unwrap_or(0) as u32;
+            let c = p.creds();
+            let uns = cur.proc.user_ns();
+            let exit_st = p.inner.lock().exit_status;
+            let mut out = [0u8; 88];
+            let mut mask: u64 = (1 << 0) | (1 << 1); // PIDFD_INFO_PID | PIDFD_INFO_CREDS
+            if req_mask & (1 << 3) != 0 && exit_st.is_some() {
+                mask |= 1 << 3; // PIDFD_INFO_EXIT
+            }
+            if req_mask & (1 << 5) != 0 && sz >= 88 {
+                mask |= 1 << 5; // PIDFD_INFO_SUPPORTED_MASK
+            }
+            let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_ne_bytes());
+            let w64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_ne_bytes());
+            w64(&mut out, 0, mask);
+            w64(&mut out, 8, 0); // cgroupid
+            w32(&mut out, 16, vpid); // pid
+            w32(&mut out, 20, vpid); // tgid
+            w32(&mut out, 24, vppid); // ppid
+            w32(&mut out, 28, uns.from_kuid(c.uid));
+            w32(&mut out, 32, uns.from_kgid(c.gid));
+            w32(&mut out, 36, uns.from_kuid(c.euid));
+            w32(&mut out, 40, uns.from_kgid(c.egid));
+            w32(&mut out, 44, uns.from_kuid(c.suid));
+            w32(&mut out, 48, uns.from_kgid(c.sgid));
+            w32(&mut out, 52, uns.from_kuid(c.euid));
+            w32(&mut out, 56, uns.from_kgid(c.egid));
+            if let Some(st) = exit_st {
+                w32(&mut out, 60, st as u32);
+            }
+            if sz >= 88 {
+                w64(&mut out, 80, (1 << 0) | (1 << 1) | (1 << 3) | (1 << 5));
+            }
+            let copy = sz.min(out.len());
+            uaccess::copy_to_user(arg, &out[..copy])?;
+            return Ok(0);
+        }
+        Err(ENOTTY)
+    }
+    fn wait_queue(&self) -> Option<&crate::task::wait::WaitQueue> { Some(&self.exit_wq) }
+    fn as_any(&self) -> &dyn core::any::Any { self }
+}
+
+pub fn sys_pidfd_open(pid: i32, flags: u32) -> R {
+    if pid <= 0 || (flags & !(crate::fs::O_NONBLOCK | crate::fs::O_EXCL)) != 0 {
+        return Err(EINVAL);
+    }
+    let cur = current();
+    let p = if let Some(p) = cur.proc.pid_ns.find_proc(pid) {
+        p
+    } else if flags & crate::fs::O_EXCL != 0 {
+        cur.proc.pid_ns.find_task(pid).ok_or(ESRCH)?.proc.clone()
+    } else {
+        return Err(ESRCH);
+    };
+    let node = alloc::sync::Arc::new(PidFd {
+        ino: crate::fs::alloc_ino(),
+        proc: alloc::sync::Arc::downgrade(&p),
+        exit_wq: p.exit_wq.clone(),
+    });
+    let fl = crate::fs::O_RDWR | (flags & crate::fs::O_NONBLOCK);
+    let f = crate::fs::File::new(node, fl, b"anon_inode:[pidfd]".to_vec())?;
+    let fd = cur.fdt().lock().alloc(f, true)?; // pidfd is always O_CLOEXEC
+    Ok(fd as i64)
+}
+
+pub fn sys_pidfd_send_signal(fd: i32, sig: u32) -> R {
+    if sig > 64 { return Err(EINVAL) }
+    let f = super::fs::file(fd)?;
+    let pf = f.inode.as_any().downcast_ref::<PidFd>().ok_or(EBADF)?;
+    let p = pf.proc.upgrade().ok_or(ESRCH)?;
+    if p.inner.lock().exit_status.is_some() { return Err(ESRCH) }
+    if sig == 0 { return Ok(0) }
+    let cur = current();
+    let from_anc = crate::ns::PidNs::is_ancestor_of(&cur.proc.pid_ns, &p.pid_ns);
+    send_proc_ex(&p, sig, None, from_anc);
+    Ok(0)
+}
 
 pub fn sys_arch_prctl(code: u32, addr: u64) -> R {
     let cur = current();

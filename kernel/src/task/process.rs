@@ -49,6 +49,7 @@ pub struct Process {
     user_ns: SpinLock<Arc<crate::ns::UserNs>>,
     pub inner: SpinLock<ProcInner>,
     pub child_wq: WaitQueue,
+    pub exit_wq: Arc<WaitQueue>,
     pub sigactions: SpinLock<[SigAction; 64]>,
     pub shared_pending: AtomicU64,
     pub stopped: AtomicU32,
@@ -133,6 +134,7 @@ impl Process {
                 rlimits: default_rlimits(), cutime: 0, ctty: None, dumpable: 1, pdeathsig: 0, subreaper: false,
             }),
             child_wq: WaitQueue::new(),
+            exit_wq: Arc::new(WaitQueue::new()),
             sigactions: SpinLock::new([SigAction::default(); 64]),
             shared_pending: AtomicU64::new(0),
             stopped: AtomicU32::new(0),
@@ -653,6 +655,7 @@ fn exit_process(proc: &Arc<Process>, status: i32) {
         pi.exit_status = Some(status);
         (pi.parent.upgrade(), pi.exit_signal)
     };
+    proc.exit_wq.wake_all();
     if proc.pid == 1 && proc.pid_ns.is_init {
         crate::println!("ferrite: init exited with status {:#x}", status);
         crate::power::poweroff((status >> 8) & 0xff);

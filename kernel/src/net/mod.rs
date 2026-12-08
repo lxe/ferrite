@@ -716,7 +716,7 @@ pub fn dispatch(nr: u64, a: [u64; 6]) -> KResult<i64> {
         let nonblock = if ty & SOCK_NONBLOCK != 0 { O_NONBLOCK } else { 0 };
         let node: Arc<dyn Inode> = match a[2] {
             0 => NetlinkRoute::new(), // NETLINK_ROUTE
-            15 => Arc::new(Uevent { ino: crate::fs::alloc_ino(), wq: WaitQueue::new() }), // NETLINK_KOBJECT_UEVENT
+            15 => Uevent::new(), // NETLINK_KOBJECT_UEVENT
             _ => return Err(EPROTONOSUPPORT),
         };
         let f = File::new(node, O_RDWR | nonblock, b"socket:[netlink]".to_vec())?;

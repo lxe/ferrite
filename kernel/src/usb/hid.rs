@@ -203,8 +203,8 @@ fn on_hid_report(slot: u8, dci: u8, data: &[u8]) {
         }
     }
     // Deliver translated keystrokes to console TTY outside HIDS lock (avoids lock nesting!),
-    // unless a client (the desktop) has grabbed the keyboard
-    if vt_len > 0 && !grabbed {
+    // unless a client has grabbed the keyboard or a graphics compositor owns the display.
+    if vt_len > 0 && !grabbed && !crate::fb::fbcon_graphics() {
         crate::tty::console_feed_bytes(&vt_feed[..vt_len]);
     }
 }

@@ -55,6 +55,19 @@ fi
   # a test boot entry (the RTX 5090 GSP boot test) only wants this log: power off
   grep -qw ferrite.poweroff /proc/cmdline && busybox poweroff -f
 ) &
+# Start standalone udevd (eudev or systemd-udevd) if present so libinput/wlroots
+# discover input, DRM, and hotplug devices natively via sysfs + kobject_uevent.
+UDEVD=""
+for _u in /sbin/udevd /usr/sbin/udevd /usr/bin/udevd /usr/lib/systemd/systemd-udevd /lib/systemd/systemd-udevd; do
+  if [ -x "$_u" ]; then UDEVD="$_u"; break; fi
+done
+if [ -n "$UDEVD" ]; then
+  "$UDEVD" --daemon >/dev/null 2>&1 || true
+  if command -v udevadm >/dev/null 2>&1; then
+    udevadm trigger --action=add >/dev/null 2>&1 || true
+    udevadm settle --timeout=5 >/dev/null 2>&1 || true
+  fi
+fi
 chmod 0666 /dev/input/event* /dev/ttyS0 /dev/console 2>/dev/null || true
 # Auto-route default ALSA playback (USB DAC) and capture (Blue Mic / USB mic) as root
 # using asym + plug (zero SysV IPC dependency, automatic rate/channel conversion).

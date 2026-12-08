@@ -1029,19 +1029,26 @@ fn register_sysfs_video(minor: u32, name: &str) {
     crate::sysfs::put_file(&real_dir, b"name", format!("{}\n", name).as_bytes());
     crate::sysfs::put_file(&real_dir, b"index", b"0\n");
     crate::sysfs::put_file(&real_dir, b"dev", format!("{}:{}\n", V4L2_MAJOR, minor).as_bytes());
-    crate::sysfs::put_file(
-        &real_dir,
-        b"uevent",
-        format!("MAJOR={}\nMINOR={}\nDEVNAME={}\n", V4L2_MAJOR, minor, vname).as_bytes(),
-    );
+    let _ = real_dir.unlink(b"subsystem", false);
+    let _ = real_dir.symlink(b"subsystem", b"../../../../class/video4linux");
     let class_dir = crate::sysfs::mkdirs("class/video4linux");
     let link_target = format!("../../devices/virtual/video4linux/{}", vname);
+    let _ = class_dir.unlink(vname.as_bytes(), false);
     let _ = class_dir.symlink(vname.as_bytes(), link_target.as_bytes());
     // Also expose /sys/dev/char/81:<minor> for libudev
     let char_dir = crate::sysfs::mkdirs("dev/char");
     let char_name = format!("{}:{}", V4L2_MAJOR, minor);
     let char_target = format!("../../devices/virtual/video4linux/{}", vname);
+    let _ = char_dir.unlink(char_name.as_bytes(), false);
     let _ = char_dir.symlink(char_name.as_bytes(), char_target.as_bytes());
+    let major_s = format!("{}", V4L2_MAJOR);
+    let minor_s = format!("{}", minor);
+    crate::sysfs::put_uevent(
+        &real_dir,
+        &format!("/devices/virtual/video4linux/{}", vname),
+        "video4linux",
+        &[("MAJOR", major_s.as_str()), ("MINOR", minor_s.as_str()), ("DEVNAME", vname.as_str())],
+    );
 }
 
 // ---------------- UVC Descriptor Parser & Probe ----------------

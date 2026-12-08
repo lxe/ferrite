@@ -4,7 +4,7 @@
 Boots ferrite with root= on an image from `scripts/mkrootfs.sh -i` (Bochs
 framebuffer under /dev/dri/card0, USB keyboard and mouse on xHCI, user networking), then:
   1. console: gcc, cargo, python, pacman, git, curl over HTTPS
-  2. `desktop`: Sway on /dev/dri/card0 + inputbridge; real USB keystrokes (QMP
+  2. `desktop`: Sway on /dev/dri/card0 + native libinput via udev; real USB keystrokes (QMP
      send-key) open a terminal and type into it, USB mouse motion and clicks
      move focus; screenshots go to build/desktop-*.png
   3. Super+Shift+E exits Sway; the text console must come back, and the
@@ -141,7 +141,7 @@ try:
     out = buf.decode(errors="replace")
     "typed-in-foot" in out or fails.append("typing into foot did not reach the terminal")
     re.search(r"^[1-9]\d*\r?$", out, re.M) or fails.append("fastfetch typed into the clicked terminal did not run")
-    run("cat /run/user/$(id -u)/sway.log 2>/dev/null | grep -E 'inputbridge|ERROR' | head -5; echo LOGDONE", r"LOGDONE", 15)
+    run("cat /run/user/$(id -u)/sway.log 2>/dev/null | grep -E 'libinput|ERROR' | head -5; echo LOGDONE", r"LOGDONE", 15)
     print(re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", buf.decode(errors="replace"))[-1500:])
 finally:
     try:

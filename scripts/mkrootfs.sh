@@ -1,8 +1,8 @@
 #!/bin/sh
 # Build ferrite's disk root filesystem: a real Arch userland from pacstrap
 # (user/rootfs/packages: base-devel, Rust, Python, git, Sway, ...) plus
-# ferrite's own files from user/: /init, the `desktop` launcher, its Sway and
-# foot configs, and inputbridge (USB keyboard and mouse into Sway).
+# ferrite's own files from user/: /init, the `desktop` launcher, and its Sway
+# and foot configs (input runs natively via udev + libinput).
 #   mkrootfs.sh DIR          install into DIR, a mounted ext4 partition
 #   mkrootfs.sh -i IMG [SZ]  make an ext4 image of SZ (default 8G) for QEMU,
 #                            with the features ferrite writes
@@ -13,7 +13,6 @@ set -e
 cd "$(dirname "$0")/.."
 [ "$(id -u)" = 0 ] && { echo "mkrootfs: run as a normal user (it uses sudo)" >&2; exit 1; }
 PKGS=$(sed 's/#.*//' user/rootfs/packages)
-make -s -C user/inputbridge
 T=$(mktemp -d)
 # never delete anything here: if the unmount fails, the image is still mounted under $T
 trap 'if mountpoint -q "$T/mnt"; then sudo umount "$T/mnt" || exit 1; fi; rmdir "$T/mnt" 2>/dev/null; rmdir "$T"' EXIT
@@ -34,7 +33,8 @@ if [ -z "$FILES_ONLY" ]; then
 fi
 sudo install -m 755 user/rootfs/init "$D/init"
 sudo install -m 644 user/rootfs/motd "$D/etc/motd"
-sudo install -m 755 user/rootfs/desktop user/rootfs/ferrite-status user/inputbridge/inputbridge "$D/usr/local/bin/"
+sudo install -m 755 user/rootfs/desktop user/rootfs/ferrite-status "$D/usr/local/bin/"
+sudo rm -f "$D/usr/local/bin/inputbridge"
 sudo install -D -m 644 user/rootfs/zshrc "$D/root/.zshrc"
 # system-wide, so every user gets the current version (per-user copies would go stale)
 sudo install -D -m 644 user/rootfs/sway.config "$D/etc/sway/config"

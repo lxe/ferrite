@@ -416,6 +416,9 @@ impl NvDrmFile {
     ) -> KResult<()> {
         let d = Self::dev();
         self.ensure_ownership();
+        if active && !test_only {
+            crate::fb::fbcon_set_text(false);
+        }
         let mut req = vec![0u8; NVKMS_REQ_CFG_SIZE];
         let mut reply = vec![0u8; NVKMS_REPLY_CFG_SIZE];
         p32(&mut req, NVKMS_REQ_CFG_HEADS_MASK, 1u32 << head);
@@ -1114,6 +1117,7 @@ impl Drop for NvDrmFile {
                 let rel: FnRelOwn = d.kapi.fn_ptr(NVKMS_KAPI_FN_RELEASE_OWNERSHIP);
                 rel(d.p_dev);
             }
+            crate::fb::fbcon_set_text(true);
         }
     }
 }

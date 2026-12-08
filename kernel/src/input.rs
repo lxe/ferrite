@@ -269,6 +269,102 @@ fn open_input(rdev: u64) -> KResult<Arc<dyn Inode>> {
     }))
 }
 
+fn format_bitmap(words: &[u64]) -> String {
+    let mut hi = words.len();
+    while hi > 0 && words[hi - 1] == 0 {
+        hi -= 1;
+    }
+    if hi == 0 {
+        return String::from("0");
+    }
+    let mut s = String::new();
+    for i in (0..hi).rev() {
+        if !s.is_empty() {
+            s.push(' ');
+        }
+        s.push_str(&format!("{:x}", words[i]));
+    }
+    s
+}
+
+fn register_sysfs_input(dev: &InputDevice) {
+    let idx = dev.idx;
+    let minor = 64 + idx;
+    let in_dir = crate::sysfs::mkdirs(&format!("devices/virtual/input/input{idx}"));
+    let ev_dir = crate::sysfs::mkdirs(&format!("devices/virtual/input/input{idx}/event{idx}"));
+    let id_dir = crate::sysfs::mkdirs(&format!("devices/virtual/input/input{idx}/id"));
+    let cap_dir = crate::sysfs::mkdirs(&format!("devices/virtual/input/input{idx}/capabilities"));
+
+    let ev_hex = format_bitmap(&[dev.ev_bits]);
+    let key_hex = format_bitmap(&dev.key_bits);
+    let rel_hex = format_bitmap(&[dev.rel_bits]);
+    let prod = format!("{:x}/{:x}/{:x}/{:x}", dev.id.bustype, dev.id.vendor, dev.id.product, dev.id.version);
+    let modalias = format!("input:b{:04X}v{:04X}p{:04X}e{:04X}-e0,1,kramlsfw", dev.id.bustype, dev.id.vendor, dev.id.product, dev.id.version);
+
+    crate::sysfs::put_file(&in_dir, b"name", format!("{}\n", dev.name).as_bytes());
+    crate::sysfs::put_file(&in_dir, b"phys", format!("{}\n", dev.phys).as_bytes());
+    crate::sysfs::put_file(&in_dir, b"uniq", b"\n");
+    crate::sysfs::put_file(&in_dir, b"properties", b"0\n");
+    crate::sysfs::put_file(&in_dir, b"modalias", format!("{modalias}\n").as_bytes());
+    let _ = in_dir.unlink(b"subsystem", false);
+    let _ = in_dir.symlink(b"subsystem", b"../../../../class/input");
+
+    crate::sysfs::put_file(&id_dir, b"bustype", format!("{:04x}\n", dev.id.bustype).as_bytes());
+    crate::sysfs::put_file(&id_dir, b"vendor", format!("{:04x}\n", dev.id.vendor).as_bytes());
+    crate::sysfs::put_file(&id_dir, b"product", format!("{:04x}\n", dev.id.product).as_bytes());
+    crate::sysfs::put_file(&id_dir, b"version", format!("{:04x}\n", dev.id.version).as_bytes());
+
+    crate::sysfs::put_file(&cap_dir, b"ev", format!("{ev_hex}\n").as_bytes());
+    crate::sysfs::put_file(&cap_dir, b"key", format!("{key_hex}\n").as_bytes());
+    crate::sysfs::put_file(&cap_dir, b"rel", format!("{rel_hex}\n").as_bytes());
+    for zero_cap in ["abs", "msc", "led", "snd", "ff", "sw"] {
+        crate::sysfs::put_file(&cap_dir, zero_cap.as_bytes(), b"0\n");
+    }
+
+    let quoted_name = format!("\"{}\"", dev.name);
+    let quoted_phys = format!("\"{}\"", dev.phys);
+    let mut in_props: Vec<(&str, &str)> = alloc::vec![
+        ("PRODUCT", prod.as_str()),
+        ("NAME", quoted_name.as_str()),
+        ("PHYS", quoted_phys.as_str()),
+        ("PROP", "0"),
+        ("EV", ev_hex.as_str()),
+    ];
+    if key_hex != "0" { in_props.push(("KEY", key_hex.as_str())); }
+    if rel_hex != "0" { in_props.push(("REL", rel_hex.as_str())); }
+    in_props.push(("MODALIAS", modalias.as_str()));
+
+    let class_in = crate::sysfs::mkdirs("class/input");
+    let _ = class_in.unlink(format!("input{idx}").as_bytes(), false);
+    let _ = class_in.symlink(format!("input{idx}").as_bytes(), format!("../../devices/virtual/input/input{idx}").as_bytes());
+
+    crate::sysfs::put_uevent(&in_dir, &format!("/devices/virtual/input/input{idx}"), "input", &in_props);
+
+    let dev_s = format!("13:{minor}\n");
+    let minor_s = format!("{minor}");
+    let devname_s = format!("input/event{idx}");
+    crate::sysfs::put_file(&ev_dir, b"dev", dev_s.as_bytes());
+    let _ = ev_dir.unlink(b"device", false);
+    let _ = ev_dir.symlink(b"device", format!("../../input{idx}").as_bytes());
+    let _ = ev_dir.unlink(b"subsystem", false);
+    let _ = ev_dir.symlink(b"subsystem", b"../../../../../class/input");
+
+    let _ = class_in.unlink(format!("event{idx}").as_bytes(), false);
+    let _ = class_in.symlink(format!("event{idx}").as_bytes(), format!("../../devices/virtual/input/input{idx}/event{idx}").as_bytes());
+
+    let dev_char = crate::sysfs::mkdirs("dev/char");
+    let char_key = format!("13:{minor}");
+    let _ = dev_char.unlink(char_key.as_bytes(), false);
+    let _ = dev_char.symlink(char_key.as_bytes(), format!("../../devices/virtual/input/input{idx}/event{idx}").as_bytes());
+
+    crate::sysfs::put_uevent(
+        &ev_dir,
+        &format!("/devices/virtual/input/input{idx}/event{idx}"),
+        "input",
+        &[("MAJOR", "13"), ("MINOR", minor_s.as_str()), ("DEVNAME", devname_s.as_str())],
+    );
+}
+
 pub fn register(mut dev: InputDevice) -> Arc<InputDevice> {
     if !REGISTERED.swap(true, Ordering::AcqRel) {
         fs::dev::register_chrdev(13, "input", open_input);
@@ -281,6 +377,7 @@ pub fn register(mut dev: InputDevice) -> Arc<InputDevice> {
     drop(devs);
     let path = format!("input/event{}", idx);
     let _ = fs::dev::mknod(path.as_bytes(), S_IFCHR | 0o666, mkdev(13, 64 + idx as u64));
+    register_sysfs_input(&arc);
     crate::println!("input: /dev/{} -> \"{}\" ({:04x}:{:04x})", path, arc.name, arc.id.vendor, arc.id.product);
     arc
 }

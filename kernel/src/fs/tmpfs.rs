@@ -11,12 +11,15 @@ use crate::sync::{RawRwLock, RawSpinLock};
 use crate::fs::Inode as _;
 use super::*;
 
-pub struct Meta { pub ino: u64, pub mode: u32, pub uid: u32, pub gid: u32, pub nlink: u32, pub atime: (i64, i64), pub mtime: (i64, i64), pub ctime: (i64, i64), pub rdev: u64 }
+pub struct Meta { pub dev: u64, pub magic: u64, pub ino: u64, pub mode: u32, pub uid: u32, pub gid: u32, pub nlink: u32, pub atime: (i64, i64), pub mtime: (i64, i64), pub ctime: (i64, i64), pub rdev: u64 }
 
 fn now_ts() -> (i64, i64) { let t = crate::time::realtime(); ((t / 1_000_000_000) as i64, (t % 1_000_000_000) as i64) }
 
 impl Meta {
     pub fn new(mode: u32) -> Self {
+        Self::new_fs(mode, 1, 0x0102_1994)
+    }
+    pub fn new_fs(mode: u32, dev: u64, magic: u64) -> Self {
         let t = now_ts();
         let (uid, gid) = if crate::arch::gdt::current_ptr() != 0 {
             let c = crate::task::current().proc.creds();
@@ -24,10 +27,10 @@ impl Meta {
         } else {
             (0, 0)
         };
-        Meta { ino: alloc_ino(), mode, uid, gid, nlink: 1, atime: t, mtime: t, ctime: t, rdev: 0 }
+        Meta { dev, magic, ino: alloc_ino(), mode, uid, gid, nlink: 1, atime: t, mtime: t, ctime: t, rdev: 0 }
     }
     fn stat(&self, size: u64) -> Stat {
-        Stat { dev: 1, ino: self.ino, mode: self.mode, nlink: self.nlink, uid: self.uid, gid: self.gid, rdev: self.rdev,
+        Stat { dev: self.dev, ino: self.ino, mode: self.mode, nlink: self.nlink, uid: self.uid, gid: self.gid, rdev: self.rdev,
                size, blksize: 4096, blocks: size.div_ceil(512), atime: self.atime, mtime: self.mtime, ctime: self.ctime }
     }
 }
@@ -43,6 +46,7 @@ macro_rules! meta_ops {
             let mut m = self.meta.write();
             if let Some(a) = a { m.atime = a } if let Some(t) = mt { m.mtime = t } m.ctime = now_ts(); Ok(())
         }
+        fn fs_magic(&self) -> u64 { self.meta.read().magic }
         fn as_any(&self) -> &dyn Any { self }
     };
 }
@@ -61,7 +65,10 @@ struct FileData { pages: Vec<usize>, size: u64 }
 
 impl TmpFile {
     pub fn new(mode: u32) -> Arc<Self> {
-        let m = Meta::new(S_IFREG | (mode & 0o7777));
+        Self::new_fs(mode, 1, 0x0102_1994)
+    }
+    pub fn new_fs(mode: u32, dev: u64, magic: u64) -> Arc<Self> {
+        let m = Meta::new_fs(S_IFREG | (mode & 0o7777), dev, magic);
         let ino = m.ino;
         Arc::new(TmpFile {
             ino,
@@ -338,8 +345,9 @@ unsafe impl Send for TmpDir {}
 
 impl TmpDir {
     pub fn new_root() -> Arc<Self> { Self::new_root_mode(0o755) }
-    pub fn new_root_mode(mode: u32) -> Arc<Self> {
-        let m = Meta { nlink: 2, ..Meta::new(S_IFDIR | (mode & 0o7777)) };
+    pub fn new_root_mode(mode: u32) -> Arc<Self> { Self::new_root_fs(mode, 1, 0x0102_1994) }
+    pub fn new_root_fs(mode: u32, dev: u64, magic: u64) -> Arc<Self> {
+        let m = Meta { nlink: 2, ..Meta::new_fs(S_IFDIR | (mode & 0o7777), dev, magic) };
         let ino = m.ino;
         let d = Arc::new_cyclic(|me: &Weak<TmpDir>| TmpDir {
             ino,
@@ -353,8 +361,9 @@ impl TmpDir {
         d
     }
     fn new_child(parent: &Arc<TmpDir>, mode: u32) -> Arc<Self> {
+        let (dev, magic) = { let pm = parent.meta.read(); (pm.dev, pm.magic) };
         let w: Weak<dyn Inode> = Arc::downgrade(parent) as Weak<dyn Inode>;
-        let m = Meta { nlink: 2, ..Meta::new(S_IFDIR | (mode & 0o7777)) };
+        let m = Meta { nlink: 2, ..Meta::new_fs(S_IFDIR | (mode & 0o7777), dev, magic) };
         let ino = m.ino;
         Arc::new_cyclic(|me: &Weak<TmpDir>| TmpDir {
             ino,
@@ -435,12 +444,13 @@ impl Inode for TmpDir {
             if self.unlinked.load(Ordering::Relaxed) { return Err(ENOENT) }
             let e = unsafe { self.entries_mut() };
             if e.contains_key(name) { return Err(EEXIST) }
+            let (dev, magic) = { let pm = self.meta.read(); (pm.dev, pm.magic) };
             let i: Arc<dyn Inode> = match mode & S_IFMT {
                 S_IFDIR => { self.meta.write().nlink += 1; TmpDir::new_child(&self.arc(), mode) }
-                S_IFREG | 0 => TmpFile::new(mode),
-                S_IFCHR | S_IFBLK => Arc::new(DevNode { meta: RawRwLock::new(Meta { rdev, ..Meta::new(mode) }) }),
+                S_IFREG | 0 => TmpFile::new_fs(mode, dev, magic),
+                S_IFCHR | S_IFBLK => Arc::new(DevNode { meta: RawRwLock::new(Meta { rdev, ..Meta::new_fs(mode, dev, magic) }) }),
                 S_IFIFO => super::pipe::Fifo::new(mode),
-                S_IFSOCK => Arc::new(DevNode { meta: RawRwLock::new(Meta::new(mode)) }),
+                S_IFSOCK => Arc::new(DevNode { meta: RawRwLock::new(Meta::new_fs(mode, dev, magic)) }),
                 _ => return Err(EINVAL),
             };
             e.insert(name.to_vec(), i.clone());
@@ -589,7 +599,8 @@ impl Inode for TmpDir {
             if self.unlinked.load(Ordering::Relaxed) { return Err(ENOENT) }
             let e = unsafe { self.entries_mut() };
             if e.contains_key(name) { return Err(EEXIST) }
-            let s: Arc<dyn Inode> = Arc::new(Symlink { meta: RawRwLock::new(Meta::new(S_IFLNK | 0o777)), target: target.to_vec() });
+            let (dev, magic) = { let pm = self.meta.read(); (pm.dev, pm.magic) };
+            let s: Arc<dyn Inode> = Arc::new(Symlink { meta: RawRwLock::new(Meta::new_fs(S_IFLNK | 0o777, dev, magic)), target: target.to_vec() });
             e.insert(name.to_vec(), s.clone());
             self.len.store(e.by_name.len(), Ordering::Relaxed);
             s

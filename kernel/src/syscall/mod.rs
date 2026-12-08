@@ -339,7 +339,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         332 => sys_statx(i(f.rdi), f.rsi, f.rdx as u32, f.r10 as u32, f.r8),
         334 => Err(ENOSYS), // rseq: glibc copes
         424 => sys_pidfd_send_signal(i(f.rdi), f.rsi as u32),
-        434 => Err(ENOSYS), // pidfd_open
+        434 => sys_pidfd_open(i(f.rdi), f.rsi as u32),
         435 => sys_clone3(f, f.rdi, f.rsi as usize),
         436 => sys_close_range(f.rdi as u32, f.rsi as u32, f.rdx as u32),
         439 => sys_faccessat(i(f.rdi), f.rsi, f.rdx as u32, f.r10 as u32),
