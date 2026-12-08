@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: "Publish a public GitHub Release for this build"
+        description: "Publish a public GitHub release"
         required: false
         default: false
         type: boolean
@@ -62,21 +62,11 @@ jobs:
       - name: Upload build package
         uses: actions/upload-artifact@v7
         with:
-          name: ferrite-x86_64
+          name: ferrite-${{ steps.meta.outputs.tag_name }}-x86_64
           path: |
             dist/
-            
           if-no-files-found: error
           retention-days: 14
-
-      - name: Publish GitHub release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v3
-        with:
-          name: Ferrite ${{ github.ref_name }}
-          generate_release_notes: true
-          files: |
-            dist/
 
   release:
     if: ${{ inputs.publish_release }}
