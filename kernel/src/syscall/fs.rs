@@ -76,13 +76,20 @@ pub fn sys_pread(fd: i32, buf: u64, len: usize, off: i64) -> R {
         Ok(f.inode.read_at(off as u64, &mut IoBuf::U(buf, len), Some(f))? as i64)
     })
 }
+const RWF_APPEND: u32 = 0x10;
+const RWF_NOAPPEND: u32 = 0x20;
+
 pub fn sys_pwrite(fd: i32, buf: u64, len: usize, off: i64) -> R {
     if off < 0 { return Err(EINVAL) }
     uaccess::check(buf, len)?;
     with_file(fd, |f| {
         if !f.seekable { return Err(ESPIPE) }
         if !f.writable() { return Err(EBADF) }
-        Ok(f.inode.write_at(off as u64, &IoSrc::U(buf, len), Some(f))? as i64)
+        // Linux pwrite64(2) honors O_APPEND (appending at EOF without moving
+        // the file offset); callers that want positional writes on O_APPEND
+        // fds use pwritev2(..., RWF_NOAPPEND).
+        let pos = if f.flags() & O_APPEND != 0 { f.inode.stat().size } else { off as u64 };
+        Ok(f.inode.write_at(pos, &IoSrc::U(buf, len), Some(f))? as i64)
     })
 }
 
@@ -113,16 +120,19 @@ pub fn sys_readv(fd: i32, iov: u64, cnt: usize, off: Option<i64>) -> R {
     }
     Ok(total)
 }
-pub fn sys_writev(fd: i32, iov: u64, cnt: usize, off: Option<i64>) -> R {
+pub fn sys_writev(fd: i32, iov: u64, cnt: usize, off: Option<i64>, rwf: u32) -> R {
     let f = file(fd)?;
     if let Some(o) = off {
         if o < 0 { return Err(EINVAL) }
         if !f.seekable { return Err(ESPIPE) }
+        if !f.writable() { return Err(EBADF) }
     }
     let vecs = iovecs(iov, cnt)?;
+    let force_append = ((f.flags() & O_APPEND != 0) || (rwf & RWF_APPEND != 0))
+        && (rwf & RWF_NOAPPEND == 0);
     // POSIX requires writev() of <= PIPE_BUF (4096) bytes to be a single atomic
     // write (critical for musl stdio, which flushes line + '\n' via 2-iov writev).
-    if off.is_none() && vecs.len() > 1 {
+    if off.is_none() && rwf == 0 && vecs.len() > 1 {
         let sum: usize = vecs.iter().map(|&(_, l)| l).fold(0usize, usize::saturating_add);
         if sum > 0 && sum <= crate::fs::pipe::PIPE_BUF {
             let mut storage = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
@@ -140,7 +150,10 @@ pub fn sys_writev(fd: i32, iov: u64, cnt: usize, off: Option<i64>) -> R {
     for (b, l) in vecs {
         if l == 0 { continue }
         let n = match off {
-            Some(o) => f.inode.write_at(o as u64 + total as u64, &IoSrc::U(b, l), Some(&f)),
+            Some(o) => {
+                let pos = if force_append { f.inode.stat().size } else { o as u64 + total as u64 };
+                f.inode.write_at(pos, &IoSrc::U(b, l), Some(&f))
+            }
             None => f.write(&IoSrc::U(b, l)),
         };
         match n { Ok(n) => { total += n as i64; if n < l { break } } Err(e) => { if total == 0 { return Err(e) } break } }

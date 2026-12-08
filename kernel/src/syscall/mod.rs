@@ -125,7 +125,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         17 => sys_pread(i(f.rdi), f.rsi, f.rdx as usize, f.r10 as i64),
         18 => sys_pwrite(i(f.rdi), f.rsi, f.rdx as usize, f.r10 as i64),
         19 => sys_readv(i(f.rdi), f.rsi, f.rdx as usize, None),
-        20 => sys_writev(i(f.rdi), f.rsi, f.rdx as usize, None),
+        20 => sys_writev(i(f.rdi), f.rsi, f.rdx as usize, None, 0),
         21 => sys_faccessat(crate::fs::AT_FDCWD, f.rdi, f.rsi as u32, 0),
         22 => sys_pipe2(f.rdi, 0),
         23 => sys_select(i(f.rdi), f.rsi, f.rdx, f.r10, f.r8),
@@ -290,7 +290,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         293 => sys_pipe2(f.rdi, f.rsi as u32),
         294 => crate::fs::inotify::sys_inotify_init1(f.rdi as u32),
         295 => sys_readv(i(f.rdi), f.rsi, f.rdx as usize, Some(f.r10 as i64)),
-        296 => sys_writev(i(f.rdi), f.rsi, f.rdx as usize, Some(f.r10 as i64)),
+        296 => sys_writev(i(f.rdi), f.rsi, f.rdx as usize, Some(f.r10 as i64), 0),
         297 => sys_rt_sigqueueinfo(i(f.rsi), f.rdx as u32, f.r10),
         302 => sys_prlimit(i(f.rdi), f.rsi as u32, f.rdx, f.r10),
         309 => sys_getcpu(f.rdi, f.rsi),
@@ -304,7 +304,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         324 => sys_membarrier(i(f.rdi), f.rsi as u32, i(f.rdx)),
         326 => sys_copy_file_range(i(f.rdi), f.rsi, i(f.rdx), f.r10, f.r8 as usize),
         327 => { if f.r9 & !0x3f != 0 { Err(EOPNOTSUPP) } else { let o = f.r10 as i64; sys_readv(i(f.rdi), f.rsi, f.rdx as usize, if o == -1 { None } else { Some(o) }) } }
-        328 => { if f.r9 & !0x3f != 0 { Err(EOPNOTSUPP) } else { let o = f.r10 as i64; sys_writev(i(f.rdi), f.rsi, f.rdx as usize, if o == -1 { None } else { Some(o) }) } }
+        328 => { if f.r9 & !0x3f != 0 { Err(EOPNOTSUPP) } else { let o = f.r10 as i64; sys_writev(i(f.rdi), f.rsi, f.rdx as usize, if o == -1 { None } else { Some(o) }, f.r9 as u32) } }
         332 => sys_statx(i(f.rdi), f.rsi, f.rdx as u32, f.r10 as u32, f.r8),
         334 => Err(ENOSYS), // rseq: glibc copes
         424 => sys_pidfd_send_signal(i(f.rdi), f.rsi as u32),
