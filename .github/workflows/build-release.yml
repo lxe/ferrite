@@ -28,7 +28,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Determine release tag and package name
+      - name: Determine release tag
         id: meta
         env:
           RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
@@ -70,7 +70,7 @@ jobs:
       - name: Build release kernel
         run: cargo build --release
 
-      - name: Verify and release kernel
+      - name: Verify and stage release kernel
         run: |
           mkdir -p dist/
           kernel=target/x86_64-unknown-none/release/ferrite
@@ -79,21 +79,21 @@ jobs:
           chmod +x dist/ferrite
           file dist/ferrite
 
-      - name: Create a bootable initramfs and release package
+      - name: Create a bootable initramfs and release files
         run: |
           mkdir -p dist
           txt="LICENSE.txt README.txt"
           cat LICENSE > dist/LICENSE.txt
           cat scripts/cpio/release.txt > dist/README.txt
           bash scripts/cpio/mkcpio.sh dist/initramfs.cpio
-          cd dist && sha1sum ferrite *.cpio $txt > SHA1SUM.txt
+          targets="$txt ferrite initramfs.cpio"
+          (cd dist && sha1sum $targets > SHA1SUM.txt)
 
-      - name: Upload build package
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v7
         with:
           name: ferrite-${{ steps.meta.outputs.release_tag }}-x86_64
-          path: |
-            dist/
+          path: dist/*
           if-no-files-found: error
           retention-days: 14
 
@@ -105,7 +105,7 @@ jobs:
       contents: write
 
     steps:
-      - name: Download build package
+      - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
           name: ferrite-${{ needs.build.outputs.release_tag }}-x86_64
@@ -121,8 +121,8 @@ jobs:
           fail_on_unmatched_files: true
           make_latest: true
           files: |
-            ferrite
-            initramfs.cpio
-            SHA1SUM.txt
-            LICENSE.txt
-            README.txt
+            dist/ferrite
+            dist/initramfs.cpio
+            dist/SHA1SUM.txt
+            dist/LICENSE.txt
+            dist/README.txt
