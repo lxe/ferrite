@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build & QEMU dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            busybox-static cpio gcc lld musl-tools qemu-system-x86
+
+      - name: Set up Rust toolchain (from rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+
+      - name: Build release kernel
+        run: cargo build --release
+
+      - name: Run Linux-differential test suite in QEMU
+        env:
+          STALL: "60"
+          TIMEOUT: "300"
+        run: |
+          # Ubuntu's /boot/vmlinuz-* is mode 0600 by default; grant read for compare.sh
+          LINUX_K=$(ls -1 /boot/vmlinuz-* | sort -V | tail -n 1)
+          sudo chmod +r "$LINUX_K"
+          # Ensure KVM access when available on GitHub-hosted runners
+          [ -e /dev/kvm ] && sudo chmod 0666 /dev/kvm || true
+          LINUX_KERNEL="$LINUX_K" ./scripts/compare.sh
+
+      - name: Package minimal release bundle
+        run: |
+          mkdir -p dist
+          cp target/x86_64-unknown-none/release/ferrite dist/ferrite
+          strip --strip-debug dist/ferrite
+          ./scripts/mkinitramfs.sh dist/initramfs.cpio
+          PKG="ferrite-${GITHUB_SHA::12}-x86_64.tar.gz"
+          tar -C dist -czf "dist/$PKG" ferrite initramfs.cpio
+          (cd dist && sha256sum "$PKG" > SHA256SUMS)
+          ls -lh dist/
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ferrite-x86_64
+          path: |
+            dist/ferrite-*-x86_64.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: ferrite-x86_64
+          path: dist
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Ferrite ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist/ferrite-*-x86_64.tar.gz
+            dist/SHA256SUMS

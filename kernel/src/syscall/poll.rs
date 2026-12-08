@@ -608,8 +608,36 @@ pub fn sys_eventfd2(init: u32, flags: u32) -> R {
 
 // ---------------- timerfd ----------------
 
-pub struct TimerFd { st: SpinLock<TfState>, wq: Arc<WaitQueue>, ino: u64, epoch: AtomicU64 }
-struct TfState { expirations: u64, deadline: u64, interval: u64, key: Option<crate::time::TimerKey> }
+const TFD_TIMER_ABSTIME: u32 = 1;
+const TFD_TIMER_CANCEL_ON_SET: u32 = 2;
+
+pub struct TimerFd {
+    clockid: i32,
+    st: SpinLock<TfState>,
+    wq: Arc<WaitQueue>,
+    ino: u64,
+    epoch: AtomicU64,
+}
+
+struct TfState {
+    expirations: u64,
+    deadline: u64,        // monotonic ns deadline (0 = disarmed)
+    abs_realtime_ns: u64, // absolute CLOCK_REALTIME target when armed with TFD_TIMER_ABSTIME
+    interval: u64,
+    cancel_on_set: bool,
+    canceled: bool,
+    key: Option<crate::time::TimerKey>,
+}
+
+impl Drop for TimerFd {
+    fn drop(&mut self) {
+        if let Some(k) = self.st.lock().key.take() {
+            crate::time::cancel_timer(k);
+        }
+        TIMERFDS.lock().remove(&self.ino);
+    }
+}
+
 impl TimerFd {
     fn arm(self: &Arc<Self>, deadline: u64) {
         let me = Arc::downgrade(self);
@@ -620,7 +648,17 @@ impl TimerFd {
             let rearm = {
                 let mut s = t.st.lock();
                 s.expirations += 1;
-                if s.interval > 0 { s.deadline += s.interval; Some(s.deadline) } else { s.deadline = 0; None }
+                if s.interval > 0 {
+                    s.deadline = s.deadline.saturating_add(s.interval);
+                    if s.abs_realtime_ns != 0 {
+                        s.abs_realtime_ns = s.abs_realtime_ns.saturating_add(s.interval);
+                    }
+                    Some(s.deadline)
+                } else {
+                    s.deadline = 0;
+                    s.abs_realtime_ns = 0;
+                    None
+                }
             };
             t.wq.wake_all();
             if let Some(d) = rearm { t.arm(d); }
@@ -628,6 +666,7 @@ impl TimerFd {
         self.st.lock().key = Some(k);
     }
 }
+
 impl Inode for TimerFd {
     fn stat(&self) -> Stat { Stat { dev: 11, ino: self.ino, mode: 0o600, nlink: 1, ..Default::default() } }
     fn seekable(&self) -> bool { false }
@@ -636,31 +675,112 @@ impl Inode for TimerFd {
         let nb = f.map(|f| f.nonblock()).unwrap_or(false);
         let v = wait_until(&[&*self.wq], None, || {
             let mut s = self.st.lock();
-            if s.expirations > 0 { let v = s.expirations; s.expirations = 0; Some(Ok(v)) } else if nb { Some(Err(EAGAIN)) } else { None }
+            if s.canceled {
+                s.canceled = false;
+                Some(Err(ECANCELED))
+            } else if s.expirations > 0 {
+                let v = s.expirations;
+                s.expirations = 0;
+                Some(Ok(v))
+            } else if nb {
+                Some(Err(EAGAIN))
+            } else {
+                None
+            }
         })??;
         buf.put(0, &v.to_ne_bytes())?;
         Ok(8)
     }
-    fn poll(&self, _f: &File) -> u32 { if self.st.lock().expirations > 0 { POLLIN | POLLRDNORM } else { 0 } }
+    fn poll(&self, _f: &File) -> u32 {
+        let s = self.st.lock();
+        if s.expirations > 0 || s.canceled { POLLIN | POLLRDNORM } else { 0 }
+    }
     fn wait_queue(&self) -> Option<&WaitQueue> { Some(&self.wq) }
     fn as_any(&self) -> &dyn Any { self }
 }
-static TIMERFDS: SpinLock<BTreeMap<u64, Arc<TimerFd>>> = SpinLock::new(BTreeMap::new());
+
+static TIMERFDS: SpinLock<BTreeMap<u64, alloc::sync::Weak<TimerFd>>> = SpinLock::new(BTreeMap::new());
+
+/// Called from `sys_clock_settime(CLOCK_REALTIME, ...)` to cancel or reschedule
+/// armed absolute `CLOCK_REALTIME` timerfds cleanly.
+pub fn on_realtime_change() {
+    let fds: Vec<Arc<TimerFd>> = {
+        let g = TIMERFDS.lock();
+        g.values().filter_map(|w| w.upgrade()).collect()
+    };
+    let now_mono = crate::time::now();
+    let now_rt = crate::time::realtime();
+    for t in fds {
+        if t.clockid != 0 { continue }
+        let mut wake = false;
+        let mut rearm_at: Option<u64> = None;
+        {
+            let mut s = t.st.lock();
+            if s.abs_realtime_ns == 0 { continue }
+            t.epoch.fetch_add(1, Ordering::Relaxed);
+            if let Some(k) = s.key.take() { crate::time::cancel_timer(k); }
+            if s.cancel_on_set {
+                s.deadline = 0;
+                s.abs_realtime_ns = 0;
+                s.canceled = true;
+                wake = true;
+            } else if s.abs_realtime_ns <= now_rt {
+                let past = now_rt - s.abs_realtime_ns;
+                if s.interval > 0 {
+                    let hits = 1 + past / s.interval;
+                    s.expirations = s.expirations.saturating_add(hits);
+                    let rem = s.interval - (past % s.interval);
+                    s.deadline = now_mono.saturating_add(rem);
+                    s.abs_realtime_ns = now_rt.saturating_add(rem);
+                    rearm_at = Some(s.deadline);
+                } else {
+                    s.expirations = s.expirations.saturating_add(1);
+                    s.deadline = 0;
+                    s.abs_realtime_ns = 0;
+                }
+                wake = true;
+            } else {
+                let delta = s.abs_realtime_ns - now_rt;
+                s.deadline = now_mono.saturating_add(delta);
+                rearm_at = Some(s.deadline);
+            }
+        }
+        if let Some(d) = rearm_at { t.arm(d); }
+        if wake { t.wq.wake_all(); }
+    }
+}
+
 pub fn sys_timerfd_create(clk: i32, flags: u32) -> R {
     if clk != 0 && clk != 1 && clk != 7 { return Err(EINVAL) }
     if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 { return Err(EINVAL) }
-    let t = Arc::new(TimerFd { st: SpinLock::new(TfState { expirations: 0, deadline: 0, interval: 0, key: None }), wq: Arc::new(WaitQueue::new()), ino: alloc_ino(), epoch: AtomicU64::new(0) });
-    TIMERFDS.lock().insert(t.ino, t.clone());
+    let t = Arc::new(TimerFd {
+        clockid: clk,
+        st: SpinLock::new(TfState {
+            expirations: 0,
+            deadline: 0,
+            abs_realtime_ns: 0,
+            interval: 0,
+            cancel_on_set: false,
+            canceled: false,
+            key: None,
+        }),
+        wq: Arc::new(WaitQueue::new()),
+        ino: alloc_ino(),
+        epoch: AtomicU64::new(0),
+    });
+    TIMERFDS.lock().insert(t.ino, Arc::downgrade(&t));
     let f = File::new(t, O_RDWR | (flags & O_NONBLOCK), b"anon_inode:[timerfd]".to_vec())?;
     Ok(current().fdt().lock().alloc(f, flags & O_CLOEXEC != 0)? as i64)
 }
+
 fn timerfd_of(fd: i32) -> KResult<Arc<TimerFd>> {
     let f = file(fd)?;
     let ino = f.inode.as_any().downcast_ref::<TimerFd>().ok_or(EINVAL)?.ino;
-    TIMERFDS.lock().get(&ino).cloned().ok_or(EINVAL)
+    TIMERFDS.lock().get(&ino).and_then(|w| w.upgrade()).ok_or(EINVAL)
 }
+
 pub fn sys_timerfd_settime(fd: i32, flags: u32, new: u64, old: u64) -> R {
-    if flags & !3 != 0 { return Err(EINVAL) }
+    if flags & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 { return Err(EINVAL) }
     let t = timerfd_of(fd)?;
     let v: [i64; 4] = uaccess::read(new)?;
     if v[0] < 0 || v[1] < 0 || v[1] >= 1_000_000_000 || v[2] < 0 || v[3] < 0 || v[3] >= 1_000_000_000 {
@@ -669,19 +789,53 @@ pub fn sys_timerfd_settime(fd: i32, flags: u32, new: u64, old: u64) -> R {
     if old != 0 { sys_timerfd_gettime(fd, old)?; }
     let interval = (v[0] as u64).saturating_mul(1_000_000_000).saturating_add(v[1] as u64);
     let value = (v[2] as u64).saturating_mul(1_000_000_000).saturating_add(v[3] as u64);
+    let abstime = (flags & TFD_TIMER_ABSTIME) != 0;
+    let cancel_on_set = abstime && (flags & TFD_TIMER_CANCEL_ON_SET) != 0 && t.clockid == 0;
+
     t.epoch.fetch_add(1, Ordering::Relaxed);
+    let mut wake = false;
+    let mut arm_deadline: Option<u64> = None;
     {
         let mut s = t.st.lock();
         if let Some(k) = s.key.take() { crate::time::cancel_timer(k); }
         s.expirations = 0;
         s.interval = interval;
         s.deadline = 0;
+        s.abs_realtime_ns = 0;
+        s.cancel_on_set = cancel_on_set;
+        s.canceled = false;
+
+        if value != 0 {
+            let now_mono = crate::time::now();
+            if abstime {
+                let now_clk = if t.clockid == 0 { crate::time::realtime() } else { now_mono };
+                if value <= now_clk {
+                    // Already-elapsed absolute deadline expires immediately (matching Linux).
+                    let past = now_clk - value;
+                    if interval > 0 {
+                        s.expirations = 1 + past / interval;
+                        let rem = interval - (past % interval);
+                        s.deadline = now_mono.saturating_add(rem);
+                        if t.clockid == 0 { s.abs_realtime_ns = now_clk.saturating_add(rem); }
+                        arm_deadline = Some(s.deadline);
+                    } else {
+                        s.expirations = 1;
+                    }
+                    wake = true;
+                } else {
+                    let delta = value - now_clk;
+                    s.deadline = now_mono.saturating_add(delta);
+                    if t.clockid == 0 { s.abs_realtime_ns = value; }
+                    arm_deadline = Some(s.deadline);
+                }
+            } else {
+                s.deadline = now_mono.saturating_add(value);
+                arm_deadline = Some(s.deadline);
+            }
+        }
     }
-    if value != 0 {
-        let d = if flags & 1 != 0 { value.saturating_sub(crate::time::realtime() * 0) } else { crate::time::now() + value };
-        t.st.lock().deadline = d;
-        t.arm(d);
-    }
+    if let Some(d) = arm_deadline { t.arm(d); }
+    if wake { t.wq.wake_all(); }
     Ok(0)
 }
 pub fn sys_timerfd_gettime(fd: i32, cur: u64) -> R {

@@ -69,6 +69,7 @@ pub fn sys_clock_settime(clk: i32, tp: u64) -> R {
     if clk != 0 { return Err(EINVAL) }
     let ns = read_ts(tp)?;
     crate::time::set_realtime(ns);
+    super::poll::on_realtime_change();
     Ok(0)
 }
 pub fn sys_gettimeofday(tv: u64, tz: u64) -> R {
