@@ -115,8 +115,9 @@ rm -f /tmp/ferrite-nvidia.stripped && sync
 
 ### Verification Suites (On a Host With QEMU/KVM)
 ```sh
-# NVIDIA RM + NVKMS + libcuda smoke test:
-FERRITE=target/x86_64-unknown-none/release/ferrite-nvidia ./scripts/cuda-smoke.sh < /dev/null
+# NVIDIA RM + NVKMS + libcuda smoke test (builds the nvidia kernel into target/nvidia
+# unless FERRITE names one; exits non-zero on any failed check):
+./scripts/cuda-smoke.sh < /dev/null
 
 # 30/30 Linux ABI & behavior parity suite:
 FERRITE=target/x86_64-unknown-none/release/ferrite ./scripts/compare.sh < /dev/null
