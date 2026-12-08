@@ -14,7 +14,7 @@ run_suite() {
 
 run_suite "Linux-differential syscall suite (compare.sh)" ./scripts/compare.sh
 run_suite "ALSA / virtio-sound (sound-smoke.sh)"          ./scripts/sound-smoke.sh
-run_suite "Networking / DHCP / DNS (dhcp-dns-smoke.sh)"   ./scripts/dhcp-dns-smoke.sh
+run_suite "Networking / DHCP / DNS / netconsole"        bash -c './scripts/dhcp-dns-smoke.sh && ./scripts/netconsole-smoke.py'
 run_suite "ext4 + JBD2 journaling (ext4-jbd2-smoke.sh)"   ./scripts/ext4-jbd2-smoke.sh
 run_suite "USB xHCI I/O (usb-io-smoke.sh)"                ./scripts/usb-io-smoke.sh
 run_suite "CUDA/glibc ABI smoke (cuda-smoke.sh)"          ./scripts/cuda-smoke.sh

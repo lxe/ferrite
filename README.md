@@ -30,6 +30,7 @@ Ferrite runs unmodified Linux x86_64 userspace binaries — `zsh`, `curl`, `rust
   - Runs stock Wayland compositors (`Sway`), `foot`/`kitty`, `btop`, `fastfetch`, Chromium/Helium, and `Mesa llvmpipe` OpenGL ES 3D rendering.
 - **Networking (`net/`)**
   - `virtio-net` (MSI-X, zero-copy RX loans) and Intel I225-V 2.5GbE (`net/igc.rs`, PCIe VFIO & bare-metal tested).
+  - Optional UDP netconsole (`netconsole=<IPv4>[:port]`, default UDP port 6666) streams the existing kernel log ring once the NIC has an IP address.
   - `smoltcp`-based IPv4/TCP/UDP stack + loopback fast path + DHCPv4 (`ip=dhcp` auto-configuring IP/gateway/DNS) + `AF_NETLINK` (`NETLINK_ROUTE` link/addr/route queries in `net/netlink.rs`); runs unmodified `curl` and Chromium over HTTPS/TLS.
 - **Audio & Camera**
   - Native ALSA character device ABI (`/dev/snd/controlC*`, `/dev/snd/pcmC*D*[pc]`, `/proc/asound/*`) with Linux's `hw_params` refinement engine, `MMAP_INTERLEAVED` & `RW_INTERLEAVED`, `poll`/`epoll`, xrun recovery, **`virtio-sound-pci`**, native **Intel HD Audio 1.0a** (`sound/hda.rs`), and native **USB Audio Class 1.0 / 2.0** (`sound/usb_audio.rs`, full-duplex playback & capture verified on real USB DACs and microphones).
@@ -127,7 +128,9 @@ SMP=8 ./scripts/fuzz-smp.sh
 ./scripts/nvme-fs-smoke.sh                 # NVMe (3.6 GB/s), ext4 (ELF exec), R/W FAT32
 ./scripts/nvme-fence-smoke.sh              # NVMe write grant: partition fence, read-only default, GPT checks
 ./scripts/mkrootfs.sh -i build/root.img    # ext4 disk root: Arch userland (pacstrap) + ferrite's init, desktop, branding
-./scripts/desktop-smoke.py build/root.img  # that root in QEMU: compilers, HTTPS, Sway on /dev/fb0 with USB keyboard/mouse
+./scripts/netconsole-smoke.py target/x86_64-unknown-none/release/ferrite  # verify UDP logs and panic delivery
+./scripts/desktop-smoke.py build/root.img  # that root in QEMU: compilers, HTTPS, root/non-root Sway via udev DRM and USB input
+./scripts/desktop-smoke.py --autostart build/root-user.img  # preconfigured UID-1000 image: ferrite.desktop + late USB input
 ./scripts/usb-io-smoke.sh                  # xHCI, lsusb, HID->evdev, USB storage
 ./scripts/sound-smoke.sh ferrite virtio    # ALSA + virtio-sound 440 Hz FFT check
 ./scripts/sound-smoke.sh ferrite hda       # ALSA + Intel HD Audio 440 Hz FFT check
@@ -144,6 +147,18 @@ STAGE2=1 ./scripts/selfhost.sh
 ```
 
 ---
+
+### UDP netconsole
+
+Add `ip=dhcp netconsole=<receiver-ip>:6666` to the kernel command line, using the IPv4 address of a machine on the same network (or a reachable routed network). On the receiver, listen for UDP datagrams:
+
+```sh
+nc -u -l 6666
+```
+
+If the port is omitted, it defaults to 6666. With a static kernel IP address, DHCP is unnecessary. Netconsole sends the retained early boot log and live kernel log lines in plain text, splitting long lines into packets of at most 1200 bytes. No userspace service or serial console is needed. It also attempts a bounded synchronous flush on panic, provided the NIC and network stack are still operational. Logs emitted before the NIC has an address are buffered in the existing RAM log ring; an early panic before network initialization cannot be sent.
+
+UDP delivery is best effort; the bounded ring can overwrite unread data during heavy logging, and packets may be lost. Netconsole is disabled unless configured, and its traffic is unencrypted, so use it only on a trusted network.
 
 ## Status & Disclaimer
 

@@ -873,8 +873,7 @@ fn parse_efifb(cmdline: &str) -> Option<(u64, u32, u32, u32)> {
 }
 
 pub fn init(cmdline: &str) {
-    let early = crate::console::take_early_log();
-    let prev_panic = crate::console::init_ram_ring();
+    let (early, prev_panic) = crate::console::init_ram_ring();
 
     let (id, phys, width, height, stride_bytes, force_con) = if let Some((pa, w, h, st)) = parse_efifb(cmdline) {
         ("efi-gop", pa, w, h, st, true)
