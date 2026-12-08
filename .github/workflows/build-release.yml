@@ -8,6 +8,11 @@ on:
         required: false
         default: false
         type: boolean
+      release_tag:
+        description: "Optional release tag; defaults to UTC date and short commit hash"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -15,9 +20,30 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      tarball: ${{ steps.meta.outputs.tarball }}
     steps:
       - name: Check out source
         uses: actions/checkout@v7
+
+      - name: Determine release tag and package name
+        id: meta
+        env:
+          RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
+        run: |
+          short_sha="${GITHUB_SHA::8}"
+          if [[ -n "$RELEASE_TAG_INPUT" ]]; then
+            release_tag="$RELEASE_TAG_INPUT"
+          else
+            release_tag="$(date -u +%Y%m%d)-${short_sha}"
+          fi
+          if ! git check-ref-format "refs/tags/$release_tag"; then
+            echo "Invalid release tag: $release_tag" >&2
+            exit 1
+          fi
+          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+          echo "tarball=ferrite-${release_tag}-x86_64.tar.gz" >> "$GITHUB_OUTPUT"
 
       - name: Install system dependencies
         run: |
@@ -51,18 +77,19 @@ jobs:
           file dist/ferrite
 
       - name: Create a bootable initramfs and release package
+        env:
+          TARBALL: ${{ steps.meta.outputs.tarball }}
         run: |
           mkdir -p dist
           cat scripts/cpio/release.txt > dist/README.txt
           bash scripts/cpio/mkcpio.sh dist/initramfs.cpio
-          tarname="dist/ferrite-${GITHUB_SHA::12}-x86_64.tar.gz"
-          tar -C dist -czf "$tarname" ferrite initramfs.cpio README.txt
-          cd dist && sha1sum ferrite-*-x86_64.tar.gz > sha1sum.txt
+          tar -C dist -czf "dist/$TARBALL" ferrite initramfs.cpio README.txt
+          cd dist && sha1sum "$TARBALL" > sha1sum.txt
 
       - name: Upload build package
         uses: actions/upload-artifact@v7
         with:
-          name: ferrite-${{ steps.meta.outputs.tag_name }}-x86_64
+          name: ferrite-${{ steps.meta.outputs.release_tag }}-x86_64
           path: |
             dist/
           if-no-files-found: error
@@ -79,15 +106,14 @@ jobs:
       - name: Download build package
         uses: actions/download-artifact@v4
         with:
-          name: ferrite-${{ needs.build.outputs.tag_name }}-x86_64
+          name: ferrite-${{ needs.build.outputs.release_tag }}-x86_64
           path: dist
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ needs.build.outputs.tag_name }}
           target_commitish: ${{ github.sha }}
-          name: Ferrite ${{ needs.build.outputs.tag_name }}
+          name: Ferrite ${{ needs.build.outputs.release_tag }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           make_latest: true
