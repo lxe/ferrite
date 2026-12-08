@@ -11,8 +11,8 @@ on:
       release_tag:
         description: "Optional release tag; defaults to UTC date and short commit hash"
         required: false
-        default: ""
         type: string
+        default: ""
 
 permissions:
   contents: read
@@ -22,10 +22,11 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       release_tag: ${{ steps.meta.outputs.release_tag }}
-      tarball: ${{ steps.meta.outputs.tarball }}
     steps:
       - name: Check out source
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Determine release tag and package name
         id: meta
@@ -33,17 +34,20 @@ jobs:
           RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
         run: |
           short_sha="${GITHUB_SHA::8}"
-          if [[ -n "$RELEASE_TAG_INPUT" ]]; then
+          if [[ "$RELEASE_TAG_INPUT" != "" ]]; then
             release_tag="$RELEASE_TAG_INPUT"
           else
-            release_tag="$(date -u +%Y%m%d)-${short_sha}"
+            release_tag="$(git tag --points-at "$GITHUB_SHA" --list 'v*' | sort -V | tail -n1)"
+            if [[ -z "$release_tag" ]]; then
+              release_tag="$(date -u +%Y%m%d)-${short_sha}"
+            fi
           fi
           if ! git check-ref-format "refs/tags/$release_tag"; then
             echo "Invalid release tag: $release_tag" >&2
             exit 1
           fi
+          echo "Selected release tag: $release_tag"
           echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
-          echo "tarball=ferrite-${release_tag}-x86_64.tar.gz" >> "$GITHUB_OUTPUT"
 
       - name: Install system dependencies
         run: |
@@ -69,7 +73,6 @@ jobs:
       - name: Verify and release kernel
         run: |
           mkdir -p dist/
-          cp -f LICENSE dist/
           kernel=target/x86_64-unknown-none/release/ferrite
           test -f "$kernel" && cp "$kernel" dist/ferrite
           strip -s dist/ferrite ||:
@@ -77,14 +80,13 @@ jobs:
           file dist/ferrite
 
       - name: Create a bootable initramfs and release package
-        env:
-          TARBALL: ${{ steps.meta.outputs.tarball }}
         run: |
           mkdir -p dist
+          txt="LICENSE.txt README.txt"
+          cat LICENSE > dist/LICENSE.txt
           cat scripts/cpio/release.txt > dist/README.txt
           bash scripts/cpio/mkcpio.sh dist/initramfs.cpio
-          tar -C dist -czf "dist/$TARBALL" ferrite initramfs.cpio README.txt
-          cd dist && sha1sum "$TARBALL" > sha1sum.txt
+          cd dist && sha1sum ferrite *.cpio $txt > SHA1SUM.txt
 
       - name: Upload build package
         uses: actions/upload-artifact@v7
@@ -113,9 +115,14 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           target_commitish: ${{ github.sha }}
+          tag_name: ${{ needs.build.outputs.release_tag }}
           name: Ferrite ${{ needs.build.outputs.release_tag }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           make_latest: true
           files: |
-            dist/
+            ferrite
+            initramfs.cpio
+            SHA1SUM.txt
+            LICENSE.txt
+            README.txt
