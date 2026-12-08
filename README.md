@@ -1,5 +1,23 @@
 # Ferrite
 
+[![Build and package Ferrite](https://github.com/robang74/ferrite/actions/workflows/build-release.yml/badge.svg)](https://github.com/robang74/ferrite/actions/workflows/build-release.yml)
+
+> [!NOTE]
+>
+> Ferrite original author [Aleksey Smolenchuk](https://github.com/lxe) did not yet clarify the licence at the time this project forked. In the meantime this fork was managed under the GitHub ToS and for the extension that the "fair use" allows. For the aim below described.
+>
+> The `CI` workflow came [later](https://github.com/lxe/ferrite/pull/4) this fork start, aims for building, testing and possibly doing a release from the author, which currently is the only one that it is legally entitled to do that, until they clarify the license and/or the terms of use. The MIT licensing [terms](https://github.com/lxe/ferrite/blob/master/LICENSE), also came [later](https://github.com/lxe/ferrite/issues/6).
+> 
+> Under this perspective, the changes applied (apart this necessary note) are contained in a specific subdirectory ([`scripts/cpio`](https://github.com/robang74/ferrite/tree/devel/scripts/cpio)) which is independent from the rest of the project and can be separated at any time. Because the CI (continuous integration) serves for the *devops* paradigma and automatic CD (continuous deployment), but isn't sufficient for the 3rd-party adoption.
+>
+> The badge above indicates the ability to build the project by 3rd-party toolchain. It should be **NOT** intended as a certification of compatibility with 3rd-party applications. In my case, related to [test](https://github.com/robang74/working-in-progress/tree/main/uchaosys.qemu#quick-test) uChaoSys RNG and related test suite and verify the integration at `/init` time with [static](https://github.com/robang74/busybox-static/releases/tag/1.38.0) BusyBox or [strace](https://github.com/lxe/ferrite/issues/7).
+>
+> Since the author chose to put Ferrite under MIT [license](LICENSE), public [releases](https://github.com/robang74/ferrite/releases) became possible and thus available, their date/hash refers to the original project ([codebase](https://github.com/robang74/ferrite/tree/master) tagging). Last but not least, this branch is named `devel` because Ferrite is in early phases of an active development process.
+>
+> + Roberto A. Foglietta ([@robang74](https://github.com/robang74))
+
+---
+
 A from-scratch, `no_std` x86_64 Linux-ABI-compatible operating system kernel written in Rust (~51k lines of Rust including the UEFI bootloader and vDSO).
 
 Ferrite runs unmodified Linux x86_64 userspace binaries — `zsh`, `curl`, `rustc`/`cargo` (self-hosting its own release kernel), `Sway` + `foot`/`kitty` + `btop` + `fastfetch`, Chromium/Helium browser (hardware-accelerated on NVIDIA RTX 5090 or Mesa `llvmpipe`), `aplay`/`arecord`, `lsusb`, `ffmpeg`, and `evtest` — while stripping out decades of legacy x86 hardware and kernel baggage.

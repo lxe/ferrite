@@ -3,7 +3,7 @@
 # (c) 2026, Roberto A. Foglietta <roberto.foglietta@gmail.com>, MIT license
 #
 # Build a small initramfs suitable for booting w/ Ferrite
-# Usage: bash scripts/mk-release-initramfs.sh OUTPUT.cpio
+# Usage: bash scripts/cpio/mkcpio.sh OUTPUT.cpio
 
 set -euo pipefail
 

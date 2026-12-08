@@ -2,16 +2,52 @@ name: Build and package Ferrite
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish a public GitHub release"
+        required: false
+        default: false
+        type: boolean
+      release_tag:
+        description: "Optional release tag; defaults to UTC date and short commit hash"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
     steps:
       - name: Check out source
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Determine release tag
+        id: meta
+        env:
+          RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
+        run: |
+          short_sha="${GITHUB_SHA::8}"
+          if [[ "$RELEASE_TAG_INPUT" != "" ]]; then
+            release_tag="$RELEASE_TAG_INPUT"
+          else
+            release_tag="$(git tag --points-at "$GITHUB_SHA" --list 'v*' | sort -V | tail -n1)"
+            if [[ -z "$release_tag" ]]; then
+              release_tag="$(date -u +%Y%m%d)-${short_sha}"
+            fi
+          fi
+          if ! git check-ref-format "refs/tags/$release_tag"; then
+            echo "Invalid release tag: $release_tag" >&2
+            exit 1
+          fi
+          echo "Selected release tag: $release_tag"
+          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
 
       - name: Install system dependencies
         run: |
@@ -19,9 +55,9 @@ jobs:
           sudo apt-get install --yes busybox-static cpio lld
 
       - name: Set up pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: nightly-2026-10-11
+          toolchain: stable
           components: rust-src, llvm-tools
           targets: x86_64-unknown-none
 
@@ -34,40 +70,59 @@ jobs:
       - name: Build release kernel
         run: cargo build --release
 
-      - name: Verify and release kernel
+      - name: Verify and stage release kernel
         run: |
-          mkdir -p dist
+          mkdir -p dist/
           kernel=target/x86_64-unknown-none/release/ferrite
           test -f "$kernel" && cp "$kernel" dist/ferrite
-          strip -Sds dist/ferrite ||:
-          test -x dist/ferrite
+          strip -s dist/ferrite ||:
+          chmod +x dist/ferrite
           file dist/ferrite
 
-      - name: Create a bootable initramfs and release package
+      - name: Create a bootable initramfs and release files
         run: |
           mkdir -p dist
+          txt="LICENSE.txt README.txt"
+          cat LICENSE > dist/LICENSE.txt
           cat scripts/cpio/release.txt > dist/README.txt
-          bash scripts/cpio/mk-release-initramfs.sh dist/initramfs.cpio
-          tarname="dist/ferrite-${GITHUB_SHA::12}-x86_64.tar.gz"
-          tar -C dist -czf "$tarname" ferrite initramfs.cpio README.txt
-          cd dist && sha1sum ferrite-*-x86_64.tar.gz > sha1sum.txt
+          bash scripts/cpio/mkcpio.sh dist/initramfs.cpio
+          targets="$txt ferrite initramfs.cpio"
+          (cd dist && sha1sum $targets > SHA1SUM.txt)
 
-      - name: Upload build package
-        uses: actions/upload-artifact@v4
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
         with:
-          name: ferrite-x86_64
-          path: |
-            dist/ferrite-*-x86_64.tar.gz
-            dist/sha1sum.txt
+          name: ferrite-${{ steps.meta.outputs.release_tag }}-x86_64
+          path: dist/*
           if-no-files-found: error
           retention-days: 14
 
+  release:
+    if: ${{ inputs.publish_release }}
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ferrite-${{ needs.build.outputs.release_tag }}-x86_64
+          path: dist
+
       - name: Publish GitHub release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
-          name: Ferrite ${{ github.ref_name }}
+          target_commitish: ${{ github.sha }}
+          tag_name: ${{ needs.build.outputs.release_tag }}
+          name: Ferrite ${{ needs.build.outputs.release_tag }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
+          make_latest: true
           files: |
-            dist/ferrite-*-x86_64.tar.gz
-            dist/SHA256SUMS
+            dist/ferrite
+            dist/initramfs.cpio
+            dist/SHA1SUM.txt
+            dist/LICENSE.txt
+            dist/README.txt
