@@ -12,7 +12,7 @@
 >
 > The badge above indicates the ability to build the project by 3rd-party toolchain. It should be **NOT** intended as a certification of compatibility with 3rd-party applications. In my case, related to [test](https://github.com/robang74/working-in-progress/tree/main/uchaosys.qemu#quick-test) uChaoSys RNG and related test suite and verify the integration at `/init` time with [static](https://github.com/robang74/busybox-static/releases/tag/1.38.0) BusyBox or [strace](https://github.com/lxe/ferrite/issues/7).
 >
-> Since the author chose to put Ferrite under MIT [license](LICENSE), public [releases](https://github.com/robang74/ferrite/releases) became possible and thus available, their date/hash refers to the original project (codebase tagging). Last but not least, this branch is named `devel` because Ferrite is in early phases of an active development process.
+> Since the author chose to put Ferrite under MIT [license](LICENSE), public [releases](https://github.com/robang74/ferrite/releases) became possible and thus available, their date/hash refers to the original project ([codebase](https://github.com/robang74/ferrite/tree/master) tagging). Last but not least, this branch is named `devel` because Ferrite is in early phases of an active development process.
 >
 > + Roberto A. Foglietta ([@robang74](https://github.com/robang74))
 
