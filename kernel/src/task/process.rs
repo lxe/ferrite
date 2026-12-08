@@ -210,6 +210,26 @@ impl Process {
     #[inline] pub fn fsize_limit(&self) -> u64 { self.fsize_limit.load(Ordering::Relaxed) }
     #[inline] pub fn set_fsize_limit(&self, v: u64) { self.fsize_limit.store(v, Ordering::Relaxed) }
     pub fn creds(&self) -> Creds { self.inner.lock().creds }
+
+    /// POSIX permission bits (r=4, w=2, x=1) for `st_uid`/`st_gid`/`st_mode`,
+    /// matching Linux `generic_permission()` / `in_group_p()` by checking both
+    /// primary (`egid`, or `gid` when `use_real`) and supplementary `groups`.
+    pub fn perm_bits(&self, st_uid: u32, st_gid: u32, st_mode: u32, use_real: bool) -> u32 {
+        let inner = self.inner.lock();
+        let (uid, gid) = if use_real {
+            (inner.creds.uid, inner.creds.gid)
+        } else {
+            (inner.creds.euid, inner.creds.egid)
+        };
+        let shifted = if st_uid == uid {
+            st_mode >> 6
+        } else if st_gid == gid || inner.groups.contains(&st_gid) {
+            st_mode >> 3
+        } else {
+            st_mode
+        };
+        shifted & 7
+    }
 }
 impl Drop for Process {
     fn drop(&mut self) {

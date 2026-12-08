@@ -68,12 +68,12 @@ if [ -n "$UDEVD" ]; then
     udevadm settle --timeout=5 >/dev/null 2>&1 || true
   fi
 fi
-chmod 0666 /dev/input/event* /dev/ttyS0 /dev/console 2>/dev/null || true
+chmod 0666 /dev/ttyS0 /dev/console 2>/dev/null || true
 # Auto-route default ALSA playback (USB DAC) and capture (Blue Mic / USB mic) as root
 # using asym + plug (zero SysV IPC dependency, automatic rate/channel conversion).
 if [ -r /proc/asound/cards ] && [ -w /etc ]; then
   _t=0
-  while [ "$_t" -lt 10 ] && ! grep -q "USB Audio" /proc/asound/cards 2>/dev/null; do
+  while [ "$_t" -lt 2 ] && ! grep -qE "USB Audio|USB-Audio" /proc/asound/cards 2>/dev/null; do
     sleep 0.25
     _t=$((_t + 1))
   done

@@ -171,9 +171,8 @@ pub fn sys_openat(dirfd: i32, path: u64, flags: u32, mode: u32) -> R {
 
 fn check_dir_write(dir: &Arc<dyn Inode>) -> KResult<()> {
     if current().proc.keuid() == 0 { return Ok(()) }
-    let c = current().proc.creds();
     let st = dir.stat();
-    let bits = if st.uid == c.euid { st.mode >> 6 } else if st.gid == c.egid { st.mode >> 3 } else { st.mode } & 7;
+    let bits = current().proc.perm_bits(st.uid, st.gid, st.mode, false);
     if bits & 3 != 3 { return Err(EACCES) }
     Ok(())
 }
@@ -253,9 +252,8 @@ pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<Fil
     if flags & O_PATH != 0 { return File::new(inode, flags, canon) }
     // permission check (host root bypasses all; POSIX: mode on O_CREAT applies only to future opens)
     if !created && current().proc.keuid() != 0 {
-        let creds = current().proc.creds();
         let st = inode.stat();
-        let bits = if st.uid == creds.euid { st.mode >> 6 } else if st.gid == creds.egid { st.mode >> 3 } else { st.mode } & 7;
+        let bits = current().proc.perm_bits(st.uid, st.gid, st.mode, false);
         if (acc != O_WRONLY && bits & 4 == 0) || (acc != O_RDONLY && bits & 2 == 0) { return Err(EACCES) }
     }
     if m == S_IFREG {
@@ -868,13 +866,14 @@ pub fn sys_faccessat(dirfd: i32, path: u64, mode: u32, flags: u32) -> R {
     let (i, _) = lookup_at(dirfd, &p, flags & (AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))?;
     if mode == 0 { return Ok(0) }
     let st = i.stat();
+    let use_real = (flags & 0x200) == 0; // AT_EACCESS = 0x200
     let c = current().proc.creds();
-    let uid = if flags & 0x200 != 0 { c.euid } else { c.uid };
+    let uid = if use_real { c.uid } else { c.euid };
     if uid == 0 {
         if mode & 1 != 0 && st.mode & 0o111 == 0 && st.mode & S_IFMT != S_IFDIR { return Err(EACCES) }
         return Ok(0);
     }
-    let bits = if st.uid == uid { st.mode >> 6 } else if st.gid == c.gid { st.mode >> 3 } else { st.mode } & 7;
+    let bits = current().proc.perm_bits(st.uid, st.gid, st.mode, use_real);
     if mode & bits != mode { return Err(EACCES) }
     Ok(0)
 }

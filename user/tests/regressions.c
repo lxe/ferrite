@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #include "common.h"
 #include <fcntl.h>
+#include <grp.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -13,12 +14,19 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
-#include <linux/stat.h>
+
+#ifndef STATX_BASIC_STATS
+#define STATX_BASIC_STATS 0x07ffU
+#endif
+#ifndef STATX_MNT_ID
+#define STATX_MNT_ID 0x1000U
+#endif
 
 #ifndef P_PIDFD
 #define P_PIDFD 3
@@ -194,10 +202,90 @@ static void test_pidfd_and_sysfs_uevent(void) {
     close(tx);
 }
 
+static void test_supplementary_groups(void) {
+    const gid_t grp = 983;
+    const char *f_path = "/tmp/supp_grp_file";
+    const char *d_path = "/tmp/supp_grp_dir";
+    const char *e_path = "/tmp/supp_grp_exec";
+
+    unlink(f_path);
+    unlink("/tmp/supp_grp_dir/x");
+    rmdir(d_path);
+    unlink(e_path);
+
+    int fd = open(f_path, O_CREAT | O_RDWR | O_TRUNC, 0660);
+    CHECK("supp file create", fd >= 0);
+    CHECK("supp file fchown", fchown(fd, 0, grp) == 0);
+    CHECK("supp file fchmod", fchmod(fd, 0660) == 0);
+    close(fd);
+
+    CHECK("supp dir mkdir", mkdir(d_path, 0770) == 0);
+    CHECK("supp dir chown", chown(d_path, 0, grp) == 0);
+    CHECK("supp dir chmod", chmod(d_path, 0770) == 0);
+
+    int efd = open(e_path, O_CREAT | O_RDWR | O_TRUNC, 0750);
+    CHECK("supp exec create", efd >= 0);
+    const char shebang[] = "#!/nonexistent_interp_supp_test\n";
+    CHECK("supp exec write", write(efd, shebang, sizeof(shebang) - 1) == (ssize_t)(sizeof(shebang) - 1));
+    CHECK("supp exec fchown", fchown(efd, 0, grp) == 0);
+    CHECK("supp exec fchmod", fchmod(efd, 0750) == 0);
+    close(efd);
+
+    /* Child WITH supplementary group 983 (e.g. video) */
+    pid_t p1 = fork();
+    CHECK("supp fork 1", p1 >= 0);
+    if (p1 == 0) {
+        gid_t gs[1] = { grp };
+        if (setgroups(1, gs) != 0) _exit(10);
+        if (setgid(1000) != 0) _exit(11);
+        if (setuid(1000) != 0) _exit(12);
+        int rfd = open(f_path, O_RDWR);
+        if (rfd < 0) _exit(13);
+        close(rfd);
+        if (access(f_path, R_OK | W_OK) != 0) _exit(14);
+        if (faccessat(AT_FDCWD, f_path, R_OK | W_OK, AT_EACCESS) != 0) _exit(15);
+        int cfd = open("/tmp/supp_grp_dir/x", O_CREAT | O_RDWR, 0600);
+        if (cfd < 0) _exit(16);
+        close(cfd);
+        if (unlink("/tmp/supp_grp_dir/x") != 0) _exit(17);
+        char *argv[] = { (char *)e_path, NULL };
+        char *envp[] = { NULL };
+        execve(e_path, argv, envp);
+        if (errno != ENOENT) _exit(18);
+        _exit(0);
+    }
+    int st1 = 0;
+    CHECK("supp wait 1", waitpid(p1, &st1, 0) == p1 && WIFEXITED(st1) && WEXITSTATUS(st1) == 0);
+
+    /* Child WITHOUT supplementary group 983 */
+    pid_t p2 = fork();
+    CHECK("supp fork 2", p2 >= 0);
+    if (p2 == 0) {
+        if (setgroups(0, NULL) != 0) _exit(20);
+        if (setgid(1000) != 0) _exit(21);
+        if (setuid(1000) != 0) _exit(22);
+        if (open(f_path, O_RDWR) != -1 || errno != EACCES) _exit(23);
+        if (access(f_path, R_OK) != -1 || errno != EACCES) _exit(24);
+        if (open("/tmp/supp_grp_dir/x", O_CREAT | O_RDWR, 0600) != -1 || errno != EACCES) _exit(25);
+        char *argv[] = { (char *)e_path, NULL };
+        char *envp[] = { NULL };
+        execve(e_path, argv, envp);
+        if (errno != EACCES) _exit(26);
+        _exit(0);
+    }
+    int st2 = 0;
+    CHECK("supp wait 2", waitpid(p2, &st2, 0) == p2 && WIFEXITED(st2) && WEXITSTATUS(st2) == 0);
+
+    unlink(f_path);
+    rmdir(d_path);
+    unlink(e_path);
+}
+
 int main(void) {
     test_epoll_del_reuse();
     test_madvise_protnone();
     test_netlink_route();
     test_pidfd_and_sysfs_uevent();
+    test_supplementary_groups();
     return 0;
 }

@@ -98,8 +98,7 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
     if st.mode & S_IFMT != S_IFREG { return Err(EACCES) }
     if st.mode & 0o111 == 0 { return Err(EACCES) }
     if current().proc.euid() != 0 {
-        let c = current().proc.creds();
-        let bits = if st.uid == c.euid { st.mode >> 6 } else if st.gid == c.egid { st.mode >> 3 } else { st.mode } & 7;
+        let bits = current().proc.perm_bits(st.uid, st.gid, st.mode, false);
         if bits & 1 == 0 { return Err(EACCES) }
     }
     let mut head = [0u8; 256];
