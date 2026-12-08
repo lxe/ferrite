@@ -291,8 +291,13 @@ task_entry:
     call finish_task_entry
     cli
     jmp trap_return
+.global kthread_trampoline
+kthread_trampoline:
+    call finish_kthread_entry
+    mov %rbx, %rdi
+    jmp *%r12
 "#, options(att_syntax));
-unsafe extern "C" { fn switch_stack(save: *mut u64, next: u64); pub fn task_entry(); }
+unsafe extern "C" { fn switch_stack(save: *mut u64, next: u64); pub fn task_entry(); pub fn kthread_trampoline(); }
 
 pub fn init_idle(idle: Arc<Task>) {
     unsafe {
@@ -502,6 +507,12 @@ extern "C" fn finish_switch() {
 extern "C" fn finish_task_entry(f: &mut crate::arch::trap::TrapFrame) {
     finish_switch();
     super::exit_to_user_fast(f, false, false);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn finish_kthread_entry() {
+    finish_switch();
+    cpu::irq_enable();
 }
 
 pub fn schedule() {
@@ -720,6 +731,7 @@ pub fn idle_loop() -> ! {
     let my_bit = 1u64 << my_cpu;
     let mut poll_ns: u64 = if smp::online_cpus() > 1 { HALT_POLL_START_SMP_NS } else { 0 };
     loop {
+        if my_cpu == 0 { crate::poll_deferred_init(); }
         if my_cpu == 0 && crate::inet::pending() { cpu::irq_enable(); crate::inet::softirq(); }
         cpu::irq_disable();
         if my_cpu == 0 && crate::inet::pending() { cpu::irq_enable(); continue }

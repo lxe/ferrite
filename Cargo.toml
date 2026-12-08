@@ -9,6 +9,12 @@ opt-level = 1
 [profile.release]
 panic = "abort"
 opt-level = 3
+debug = false
+codegen-units = 8
+lto = "thin"
+
+[profile.release-fat]
+inherits = "release"
 debug = true
 codegen-units = 1
 lto = true

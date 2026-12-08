@@ -53,16 +53,16 @@ pub fn putb(b: u8) {
 // ---- Warm-reset persistent RAM log ring (physical 0x80000, 64 KiB) ----
 // Sits in conventional RAM (< 0x9E000 EBDA, > 0x8000 AP trampoline), reserved by bootinfo.
 const RING_PA: u64 = 0x0008_0000;
-const RING_MAGIC: u64 = 0x4645_5252_4954_4532; // "FERRITE2"
+const RING_MAGIC_V2: u64 = 0x4645_5252_4954_4532; // "FERRITE2"
+const RING_MAGIC: u64 = 0x4645_5252_4954_4533; // "FERRITE3"
 const RING_DATA_LEN: usize = 65536 - 24;
 
 #[repr(C)]
 struct RamLogRing {
     magic: u64,
     write_pos: u32,
-    total_len: u32,
     panicked: u32,
-    _pad: u32,
+    total_len: u64,
     data: [u8; RING_DATA_LEN],
 }
 
@@ -73,13 +73,26 @@ fn ring_ptr() -> *mut RamLogRing {
 }
 
 /// Inspect the warm-reset RAM log ring: if a previous boot panicked, return the
-/// trailing bytes to display on `fbcon`, then reset the ring for this boot.
-pub fn init_ram_ring() -> alloc::vec::Vec<u8> {
+/// trailing bytes to display on `fbcon`, then reset and seed the ring with
+/// the early boot log. Transition under the console lock so no log is lost
+/// between early capture and ring initialization.
+pub fn init_ram_ring() -> (alloc::vec::Vec<u8>, alloc::vec::Vec<u8>) {
+    let mut g = LOCK.lock();
+    g.active = false;
+    let early = g.buf[..g.len].to_vec();
     let mut prev = alloc::vec::Vec::new();
     unsafe {
         let r = &mut *ring_ptr();
-        if r.magic == RING_MAGIC && r.panicked != 0 && r.total_len > 0 {
-            let valid = (r.total_len as usize).min(RING_DATA_LEN);
+        // V2 used a 32-bit length at byte 12 and panic flag at byte 16.
+        // V3 keeps the data at byte 24 and extends the length to 64 bits,
+        // so a long-running netconsole reader cannot get stuck at 4 GiB.
+        let (len, panicked) = match r.magic {
+            RING_MAGIC => (r.total_len, r.panicked),
+            RING_MAGIC_V2 => (r.panicked as u64, r.total_len as u32),
+            _ => (0, 0),
+        };
+        if panicked != 0 && len > 0 {
+            let valid = (len as usize).min(RING_DATA_LEN);
             let show = valid.min(2048);
             let end = (r.write_pos as usize) % RING_DATA_LEN;
             let start = (end + RING_DATA_LEN - show) % RING_DATA_LEN;
@@ -94,7 +107,8 @@ pub fn init_ram_ring() -> alloc::vec::Vec<u8> {
         r.panicked = 0;
     }
     RING_READY.store(true, Ordering::Release);
-    prev
+    ring_append(&early);
+    (early, prev)
 }
 
 fn ring_append(bytes: &[u8]) {
@@ -108,13 +122,53 @@ fn ring_append(bytes: &[u8]) {
             if pos == RING_DATA_LEN { pos = 0; }
         }
         r.write_pos = pos as u32;
-        r.total_len = r.total_len.saturating_add(bytes.len() as u32);
+        r.total_len = r.total_len.saturating_add(bytes.len() as u64);
     }
 }
 
 pub fn mark_ram_ring_panic() {
     if !RING_READY.load(Ordering::Acquire) { return }
     unsafe { (*ring_ptr()).panicked = 1; }
+}
+
+/// Snapshot the kernel log ring for `/proc/kmsg` and boot telemetry dumps.
+pub fn kmsg_snapshot() -> alloc::vec::Vec<u8> {
+    if !RING_READY.load(Ordering::Acquire) { return alloc::vec::Vec::new(); }
+    let _g = LOCK.lock();
+    let mut out = alloc::vec::Vec::new();
+    unsafe {
+        let r = &*ring_ptr();
+        if r.magic != RING_MAGIC || r.total_len == 0 { return out; }
+        let valid = (r.total_len as usize).min(RING_DATA_LEN);
+        let end = (r.write_pos as usize) % RING_DATA_LEN;
+        let start = (end + RING_DATA_LEN - valid) % RING_DATA_LEN;
+        out.reserve(valid);
+        for i in 0..valid {
+            out.push(r.data[(start + i) % RING_DATA_LEN]);
+        }
+    }
+    out
+}
+
+/// Read one complete line (or a full MTU-sized chunk) from the RAM log.
+/// The cursor counts bytes consumed since boot. If the reader falls behind,
+/// resume at the oldest byte still retained in the ring. Never block a
+/// caller holding the network stack lock: console rendering can itself log
+/// or be interrupted by a panic.
+pub fn kmsg_line(cursor: u64, out: &mut [u8]) -> Option<(u64, usize)> {
+    if !RING_READY.load(Ordering::Acquire) { return None }
+    let _g = LOCK.try_lock()?;
+    let r = unsafe { &*ring_ptr() };
+    let cursor = cursor.max(r.total_len.saturating_sub(RING_DATA_LEN as u64));
+    let avail = r.total_len.saturating_sub(cursor) as usize;
+    let start = (r.write_pos as usize + RING_DATA_LEN - avail) % RING_DATA_LEN;
+    for i in 0..avail.min(out.len()) {
+        out[i] = r.data[(start + i) % RING_DATA_LEN];
+        if out[i] == b'\n' || i + 1 == out.len() {
+            return Some((cursor + i as u64 + 1, i + 1));
+        }
+    }
+    None
 }
 
 /// Raw bytes, no newline translation (the tty layer does OPOST).
@@ -134,17 +188,75 @@ pub fn enable_rx_irq() {
     }
 }
 
-struct EarlyBuf { buf: [u8; 4096], len: usize, active: bool }
-static LOCK: SpinLock<EarlyBuf> = SpinLock::new(EarlyBuf { buf: [0; 4096], len: 0, active: true });
+struct EarlyBuf {
+    buf: [u8; 8192],
+    len: usize,
+    active: bool,
+    fb_line: [u8; 512],
+    fb_line_len: usize,
+}
+static LOCK: SpinLock<EarlyBuf> = SpinLock::new(EarlyBuf {
+    buf: [0; 8192],
+    len: 0,
+    active: true,
+    fb_line: [0; 512],
+    fb_line_len: 0,
+});
+static PANIC_MODE: AtomicBool = AtomicBool::new(false);
 
-/// Return early kernel boot bytes captured before `fb::init()` and stop buffering.
-pub fn take_early_log() -> alloc::vec::Vec<u8> {
+/// Emit plain text to COM1 serial + RAM log ring, and pre-styled ANSI directly to `fbcon`.
+pub fn write_plain_and_styled(plain: &str, styled_fbcon: &str) {
     let mut g = LOCK.lock();
-    g.active = false;
-    g.buf[..g.len].to_vec()
+    let bytes = plain.as_bytes();
+    for &b in bytes {
+        if b == b'\n' { putb(b'\r'); }
+        putb(b);
+    }
+    ring_append(bytes);
+    if g.active {
+        let len = g.len;
+        let rem = g.buf.len() - len;
+        let n = bytes.len().min(rem);
+        g.buf[len..len + n].copy_from_slice(&bytes[..n]);
+        g.len = len + n;
+    } else if crate::fb::fbcon_active() {
+        // Flush any partial buffered line before emitting a section header
+        if g.fb_line_len > 0 {
+            let n = g.fb_line_len;
+            g.fb_line_len = 0;
+            crate::fb::fbcon_write(&g.fb_line[..n]);
+            crate::fb::fbcon_write(b"\r\n");
+        }
+        crate::fb::fbcon_write(styled_fbcon.as_bytes());
+    }
 }
 
 struct Con<'a>(&'a mut EarlyBuf);
+impl Con<'_> {
+    fn fb_push_chunk(&mut self, chunk: &[u8]) {
+        let rem = self.0.fb_line.len() - self.0.fb_line_len;
+        let n = chunk.len().min(rem);
+        self.0.fb_line[self.0.fb_line_len..self.0.fb_line_len + n].copy_from_slice(&chunk[..n]);
+        self.0.fb_line_len += n;
+    }
+    fn fb_flush_line(&mut self) {
+        let n = self.0.fb_line_len;
+        self.0.fb_line_len = 0;
+        if PANIC_MODE.load(Ordering::Relaxed) {
+            crate::fb::fbcon_write(&self.0.fb_line[..n]);
+            crate::fb::fbcon_write(b"\r\n");
+            return;
+        }
+        if let Ok(line) = core::str::from_utf8(&self.0.fb_line[..n]) {
+            if let Some(styled) = crate::klog::render_fbcon_line(line) {
+                crate::fb::fbcon_write(styled.as_bytes());
+            }
+        } else {
+            crate::fb::fbcon_write(&self.0.fb_line[..n]);
+            crate::fb::fbcon_write(b"\r\n");
+        }
+    }
+}
 impl Write for Con<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         let fb_on = crate::fb::fbcon_active();
@@ -154,8 +266,8 @@ impl Write for Con<'_> {
             if b == b'\n' {
                 putb(b'\r');
                 putb(b'\n');
+                let chunk = &bytes[start..i];
                 if self.0.active {
-                    let chunk = &bytes[start..i];
                     let rem = self.0.buf.len() - self.0.len;
                     let n = chunk.len().min(rem);
                     self.0.buf[self.0.len..self.0.len + n].copy_from_slice(&chunk[..n]);
@@ -167,8 +279,8 @@ impl Write for Con<'_> {
                     }
                 }
                 if fb_on {
-                    crate::fb::fbcon_write(&bytes[start..i]);
-                    crate::fb::fbcon_write(b"\r\n");
+                    self.fb_push_chunk(chunk);
+                    self.fb_flush_line();
                 }
                 start = i + 1;
             } else {
@@ -183,7 +295,13 @@ impl Write for Con<'_> {
                 self.0.buf[self.0.len..self.0.len + n].copy_from_slice(&tail[..n]);
                 self.0.len += n;
             }
-            if fb_on { crate::fb::fbcon_write(tail); }
+            if fb_on {
+                if PANIC_MODE.load(Ordering::Relaxed) {
+                    crate::fb::fbcon_write(tail);
+                } else {
+                    self.fb_push_chunk(tail);
+                }
+            }
         }
         ring_append(bytes);
         Ok(())
@@ -194,7 +312,10 @@ pub fn _print(args: fmt::Arguments) {
     let mut g = LOCK.lock();
     let _ = Con(&mut g).write_fmt(args);
 }
-pub unsafe fn force_unlock() { unsafe { LOCK.force_unlock() } }
+pub unsafe fn force_unlock() {
+    PANIC_MODE.store(true, Ordering::Release);
+    unsafe { LOCK.force_unlock() }
+}
 
 #[macro_export]
 macro_rules! print { ($($a:tt)*) => { $crate::console::_print(format_args!($($a)*)) } }

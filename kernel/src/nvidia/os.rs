@@ -18,16 +18,9 @@ use core::ffi::c_void;
 #[unsafe(no_mangle)] pub static mut nvidia_caps_root: *mut c_void = core::ptr::null_mut();
 
 
-// ---- status codes ----
+// ---- status codes: NV_OK and NV_ERR_* come from nvstatuscodes.h via layout.c ----
 pub type NvStatus = u32;
-pub const NV_OK: NvStatus = 0;
-pub const NV_ERR_GENERIC: NvStatus = 0xffff;
-pub const NV_ERR_INVALID_ARGUMENT: NvStatus = 0x1f;
-pub const NV_ERR_NO_MEMORY: NvStatus = 0x51;
-pub const NV_ERR_NOT_SUPPORTED: NvStatus = 0x56;
-pub const NV_ERR_INVALID_ADDRESS: NvStatus = 0x1e;
-pub const NV_ERR_TIMEOUT: NvStatus = 0x65;
-pub const NV_ERR_BUSY_RETRY: NvStatus = 0x03;
+use super::layout::*;
 
 use alloc::alloc::{alloc, dealloc, Layout};
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -73,7 +66,7 @@ pub unsafe extern "C" fn os_memcpy_to_user(d: *mut c_void, s: *const c_void, n: 
 }
 
 // ---- strings ----
-unsafe fn strlen(s: *const u8) -> usize { let mut n = 0; while unsafe { *s.add(n) } != 0 { n += 1 } n }
+pub(super) unsafe fn strlen(s: *const u8) -> usize { let mut n = 0; while unsafe { *s.add(n) } != 0 { n += 1 } n }
 #[unsafe(no_mangle)] pub unsafe extern "C" fn os_string_length(s: *const u8) -> u32 { unsafe { strlen(s) as u32 } }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn os_string_copy(d: *mut u8, s: *const u8) -> *mut u8 {
@@ -195,7 +188,7 @@ pub unsafe fn format(out: &mut dyn FnMut(u8), fmt: *const u8, a: &mut dyn Args) 
     n
 }
 
-unsafe fn snprintf_into(buf: *mut u8, size: u32, fmt: *const u8, a: &mut dyn Args) -> i32 {
+pub(super) unsafe fn snprintf_into(buf: *mut u8, size: u32, fmt: *const u8, a: &mut dyn Args) -> i32 {
     let mut i = 0usize;
     let cap = size as usize;
     let n = unsafe { format(&mut |c| { if i + 1 < cap { *buf.add(i) = c; } i += 1; }, fmt, a) };
@@ -210,13 +203,13 @@ pub unsafe extern "C" fn os_snprintf(buf: *mut u8, size: u32, fmt: *const u8, mu
 pub unsafe extern "C" fn os_vsnprintf(buf: *mut u8, size: u32, fmt: *const u8, mut args: core::ffi::VaList) -> i32 {
     unsafe { snprintf_into(buf, size, fmt, &mut args) }
 }
-fn print_c(fmt: *const u8, a: &mut dyn Args) {
+pub(super) fn print_c(fmt: *const u8, a: &mut dyn Args) {
     let mut line = alloc::vec::Vec::with_capacity(128);
     unsafe { format(&mut |c| line.push(c), fmt, a) };
     crate::print!("{}", core::str::from_utf8(&line).unwrap_or("<nvrm: bad utf8>"));
 }
-/// NV_DBG_INFO=1, SETUP=2, USERERRORS=3, WARNINGS=4, ERRORS=5
-static NV_DEBUG_LEVEL: AtomicI32 = AtomicI32::new(4);
+/// Lowest `NV_DBG_*` level `nv_printf` prints: errors only.
+static NV_DEBUG_LEVEL: AtomicI32 = AtomicI32::new(NV_DBG_ERRORS);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_printf(level: u32, fmt: *const u8, mut args: ...) -> i32 {
     if (level as i32) < NV_DEBUG_LEVEL.load(Ordering::Relaxed) { return 0 }
@@ -261,8 +254,8 @@ pub extern "C" fn os_delay(ms: u32) -> NvStatus {
 #[unsafe(no_mangle)] pub extern "C" fn os_delay_us(us: u32) -> NvStatus { spin_ns(us as u64 * 1000); NV_OK }
 
 // ---- processes and CPUs ----
-fn in_task() -> bool { crate::task::current().tid != 0 }
-fn may_sleep() -> bool { in_task() && cpu::irq_enabled() }
+pub(super) fn in_task() -> bool { crate::task::current().tid != 0 }
+pub(super) fn may_sleep() -> bool { in_task() && cpu::irq_enabled() }
 #[unsafe(no_mangle)] pub extern "C" fn os_get_current_process() -> u32 { if in_task() { crate::task::current().pid() as u32 } else { 0 } }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn os_get_current_process_name(buf: *mut u8, len: u32) {
@@ -273,9 +266,9 @@ pub unsafe extern "C" fn os_get_current_process_name(buf: *mut u8, len: u32) {
 }
 #[unsafe(no_mangle)] pub unsafe extern "C" fn os_get_current_thread(t: *mut u64) -> NvStatus { unsafe { *t = crate::task::current().tid as u64 }; NV_OK }
 #[unsafe(no_mangle)] pub extern "C" fn os_get_current_process_flags() -> u32 { if in_task() { 0 } else { 1 } }
-#[unsafe(no_mangle)] pub extern "C" fn os_get_cpu_count() -> u32 { 1 }
-#[unsafe(no_mangle)] pub extern "C" fn os_get_cpu_number() -> u32 { 0 }
-#[unsafe(no_mangle)] pub extern "C" fn os_is_isr() -> u8 { 0 }
+#[unsafe(no_mangle)] pub extern "C" fn os_get_cpu_count() -> u32 { crate::arch::smp::online_cpus().max(1) }
+#[unsafe(no_mangle)] pub extern "C" fn os_get_cpu_number() -> u32 { crate::arch::gdt::cpu_id() }
+#[unsafe(no_mangle)] pub extern "C" fn os_is_isr() -> u8 { crate::arch::gdt::in_irq() as u8 }
 #[unsafe(no_mangle)] pub extern "C" fn os_semaphore_may_sleep() -> u8 { may_sleep() as u8 }
 #[unsafe(no_mangle)] pub extern "C" fn os_schedule() -> NvStatus { if may_sleep() { crate::task::sched::schedule(); } NV_OK }
 fn euid() -> u32 { if in_task() { crate::task::current().proc.creds().euid } else { 0 } }
@@ -287,13 +280,21 @@ fn euid() -> u32 { if in_task() { crate::task::current().proc.creds().euid } els
 
 // ---- platform facts ----
 #[repr(C)] pub struct OsVersionInfo { major: u32, minor: u32, build: u32, version: *const u8, date: *const u8 }
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<OsVersionInfo>() == OS_VERSION_INFO_SIZE);
+    assert!(offset_of!(OsVersionInfo, minor) == OS_VERSION_INFO_MINOR);
+    assert!(offset_of!(OsVersionInfo, build) == OS_VERSION_INFO_BUILD);
+    assert!(offset_of!(OsVersionInfo, version) == OS_VERSION_INFO_VERSION);
+    assert!(offset_of!(OsVersionInfo, date) == OS_VERSION_INFO_DATE);
+};
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn os_get_version_info(v: *mut OsVersionInfo) -> NvStatus {
     unsafe { *v = OsVersionInfo { major: 7, minor: 3, build: 6, version: b"7.3.6-ferrite\0".as_ptr(), date: b"#1 SMP PREEMPT_DYNAMIC ferrite\0".as_ptr() } };
     NV_OK
 }
 #[unsafe(no_mangle)] pub unsafe extern "C" fn os_get_is_openrm(b: *mut u8) -> NvStatus { unsafe { *b = 1 }; NV_OK }
-#[unsafe(no_mangle)] pub extern "C" fn os_is_efi_enabled() -> u8 { 0 }
+#[unsafe(no_mangle)] pub extern "C" fn os_is_efi_enabled() -> u8 { (crate::cmdline().contains("efifb=")) as u8 }
 #[unsafe(no_mangle)] pub extern "C" fn os_is_xen_dom0() -> u8 { 0 }
 #[unsafe(no_mangle)] pub extern "C" fn os_is_vgx_hyper() -> u8 { 0 }
 #[unsafe(no_mangle)] pub extern "C" fn os_is_grid_supported() -> u8 { 0 }
@@ -322,13 +323,27 @@ pub unsafe extern "C" fn os_get_random_bytes(b: *mut u8, n: u16) -> NvStatus {
 #[unsafe(no_mangle)] pub extern "C" fn os_io_write_dword(p: u32, v: u32) { unsafe { cpu::outl(p as u16, v) } }
 
 // ---- MMIO mappings ----
-/// NV_MEMORY_* cache types (nv.h): CACHED=1? see nv_memory_type_t; WC=2, UNCACHED=0 equivalents.
 #[unsafe(no_mangle)]
 pub extern "C" fn os_map_kernel_space(start: u64, size: u64, mode: u32) -> *mut c_void {
+    if mode == NV_MEMORY_CACHED {
+        let off = start & 0xfff;
+        let base = start & !0xfff;
+        let n = (size + off).div_ceil(4096) as usize;
+        let mut pages = alloc::vec::Vec::with_capacity(n);
+        for i in 0..n { pages.push(base + (i as u64) * 4096); }
+        let va = crate::mm::paging::vmap_pages(&pages, 0);
+        return (va + off) as *mut c_void;
+    }
     crate::mm::paging::ioremap(start, size, mode == NV_MEMORY_WRITECOMBINED) as *mut c_void
 }
-#[unsafe(no_mangle)] pub extern "C" fn os_unmap_kernel_space(_va: *mut c_void, _size: u64) {}
-pub const NV_MEMORY_WRITECOMBINED: u32 = 2;
+#[unsafe(no_mangle)]
+pub extern "C" fn os_unmap_kernel_space(va: *mut c_void, size: u64) {
+    if va.is_null() || size == 0 { return }
+    let addr = va as u64;
+    let off = addr & 0xfff;
+    let n = (size + off).div_ceil(4096) as usize;
+    crate::mm::paging::vunmap_pages(addr, n);
+}
 
 // ---- locks ----
 #[unsafe(no_mangle)]

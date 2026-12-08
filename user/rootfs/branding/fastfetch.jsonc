@@ -1,0 +1,12 @@
+// Ferrite's fastfetch defaults (/etc/xdg/fastfetch/config.jsonc)
+{
+    "logo": { "source": "/usr/share/ferrite/logo.txt", "color": { "1": "38;2;163;170;191", "2": "38;2;212;223;236", "3": "38;2;98;118;138", "5": "38;2;239;134;92", "6": "38;2;255;210;168", "7": "38;2;130;170;196", "8": "38;2;64;84;102" }, "padding": { "right": 3 } },
+    "display": { "color": { "keys": "38;2;137;180;250", "title": "38;2;137;180;250" }, "separator": "  " },
+    "modules": [
+        "title", "separator",
+        { "type": "os", "key": "OS", "format": "{pretty-name} {arch}" },
+        { "type": "kernel", "key": "Kernel", "format": "{release} (Linux ABI)" },
+        "uptime", "packages", "shell", "display", "wm", "terminal", "terminalfont",
+        "cpu", "gpu", "memory", "disk", "locale", "break", "colors"
+    ]
+}

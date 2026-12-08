@@ -68,9 +68,24 @@ pub fn set_console_winsize(rows: u16, cols: u16) {
         ld.winsize[1] = cols;
     }
 }
+/// A process's controlling terminal: the console or one pty. Holding it does
+/// not count as an open of the pty slave (that would keep the master from
+/// seeing the shell hang up); opening /dev/tty makes a real one.
+#[derive(Clone)]
+pub struct Ctty(CttyKind);
+#[derive(Clone)]
+enum CttyKind { Console, Pty(Arc<Pty>) }
+
 pub fn open_ctty() -> KResult<Arc<dyn Inode>> {
-    let cur = task::current();
-    if cur.proc.inner.lock().ctty { Ok(console()) } else { Err(ENXIO) }
+    let ctty = task::current().proc.inner.lock().ctty.clone();
+    match ctty.map(|c| c.0) {
+        Some(CttyKind::Console) => Ok(console()),
+        Some(CttyKind::Pty(p)) => {
+            p.slave_opens.fetch_add(1, Ordering::AcqRel);
+            Ok(Arc::new(PtySlave(p)))
+        }
+        None => Err(ENXIO),
+    }
 }
 
 fn out_bytes(t: &Termios, buf: &[u8]) {
@@ -227,6 +242,9 @@ impl Inode for Tty {
     fn wait_queue(&self) -> Option<&WaitQueue> { Some(&self.wq) }
     fn ioctl(&self, _file: &File, cmd: u32, arg: u64) -> KResult<i64> {
         match cmd {
+            // KDSETMODE / KDGETMODE: KD_TEXT 0, KD_GRAPHICS 1 (a client drawing on /dev/fb0)
+            0x4B3A => match arg { 0 | 1 => { crate::fb::fbcon_set_text(arg == 0); Ok(0) } _ => Err(EINVAL) },
+            0x4B3B => { uaccess::write(arg, &(crate::fb::fbcon_graphics() as i32))?; Ok(0) }
             TCGETS => { let t = self.ld.lock().t; uaccess::write(arg, &t)?; Ok(0) }
             TCGETS2 => { let t = Termios2 { t: self.ld.lock().t, ispeed: 38400, ospeed: 38400 }; uaccess::write(arg, &t)?; Ok(0) }
             TCSETS | TCSETSW | TCSETSF | TCSETS2 | TCSETSW2 | TCSETSF2 => {
@@ -252,7 +270,7 @@ impl Inode for Tty {
                 let cur_pg = cur.proc.pgid();
                 let cur_sid = cur.proc.sid();
                 let fg = self.fg_pgrp.load(Ordering::Relaxed);
-                if cur.proc.inner.lock().ctty && self.sid.load(Ordering::Relaxed) == cur_sid && fg > 0 && cur_pg != fg {
+                if cur.proc.inner.lock().ctty.is_some() && self.sid.load(Ordering::Relaxed) == cur_sid && fg > 0 && cur_pg != fg {
                     let ignored = cur.proc.sigactions.lock()[(signal::SIGTTOU - 1) as usize].handler == signal::SIG_IGN;
                     let blocked = cur.sig.lock().mask & signal::bit(signal::SIGTTOU) != 0;
                     if !ignored && !blocked {
@@ -271,10 +289,10 @@ impl Inode for Tty {
                 let (sid, pgid) = { let p = cur.proc.inner.lock(); (p.sid, p.pgid) };
                 self.sid.store(sid, Ordering::Relaxed);
                 self.fg_pgrp.store(pgid, Ordering::Relaxed);
-                cur.proc.inner.lock().ctty = true;
+                cur.proc.inner.lock().ctty = Some(Ctty(CttyKind::Console));
                 Ok(0)
             }
-            TIOCNOTTY => { task::current().proc.inner.lock().ctty = false; Ok(0) }
+            TIOCNOTTY => { task::current().proc.inner.lock().ctty = None; Ok(0) }
             FIONREAD => { let n = self.ld.lock().ready.len() as i32; uaccess::write(arg, &n)?; Ok(0) }
             TIOCOUTQ => { uaccess::write(arg, &0i32)?; Ok(0) }
             TCFLSH => { let mut ld = self.ld.lock(); if arg == 0 || arg == 2 { ld.ready.clear(); ld.line.clear(); } Ok(0) }
@@ -343,7 +361,7 @@ fn pty_echo(t: &Termios, q: &mut VecDeque<u8>, c: u8) {
     }
 }
 
-fn pty_ioctl_common(pty: &Pty, is_master: bool, cmd: u32, arg: u64) -> KResult<i64> {
+fn pty_ioctl_common(pty: &Arc<Pty>, is_master: bool, cmd: u32, arg: u64) -> KResult<i64> {
     match cmd {
         TCGETS => { let t = pty.inner.lock().ld.t; uaccess::write(arg, &t)?; Ok(0) }
         TCGETS2 => { let t = Termios2 { t: pty.inner.lock().ld.t, ispeed: 38400, ospeed: 38400 }; uaccess::write(arg, &t)?; Ok(0) }
@@ -391,10 +409,10 @@ fn pty_ioctl_common(pty: &Pty, is_master: bool, cmd: u32, arg: u64) -> KResult<i
             let (sid, pgid) = { let p = cur.proc.inner.lock(); (p.sid, p.pgid) };
             pty.sid.store(sid, Ordering::Relaxed);
             pty.fg_pgrp.store(pgid, Ordering::Relaxed);
-            cur.proc.inner.lock().ctty = true;
+            cur.proc.inner.lock().ctty = Some(Ctty(CttyKind::Pty(pty.clone())));
             Ok(0)
         }
-        TIOCNOTTY => { task::current().proc.inner.lock().ctty = false; Ok(0) }
+        TIOCNOTTY => { task::current().proc.inner.lock().ctty = None; Ok(0) }
         FIONREAD => {
             let st = pty.inner.lock();
             let n = if is_master { st.to_master.len() } else { st.ld.ready.len() } as i32;

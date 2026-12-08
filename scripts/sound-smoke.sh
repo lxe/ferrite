@@ -75,6 +75,6 @@ case $DEV in
 esac
 ${WRAP:-} timeout -s KILL ${TIMEOUT:-60} qemu-system-x86_64 -machine q35 -enable-kvm -cpu host,+invtsc -smp ${SMP:-1} -m ${MEM:-1G} \
   -display none -monitor none -serial stdio -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=4 \
-  $AD $SD -kernel "$KERNEL" -initrd $S/sound.cpio -append "$APPEND" 2>&1 | tr -d '\r' | grep -v '^$' | tail -${LINES:-60} || true
+  $AD $SD -kernel "$KERNEL" -initrd $S/sound.cpio -append "$APPEND" </dev/null 2>&1 | tr -d '\r' | grep -v '^$' | tail -${LINES:-60} || true
 if [ "$MODE" = tests ]; then echo "tests mode: the WAV holds several programs with gaps between them; only its frequency is meaningful"; python3 scripts/wavcheck.py $OUT 440 || true
 else python3 scripts/wavcheck.py $OUT 440 --seconds 2; fi

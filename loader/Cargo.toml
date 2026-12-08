@@ -2,6 +2,7 @@
 name = "ferrite-loader"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "UEFI loader that boots ferrite through its PVH entry point"
 
 # Standalone: not a member of the kernel workspace one directory up.

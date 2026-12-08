@@ -6,6 +6,7 @@ use crate::task::current;
 use super::R;
 
 pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -> R {
+    let _p = crate::prof::span(crate::prof::P::Mmap);
     if len == 0 || off & 4095 != 0 { return Err(EINVAL) }
     if len > 1 << 47 { return Err(ENOMEM) }
     let kind = flags & 3;
@@ -44,7 +45,11 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
     Ok(r as i64)
 }
 
-pub fn sys_munmap(addr: u64, len: u64) -> R { current().mm_ref().munmap(addr, len)?; Ok(0) }
+pub fn sys_munmap(addr: u64, len: u64) -> R {
+    let _p = crate::prof::span(crate::prof::P::Munmap);
+    current().mm_ref().munmap(addr, len)?;
+    Ok(0)
+}
 pub fn sys_mprotect(addr: u64, len: u64, prot: u32) -> R {
     if prot & !7 != 0 { return Err(EINVAL) }
     current().mm_ref().mprotect(addr, len, prot)?;
@@ -54,16 +59,20 @@ pub fn sys_brk(addr: u64) -> R { Ok(current().mm_ref().brk(addr) as i64) }
 
 pub fn sys_msync(addr: u64, len: u64, flags: u32) -> R {
     if addr & 4095 != 0 || flags & !7 != 0 || (flags & 5) == 5 { return Err(EINVAL) }
-    let _ = len;
+    current().mm_ref().msync(addr, len)?;
     Ok(0)
 }
 
 pub fn sys_madvise(addr: u64, len: u64, advice: u32) -> R {
     if addr & 4095 != 0 { return Err(EINVAL) }
     if !matches!(advice, 0..=25 | 100..=103) { return Err(EINVAL) }
-    // MADV_DONTNEED on private anonymous memory: drop pages so they read back as zero
-    if advice == 4 {
-        current().mm_ref().dontneed(addr, len);
+    match advice {
+        // MADV_DONTNEED on private anonymous memory: drop pages so they read back as zero
+        4 => current().mm_ref().dontneed(addr, len),
+        // MADV_HUGEPAGE / MADV_NOHUGEPAGE: control 2 MiB THP promotion per VMA
+        14 => current().mm_ref().set_nohuge(addr, len, false),
+        15 => current().mm_ref().set_nohuge(addr, len, true),
+        _ => {}
     }
     Ok(0)
 }

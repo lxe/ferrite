@@ -41,6 +41,31 @@ uaccess_nofault_fixup:
     mov $1, %eax
     ret
 
+/* no-fault scatter-to-user copy: (dst, runs_ptr, count) -> 0 ok / 1 fault (ONE stac/clac!) */
+.global uaccess_copy_runs_nofault
+uaccess_copy_runs_nofault:
+    test %rdx, %rdx
+    jz 2f
+    mov %rsi, %r8
+    mov %rdx, %r9
+    stac
+1:  mov (%r8), %rsi
+    mov 8(%r8), %rcx
+.global uaccess_runs_nofault_insn
+uaccess_runs_nofault_insn:
+    rep movsb
+    add $16, %r8
+    dec %r9
+    jnz 1b
+    clac
+2:  xor %eax, %eax
+    ret
+.global uaccess_runs_nofault_fixup
+uaccess_runs_nofault_fixup:
+    clac
+    mov $1, %eax
+    ret
+
 /* zero user memory: (dst, len) -> 0 ok / nonzero fault */
 .global uaccess_clear
 uaccess_clear:
@@ -84,15 +109,25 @@ uaccess_cmpxchg_fixup:
     ret
 "#, options(att_syntax));
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CopyRun {
+    pub src: *const u8,
+    pub len: usize,
+}
+
 unsafe extern "C" {
     fn uaccess_copy(dst: *mut u8, src: *const u8, n: usize) -> usize;
     fn uaccess_copy_nofault(dst: *mut u8, src: *const u8, n: usize) -> usize;
+    fn uaccess_copy_runs_nofault(dst: *mut u8, runs: *const CopyRun, count: usize) -> usize;
     fn uaccess_clear(dst: *mut u8, n: usize) -> usize;
     fn uaccess_cmpxchg32(p: *mut u32, expected: u32, new: u32) -> u128;
     static uaccess_insn: u8;
     static uaccess_fixup: u8;
     static uaccess_nofault_insn: u8;
     static uaccess_nofault_fixup: u8;
+    static uaccess_runs_nofault_insn: u8;
+    static uaccess_runs_nofault_fixup: u8;
     static uaccess_clear_s: u8;
     static uaccess_clear_e: u8;
     static uaccess_clear_fixup: u8;
@@ -107,6 +142,9 @@ pub fn fixup_nofault(rip: u64) -> Option<u64> {
     unsafe {
         if rip == &uaccess_nofault_insn as *const u8 as u64 {
             return Some(&uaccess_nofault_fixup as *const u8 as u64);
+        }
+        if rip == &uaccess_runs_nofault_insn as *const u8 as u64 {
+            return Some(&uaccess_runs_nofault_fixup as *const u8 as u64);
         }
     }
     None
@@ -137,6 +175,15 @@ pub fn check(addr: u64, len: usize) -> KResult<()> {
 pub fn copy_to_user_nofault(dst: u64, src: &[u8]) -> bool {
     if src.is_empty() { return true }
     unsafe { uaccess_copy_nofault(dst as *mut u8, src.as_ptr(), src.len()) == 0 }
+}
+
+/// Copy `runs` (total `total` bytes) into user address `dst` under a single
+/// `stac`/`clac` pair without invoking demand-paging on fault.
+#[inline(always)]
+pub fn copy_runs_to_user_nofault(dst: u64, runs: &[CopyRun], total: usize) -> bool {
+    if total == 0 || runs.is_empty() { return true }
+    if check(dst, total).is_err() { return false }
+    unsafe { uaccess_copy_runs_nofault(dst as *mut u8, runs.as_ptr(), runs.len()) == 0 }
 }
 
 /// Copy from user address `src` into `dst` without invoking demand-paging on fault

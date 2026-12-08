@@ -1,0 +1,132 @@
+#!/bin/sh
+# desktop: Launch Sway on Ferrite OS.
+# When nvidia-drm is active (/dev/nvidia0 + /dev/dri/renderD128),
+# runs Sway with full GPU hardware acceleration (GBM + EGL/GLES2) at the monitor's
+# native hardware EDID mode, automatically falling back to pixman over nvidia-drm
+# if the selected GPU renderer fails to initialize.
+# Overrides: WLR_RENDERER=gles2|vulkan|pixman  FERRITE_MODE=WxH@Hz  FERRITE_SCALE=1.333333
+set -u
+USER_ID=$(id -u)
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$USER_ID}"
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=sway
+export LIBSEAT_BACKEND=noop
+export FREETYPE_PROPERTIES="truetype:interpreter-version=40"
+export FC_ANTIALIAS=true
+export FC_HINTING=false
+export FC_HINTSTYLE=hintnone
+export FC_AUTOHINT=false
+export FC_RGBA=none
+export CAIRO_ANTIALIAS=gray
+export XFT_ANTIALIAS=1
+export XFT_HINTING=0
+export XFT_HINTSTYLE=hintnone
+export XFT_AUTOHINT=0
+export XFT_RGBA=none
+export GTK_THEME=Adwaita:dark
+export XCURSOR_THEME=Adwaita
+export XCURSOR_SIZE=24
+export ELECTRON_OZONE_PLATFORM_HINT=wayland
+mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+
+SWAY_LOG="$XDG_RUNTIME_DIR/sway.log"
+if [ -w /var/log/ferrite-sway.log ]; then
+  SWAY_LOG="/var/log/ferrite-sway.log"
+fi
+
+export WLR_BACKENDS=drm,libinput WLR_DRM_DEVICES=/dev/dri/card0
+# A USB keyboard or mouse may enumerate after init starts the compositor.
+# Let libinput accept hotplug events even if no devices are present initially.
+export WLR_LIBINPUT_NO_DEVICES="${WLR_LIBINPUT_NO_DEVICES:-1}"
+
+if [ -e /dev/nvidia0 ] && [ -e /dev/dri/renderD128 ]; then
+  export WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128
+  export WLR_RENDERER="${WLR_RENDERER:-gles2}"
+  export WLR_NO_HARDWARE_CURSORS="${WLR_NO_HARDWARE_CURSORS:-1}"
+  export GBM_BACKEND=nvidia-drm
+  export __GLX_VENDOR_LIBRARY_NAME=nvidia
+  # Prefer the NVIDIA manifests when installed at the common paths. On
+  # other layouts let GLVND and the Vulkan loader discover their vendors.
+  if [ -r /usr/share/glvnd/egl_vendor.d/10_nvidia.json ]; then
+    export __EGL_VENDOR_LIBRARY_FILENAMES="${__EGL_VENDOR_LIBRARY_FILENAMES:-/usr/share/glvnd/egl_vendor.d/10_nvidia.json}"
+  fi
+  if [ -r /usr/share/vulkan/icd.d/nvidia_icd.json ]; then
+    export VK_ICD_FILENAMES="${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/nvidia_icd.json}"
+  fi
+  export LIBVA_DRIVER_NAME=nvidia
+  export NVD_BACKEND=direct
+  SCALE="${FERRITE_SCALE:-1.3333334}"
+  if [ -n "${FERRITE_MODE:-}" ]; then
+    printf 'output * mode %s scale %s subpixel none\n' "$FERRITE_MODE" "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
+  else
+    printf 'output * scale %s subpixel none\n' "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
+  fi
+  if [ "$WLR_RENDERER" = pixman ]; then
+    unset WLR_RENDER_DRM_DEVICE GBM_BACKEND __GLX_VENDOR_LIBRARY_NAME __EGL_VENDOR_LIBRARY_FILENAMES
+    exec sway -d --unsupported-gpu "$@" 2>"$SWAY_LOG"
+  fi
+  sway -d --unsupported-gpu "$@" 2>"$SWAY_LOG" &
+  SWAY_PID=$!
+  # Watchdog: wait for this Sway process to serve IPC requests, so a stale
+  # Wayland socket cannot make a failed compositor look ready.
+  # If GLES2 succeeds, wait normally on SWAY_PID; if it hangs or exits non-zero,
+  # preserve the full debug log and immediately fall back to pixman over nvidia-drm.
+  READY=0
+  SWAY_IPC="$XDG_RUNTIME_DIR/sway-ipc.$USER_ID.$SWAY_PID.sock"
+  TICKS=0
+  while [ "$TICKS" -lt 32 ]; do
+    if [ -S "$SWAY_IPC" ] && timeout 0.1 swaymsg -s "$SWAY_IPC" -t get_outputs >/dev/null 2>&1; then
+      READY=1
+      break
+    fi
+    if ! kill -0 "$SWAY_PID" 2>/dev/null; then
+      break
+    fi
+    sleep 0.25
+    TICKS=$((TICKS + 1))
+  done
+  if [ "$READY" -eq 1 ]; then
+    sync
+    wait "$SWAY_PID"
+    RC=$?
+    sync
+    if [ "$RC" -eq 0 ]; then
+      exit 0
+    fi
+  else
+    if kill -0 "$SWAY_PID" 2>/dev/null; then
+      echo "=== $WLR_RENDERER timed out waiting for Sway IPC; killing pid=$SWAY_PID ===" >> "$SWAY_LOG"
+      sync
+      kill -9 "$SWAY_PID" 2>/dev/null || true
+    fi
+    wait "$SWAY_PID" 2>/dev/null
+    RC=$?
+    sync
+  fi
+  # Auto-fallback: if EGL/GLES2 failed or hung during init, immediately launch pixman
+  # over nvidia-drm so the monitor lights up at native resolution with full logs saved.
+  {
+    echo "=== $WLR_RENDERER exited with rc=$RC (ready=$READY); falling back to pixman on nvidia-drm ==="
+  } >> "$SWAY_LOG"
+  sync
+  unset WLR_RENDER_DRM_DEVICE GBM_BACKEND __GLX_VENDOR_LIBRARY_NAME __EGL_VENDOR_LIBRARY_FILENAMES
+  export WLR_RENDERER=pixman
+  exec sway -d --unsupported-gpu "$@" 2>>"$SWAY_LOG"
+else
+  # Firmware framebuffer / simpledrm software fallback (QEMU or nvidia.noprobe)
+  SIZE=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || echo 1280,800)
+  W=${SIZE%,*}
+  H=${SIZE#*,}
+  if [ -n "${FERRITE_SCALE:-}" ]; then
+    SCALE="$FERRITE_SCALE"
+  elif [ "$W" -ge 3200 ]; then
+    SCALE=1.3333334
+  else
+    SCALE=1
+  fi
+  HZ=${FERRITE_HZ:-120}
+  MODE=${FERRITE_MODE:-${W}x${H}@${HZ}Hz}
+  printf 'output * mode %s scale %s subpixel none\n' "$MODE" "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
+  export WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1
+  exec sway "$@" 2>"$SWAY_LOG"
+fi

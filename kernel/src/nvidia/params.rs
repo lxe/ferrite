@@ -6,7 +6,7 @@
 use alloc::format;
 use alloc::string::String;
 use core::ffi::c_void;
-use super::os::*;
+use super::{layout::NV_OK, os::*};
 
 /// (name, default). Order and names follow nv_parms[] in nv-reg.h.
 /// Two ferrite choices differ from Linux's defaults: ModifyDeviceFiles is 0
@@ -34,7 +34,7 @@ const DEFAULTS: [(&str, u32); 41] = [
     ("UseKernelSuspendNotifiers\0", 1),
     ("EnableS0ixPowerManagement\0", 0),
     ("S0ixPowerManagementVideoMemoryThreshold\0", 256),
-    ("DynamicPowerManagement\0", 3),
+    ("DynamicPowerManagement\0", 0),
     ("DynamicPowerManagementVideoMemoryThreshold\0", 200),
     ("TegraGpuPgMask\0", !0),
     ("RegisterPCIDriver\0", 1),
@@ -50,7 +50,7 @@ const DEFAULTS: [(&str, u32); 41] = [
     ("ImexChannelCount\0", 2048),
     ("CreateImexChannel0\0", 0),
     ("EnableSystemMemoryPools\0", 0x211),
-    ("OsEnableCxlSupport\0", 1),
+    ("OsEnableCxlSupport\0", 0),
     ("EnableDebuggerInterface\0", 0),
     ("GpuInitOnProbe\0", 2),
     ("", 0),
@@ -65,6 +65,10 @@ static mut VALUES: [u32; N] = {
 };
 
 #[repr(C)] pub struct NvParm { name: *const u8, data: *mut u32 }
+const _: () = assert!(
+    size_of::<NvParm>() == super::layout::NV_PARM_SIZE
+        && core::mem::offset_of!(NvParm, data) == super::layout::NV_PARM_DATA
+);
 unsafe impl Sync for NvParm {}
 
 /// nv_parm_t nv_parms[]: the RM core walks it (rm_parse_option_string).

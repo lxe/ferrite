@@ -1,5 +1,52 @@
 //! Raw x86_64 instructions.
-use core::arch::asm;
+use core::arch::{asm, global_asm};
+
+// ERMS/FSRM kernel memcpy/memset/memmove (Linux arch/x86/lib/memcpy_64.S).
+// compiler_builtins's default x86_64-unknown-none memcpy uses `rep movsq`, which
+// misses Intel ERMS/FSRM 64-byte microcode fast paths on misaligned copies (~4.5 GB/s
+// vs ~45 GB/s with `rep movsb`). Strong symbols here cleanly override compiler_builtins's
+// weak symbols across the entire kernel (smoltcp, ext4, nvme, mm, tmpfs, pipe).
+global_asm!(r#"
+.text
+.balign 16
+.global memcpy
+memcpy:
+    mov %rdi, %rax
+    mov %rdx, %rcx
+    rep movsb
+    ret
+
+.balign 16
+.global memset
+memset:
+    mov %rdi, %r8
+    mov %sil, %al
+    mov %rdx, %rcx
+    rep stosb
+    mov %r8, %rax
+    ret
+
+.balign 16
+.global memmove
+memmove:
+    mov %rdi, %rax
+    mov %rdx, %rcx
+    cmp %rsi, %rdi
+    jbe 1f
+    mov %rdi, %r8
+    sub %rsi, %r8
+    cmp %rdx, %r8
+    jae 1f
+    lea -1(%rsi, %rdx), %rsi
+    lea -1(%rdi, %rdx), %rdi
+    std
+    rep movsb
+    cld
+    ret
+1:
+    rep movsb
+    ret
+"#, options(att_syntax));
 
 #[inline(always)]
 pub unsafe fn outb(port: u16, v: u8) { unsafe { asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack, preserves_flags)) } }

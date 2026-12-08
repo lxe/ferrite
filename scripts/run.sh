@@ -11,7 +11,7 @@ if [ -n "${OVMF:-}" ]; then
   exec "$(dirname "$0")/ovmf-boot.sh" $L --timeout "$TIMEOUT" --smp "${SMP:-1}" -m "${MEM:-1G}" -- "$RD" "$@"
 fi
 if [ "$K" = linux ]; then
-  KERNEL=/boot/vmlinuz-linux; APPEND="console=ttyS0 quiet panic=-1 $*"
+  KERNEL=${LINUX_KERNEL:-/boot/vmlinuz-linux}; APPEND="console=ttyS0 quiet panic=-1 $*"
 else
   KERNEL=${FERRITE:-target/x86_64-unknown-none/debug/ferrite}; APPEND="$*"
 fi
@@ -28,7 +28,11 @@ if [ -n "${NIC:-}" ]; then
   NETARGS="$NETARGS -device vfio-pci,host=0000:04:00.0,rombar=0"
   WRAP="sudo prlimit --memlock=unlimited:unlimited"
 fi
-exec $WRAP timeout -s KILL $TIMEOUT qemu-system-x86_64 -machine q35 -enable-kvm -cpu host,+invtsc -smp ${SMP:-1} -m ${MEM:-1G} \
+ACCEL_ARGS="-enable-kvm -cpu host,+invtsc"
+if [ ! -w /dev/kvm ] || [ -n "${NO_KVM:-}" ]; then
+  ACCEL_ARGS="-cpu max"
+fi
+exec $WRAP timeout -s KILL $TIMEOUT qemu-system-x86_64 -machine q35 $ACCEL_ARGS -smp ${SMP:-1} -m ${MEM:-1G} \
   -display none -monitor none -serial stdio -no-reboot \
   -device isa-debug-exit,iobase=0xf4,iosize=4 $NETARGS \
   -kernel "$KERNEL" -initrd "$RD" -append "$APPEND"

@@ -2,9 +2,13 @@
 pub mod tmpfs;
 pub mod cpio;
 pub mod dev;
+pub mod ext4;
+pub mod jbd2;
+pub mod fat32;
 pub mod pipe;
 pub mod proc;
 pub mod locks;
+pub mod inotify;
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -78,6 +82,23 @@ impl IoBuf<'_> {
             IoBuf::U(a, _) => uaccess::copy_to_user_partial(*a + off as u64, src),
         }
     }
+    /// Copy scatter `runs` (summing to `total` bytes) into the buffer at `off` under
+    /// a single `stac`/`clac` without invoking demand-paging (returns `false` on fault).
+    #[inline]
+    pub fn put_runs_nofault(&mut self, off: usize, runs: &[uaccess::CopyRun], total: usize) -> bool {
+        match self {
+            IoBuf::K(b) => {
+                let mut pos = off;
+                for r in runs {
+                    let s = unsafe { core::slice::from_raw_parts(r.src, r.len) };
+                    b[pos..pos + r.len].copy_from_slice(s);
+                    pos += r.len;
+                }
+                true
+            }
+            IoBuf::U(a, _) => uaccess::copy_runs_to_user_nofault(*a + off as u64, runs, total),
+        }
+    }
 }
 impl IoSrc<'_> {
     #[inline] pub fn len(&self) -> usize { match self { IoSrc::K(b) => b.len(), IoSrc::U(_, l) => *l } }
@@ -131,9 +152,22 @@ pub trait Inode: Send + Sync + Any {
     fn seekable(&self) -> bool { true }
     /// Page frame backing file page `idx` (with a reference taken), for mmap.
     fn get_page(&self, idx: u64) -> KResult<usize> { Err(ENODEV) }
+    /// Non-blocking, non-allocating batch lookup of already-cached RAM page frames
+    /// for file pages `[start_idx .. start_idx + out.len()]`.
+    /// Only populates `out` if `start_idx + req_off` is currently resident in cache;
+    /// otherwise returns `0` without taking any frame references. For each cached
+    /// slot `i`, takes a frame reference (`frame::get`) and writes `out[i] = pfn`,
+    /// leaving uncached/out-of-bounds slots as `0`. Must NOT sleep or acquire `Mm`.
+    fn get_cached_pages(&self, _start_idx: u64, _req_off: usize, _out: &mut [usize]) -> usize { 0 }
+    /// Flush dirty `MAP_SHARED` page-cache pages `(page_idx, pfn)` back to storage.
+    /// No-op for RAM-backed filesystems (`tmpfs`, devices).
+    fn writeback_pages(&self, _pages: &[(u64, usize)]) -> KResult<()> { Ok(()) }
     /// Direct MMIO physical address + write-combining flag for device `mmap`
     /// (e.g. `/dev/fb0` or PCI BARs). Returns `None` for normal RAM-backed files.
     fn mmio_page(&self, _idx: u64) -> Option<(u64, bool)> { None }
+    /// Extra PTE cacheability bits (`0` = WB, `PWT` = WC, `PCD|PWT` = UC) for
+    /// RAM-backed `get_page` mappings (e.g. GPU coherent/WC system-memory BOs).
+    fn page_cache(&self, _idx: u64) -> u64 { 0 }
     /// Character devices that track their mappings (ALSA PCM): the object a
     /// new mapping of `len` bytes at `off` should hold instead of this
     /// inode; it serves `get_page` and is dropped with the last VMA piece.
@@ -159,6 +193,8 @@ pub trait Inode: Send + Sync + Any {
     fn set_mode(&self, mode: u32) -> KResult<()> { Ok(()) }
     fn set_owner(&self, uid: u32, gid: u32) -> KResult<()> { Ok(()) }
     fn set_times(&self, atime: Option<(i64, i64)>, mtime: Option<(i64, i64)>) -> KResult<()> { Ok(()) }
+    /// Synchronize dirty data and metadata for this inode to durable storage (`fsync`/`fdatasync`).
+    fn sync(&self) -> KResult<()> { Ok(()) }
 
     // files of special kinds
     fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> KResult<i64> { Err(ENOTTY) }
@@ -171,7 +207,11 @@ pub trait Inode: Send + Sync + Any {
     fn open_target(self: Arc<Self>) -> Option<KResult<Arc<dyn Inode>>> { None }
     fn as_any(&self) -> &dyn Any;
     fn fs_magic(&self) -> u64 { 0x01021994 }
+    /// Block and inode counts for statfs; None reports RAM (tmpfs and friends).
+    fn fs_stats(&self) -> Option<FsStats> { None }
 }
+
+pub struct FsStats { pub bsize: u64, pub blocks: u64, pub bfree: u64, pub files: u64, pub ffree: u64, pub read_only: bool }
 
 static NEXT_INO: AtomicU64 = AtomicU64::new(2);
 pub fn alloc_ino() -> u64 { NEXT_INO.fetch_add(1, Ordering::Relaxed) }
@@ -271,12 +311,19 @@ impl File {
         if self.flags() & O_APPEND != 0 { *pos = self.inode.stat().size; }
         let n = self.inode.write_at(*pos, src, Some(self))?;
         *pos += n as u64;
+        if n > 0 && inotify::has_watches() {
+            inotify::notify_inode(&self.inode, inotify::IN_MODIFY, 0, &[]);
+        }
         Ok(n)
     }
 }
 impl Drop for File {
     fn drop(&mut self) {
         locks::release_file(self.file_id(), self.inode_key());
+        if inotify::has_watches() {
+            let ev = if self.writable() { inotify::IN_CLOSE_WRITE } else { inotify::IN_CLOSE_NOWRITE };
+            inotify::notify_inode(&self.inode, ev, 0, &[]);
+        }
         self.inode.on_close(self.flags());
     }
 }
@@ -322,7 +369,14 @@ impl FdTable {
 
 // ---------------- namespace ----------------
 
-struct Mount { root: Arc<dyn Inode>, mountpoint: Arc<dyn Inode>, path: Vec<u8>, fstype: &'static str, source: Vec<u8> }
+#[derive(Clone)]
+pub struct Mount {
+    pub root: Arc<dyn Inode>,
+    pub mountpoint: Arc<dyn Inode>,
+    pub path: Vec<u8>,
+    pub fstype: &'static str,
+    pub source: Vec<u8>,
+}
 struct SyncMounts(core::cell::UnsafeCell<Vec<Mount>>);
 unsafe impl Sync for SyncMounts {}
 /// Per-CPU read-biased lock guarding BOTH `MOUNTS` and `tmpfs::TmpDir::entries`.
@@ -331,16 +385,35 @@ unsafe impl Sync for SyncMounts {}
 pub(super) static VFS_BRLOCK: crate::sync::BrLock = crate::sync::BrLock::new();
 static MOUNTS: SyncMounts = SyncMounts(core::cell::UnsafeCell::new(Vec::new()));
 static ROOT: crate::sync::Once<Arc<dyn Inode>> = crate::sync::Once::new();
+static ROOT_INFO: crate::sync::SpinLock<(Vec<u8>, &'static str)> = crate::sync::SpinLock::new((Vec::new(), "rootfs"));
 
 #[inline] pub fn root() -> Arc<dyn Inode> { ROOT.get().clone() }
 pub fn set_root(r: Arc<dyn Inode>) { ROOT.set(r); }
+pub fn set_root_mount_info(source: &[u8], fstype: &'static str) {
+    let mut g = ROOT_INFO.lock();
+    g.0 = source.to_vec();
+    g.1 = fstype;
+}
+
+pub fn snapshot_init_mounts() -> Vec<Mount> {
+    let _g = VFS_BRLOCK.read();
+    unsafe { (&*MOUNTS.0.get()).clone() }
+}
 
 fn same(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool { Arc::as_ptr(a) as *const u8 == Arc::as_ptr(b) as *const u8 }
 
 pub fn mount(path: &[u8], root: Arc<dyn Inode>, fstype: &'static str, source: &[u8]) -> KResult<()> {
     let (mp, canon) = resolve(None, path, true)?;
-    if !mp.is_dir() { return Err(ENOTDIR) }
+    if !mp.is_dir() && fstype != "bind" { return Err(ENOTDIR) }
     if same(&root, &mp) { return Ok(()) }
+    if crate::arch::gdt::current_ptr() != 0 {
+        let mnt_ns = crate::task::current().ns().mnt_ns.clone();
+        if !mnt_ns.is_init {
+            let mut m = mnt_ns.mounts.lock();
+            m.push(Mount { root, mountpoint: mp, path: canon, fstype, source: source.to_vec() });
+            return Ok(());
+        }
+    }
     let _g = VFS_BRLOCK.write();
     let m = unsafe { &mut *MOUNTS.0.get() };
     m.push(Mount { root, mountpoint: mp, path: canon, fstype, source: source.to_vec() });
@@ -349,6 +422,15 @@ pub fn mount(path: &[u8], root: Arc<dyn Inode>, fstype: &'static str, source: &[
 }
 pub fn umount(path: &[u8]) -> KResult<()> {
     let (_, canon) = resolve(None, path, true)?;
+    if crate::arch::gdt::current_ptr() != 0 {
+        let mnt_ns = crate::task::current().ns().mnt_ns.clone();
+        if !mnt_ns.is_init {
+            let mut m = mnt_ns.mounts.lock();
+            let i = m.iter().rposition(|x| x.path == canon).ok_or(EINVAL)?;
+            m.remove(i);
+            return Ok(());
+        }
+    }
     let removed = {
         let _g = VFS_BRLOCK.write();
         let m = unsafe { &mut *MOUNTS.0.get() };
@@ -361,10 +443,33 @@ pub fn umount(path: &[u8]) -> KResult<()> {
     Ok(())
 }
 pub fn mounts_text() -> Vec<u8> {
+    if crate::arch::gdt::current_ptr() != 0 {
+        let mnt_ns = crate::task::current().ns().mnt_ns.clone();
+        if !mnt_ns.is_init {
+            let m = mnt_ns.mounts.lock().clone();
+            return format_mounts(&m);
+        }
+    }
+    let m = snapshot_init_mounts();
+    format_mounts(&m)
+}
+pub fn mounts_text_for(mnt_ns: &Arc<crate::ns::MountNs>) -> Vec<u8> {
+    let m = if mnt_ns.is_init { snapshot_init_mounts() } else { mnt_ns.mounts.lock().clone() };
+    format_mounts(&m)
+}
+fn format_mounts(mounts: &[Mount]) -> Vec<u8> {
     let mut s = Vec::new();
-    s.extend_from_slice(b"rootfs / rootfs rw 0 0\n");
-    let _g = VFS_BRLOCK.read();
-    let mounts = unsafe { &*MOUNTS.0.get() };
+    {
+        let ri = ROOT_INFO.lock();
+        if ri.0.is_empty() {
+            s.extend_from_slice(b"rootfs / rootfs rw 0 0\n");
+        } else {
+            s.extend_from_slice(&ri.0);
+            s.extend_from_slice(b" / ");
+            s.extend_from_slice(ri.1.as_bytes());
+            s.extend_from_slice(b" rw 0 0\n");
+        }
+    }
     for m in mounts.iter() {
         s.extend_from_slice(&m.source); s.push(b' ');
         s.extend_from_slice(&m.path); s.push(b' ');
@@ -421,31 +526,107 @@ pub struct Start { pub inode: Arc<dyn Inode>, pub path: Vec<u8> }
 
 pub const AT_FDCWD: i32 = -100;
 
+#[inline(always)]
+fn cur_has_custom_vfs() -> bool {
+    crate::arch::gdt::current_ptr() != 0 && crate::task::current().has_custom_vfs()
+}
+
+fn mounted_on_ns(mnt_ns: Option<&Arc<crate::ns::MountNs>>, i: &Arc<dyn Inode>) -> Option<Arc<dyn Inode>> {
+    match mnt_ns {
+        Some(ns) if !ns.is_init => {
+            let m = ns.mounts.lock();
+            m.iter().rev().find(|x| same(&x.mountpoint, i)).map(|x| x.root.clone())
+        }
+        _ => mounted_on(i),
+    }
+}
+
+fn mountpoint_of_ns(mnt_ns: Option<&Arc<crate::ns::MountNs>>, i: &Arc<dyn Inode>) -> Option<Arc<dyn Inode>> {
+    match mnt_ns {
+        Some(ns) if !ns.is_init => {
+            let m = ns.mounts.lock();
+            m.iter().rev().find(|x| same(&x.root, i)).map(|x| x.mountpoint.clone())
+        }
+        _ => mountpoint_of(i),
+    }
+}
+
 /// Resolve `path`. Returns the inode and its canonical absolute path.
 pub fn resolve(start: Option<Start>, path: &[u8], follow: bool) -> KResult<(Arc<dyn Inode>, Vec<u8>)> {
+    let _p = crate::prof::span(crate::prof::P::VfsResolve);
     let (i, p) = resolve_depth(start, path, follow, 0, true)?;
     Ok((i, p))
 }
 /// Resolve without building the canonical path (stat, access, ...).
 pub fn resolve_inode(start: Option<Start>, path: &[u8], follow: bool) -> KResult<Arc<dyn Inode>> {
+    let _p = crate::prof::span(crate::prof::P::VfsResolve);
+    if !cur_has_custom_vfs() && !path.is_empty() && path[path.len() - 1] != b'/' {
+        if path[0] == b'/' {
+            if path.len() >= 2 {
+                if let Some(root) = ROOT.get().as_any().downcast_ref::<tmpfs::TmpDir>() {
+                    if let Some(inode) = root.walk_fast(&path[1..], follow, 16, |i| i.clone())? {
+                        return Ok(inode);
+                    }
+                } else if let Some(root) = ROOT.get().as_any().downcast_ref::<ext4::Ext4Inode>() {
+                    if let Some(inode) = root.walk_fast(&path[1..], follow, 16, |i| i.clone() as Arc<dyn Inode>)? {
+                        return Ok(inode);
+                    }
+                }
+            }
+        } else {
+            let base = match &start {
+                Some(s) => s.inode.clone(),
+                None => crate::task::current().cwd_inode(),
+            };
+            if let Some(d) = base.as_any().downcast_ref::<tmpfs::TmpDir>() {
+                if let Some(inode) = d.walk_fast(path, follow, 16, |i| i.clone())? {
+                    return Ok(inode);
+                }
+            } else if let Some(d) = base.as_any().downcast_ref::<ext4::Ext4Inode>() {
+                if let Some(inode) = d.walk_fast(path, follow, 16, |i| i.clone() as Arc<dyn Inode>)? {
+                    return Ok(inode);
+                }
+            }
+        }
+    }
     Ok(resolve_depth(start, path, follow, 0, false)?.0)
 }
-/// Stat an absolute path in-place without cloning or dropping any `Arc<dyn Inode>`
-/// when the path stays within tmpfs (zero atomic refcount operations).
+/// Stat an absolute or relative path in-place without cloning or dropping intermediate
+/// `Arc<dyn Inode>`s when the path stays within tmpfs or cached ext4 dentries.
 pub fn stat_path_fast(path: &[u8], follow: bool) -> KResult<Option<Stat>> {
-    if path.len() >= 2 && path[0] == b'/' && path[path.len() - 1] != b'/' {
-        if let Some(root) = ROOT.get().as_any().downcast_ref::<tmpfs::TmpDir>() {
-            return root.walk_fast(&path[1..], follow, 16, |i| i.stat());
+    if cur_has_custom_vfs() || path.is_empty() || path[path.len() - 1] == b'/' {
+        return Ok(None);
+    }
+    if path[0] == b'/' {
+        if path.len() >= 2 {
+            if let Some(root) = ROOT.get().as_any().downcast_ref::<tmpfs::TmpDir>() {
+                return root.walk_fast(&path[1..], follow, 16, |i| i.stat());
+            }
+            if let Some(root) = ROOT.get().as_any().downcast_ref::<ext4::Ext4Inode>() {
+                return root.walk_fast(&path[1..], follow, 16, |i| i.stat());
+            }
         }
+        return Ok(None);
+    }
+    let cwd = crate::task::current().cwd_inode();
+    if let Some(d) = cwd.as_any().downcast_ref::<tmpfs::TmpDir>() {
+        return d.walk_fast(path, follow, 16, |i| i.stat());
+    }
+    if let Some(d) = cwd.as_any().downcast_ref::<ext4::Ext4Inode>() {
+        return d.walk_fast(path, follow, 16, |i| i.stat());
     }
     Ok(None)
 }
 /// Resolve `path`, returning a stack-backed `SmallPath` with zero heap allocation
-/// and zero intermediate `Arc` refcount churn in the common tmpfs case.
+/// and zero intermediate `Arc` refcount churn in the common tmpfs / cached ext4 cases.
 pub fn resolve_small(start: Option<Start>, path: &[u8], follow: bool) -> KResult<(Arc<dyn Inode>, SmallPath)> {
-    if start.is_none() && path.len() >= 2 && path[0] == b'/' && path[path.len() - 1] != b'/' {
+    if !cur_has_custom_vfs() && start.is_none() && path.len() >= 2 && path[0] == b'/' && path[path.len() - 1] != b'/' {
         if let Some(root) = ROOT.get().as_any().downcast_ref::<tmpfs::TmpDir>() {
             if let Some(inode) = root.walk_fast(&path[1..], follow, 16, |i| i.clone())? {
+                return Ok((inode, SmallPath::from_slice(path)));
+            }
+        } else if let Some(root) = ROOT.get().as_any().downcast_ref::<ext4::Ext4Inode>() {
+            if let Some(inode) = root.walk_fast(&path[1..], follow, 16, |i| i.clone() as Arc<dyn Inode>)? {
                 return Ok((inode, SmallPath::from_slice(path)));
             }
         }
@@ -478,7 +659,13 @@ pub fn resolve_small(start: Option<Start>, path: &[u8], follow: bool) -> KResult
 /// symlink-loop kernel stack overflow.
 fn resolve_depth(start: Option<Start>, path: &[u8], follow: bool, _depth: u32, want_path: bool) -> KResult<(Arc<dyn Inode>, Vec<u8>)> {
     if path.is_empty() { return Err(ENOENT) }
-    let root = ROOT.get();
+    let custom = cur_has_custom_vfs();
+    let (root, mnt_ns) = if custom {
+        let cur_t = crate::task::current();
+        (cur_t.root().0, Some(cur_t.ns().mnt_ns.clone()))
+    } else {
+        (ROOT.get().clone(), None)
+    };
     let (mut cur, mut cpath) = if path[0] == b'/' {
         (root.clone(), if want_path { let mut v = Vec::with_capacity(path.len() + 1); v.push(b'/'); v } else { Vec::new() })
     } else {
@@ -541,21 +728,38 @@ fn resolve_depth(start: Option<Start>, path: &[u8], follow: bool, _depth: u32, w
         if !cur.is_dir() { return Err(ENOTDIR) }
         if comp == b"." { continue }
         if comp == b".." {
-            if same(&cur, root) { continue }
+            if same(&cur, &root) { continue }
             let mut c = cur.clone();
-            while let Some(mp) = mountpoint_of(&c) {
+            while let Some(mp) = mountpoint_of_ns(mnt_ns.as_ref(), &c) {
                 if same(&mp, &c) { break }
                 c = mp;
             }
-            cur = c.parent().unwrap_or_else(|| root.clone());
+            cur = c.parent().unwrap_or_else(|| ROOT.get().clone());
             if want_path { if let Some(p) = cpath.iter().rposition(|&b| b == b'/') { cpath.truncate(p.max(1)); } }
             continue;
         }
         if comp.len() > 255 { return Err(ENAMETOOLONG) }
         let mut next = cur.lookup(comp)?;
-        if let Some(r) = mounted_on(&next) { next = r; }
+        if let Some(r) = mounted_on_ns(mnt_ns.as_ref(), &next) { next = r; }
         let must_follow = has_more_in_cur || has_more_outer || has_more_slashes || follow;
         if next.kind() == S_IFLNK && must_follow {
+            // Magic procfs links (/proc/pid/fd/N and /proc/pid/ns/*) jump directly to
+            // their target inode rather than re-walking their display readlink string.
+            if let Some(fdl) = next.as_any().downcast_ref::<proc::FdLink>() {
+                cur = fdl.file.inode.clone();
+                if want_path {
+                    cpath = fdl.file.path.to_vec();
+                }
+                continue;
+            }
+            if let Some(nsl) = next.as_any().downcast_ref::<proc::NsLink>() {
+                cur = nsl.target_inode();
+                if want_path {
+                    if cpath.len() > 1 { cpath.push(b'/'); }
+                    cpath.extend_from_slice(comp);
+                }
+                continue;
+            }
             symlinks += 1;
             if symlinks > 40 { return Err(ELOOP) }
             let target = next.readlink()?;
@@ -593,9 +797,49 @@ pub fn resolve_parent(start: Option<Start>, path: &[u8]) -> KResult<(Arc<dyn Ino
         Some(i) => (&trimmed[..i], &trimmed[i + 1..]),
         None => (&b"."[..], trimmed),
     };
+    if name.len() > 255 { return Err(ENAMETOOLONG) }
+    if !cur_has_custom_vfs() && !dir.is_empty() && !dir.ends_with(b"/") {
+        if dir[0] == b'/' {
+            if dir.len() >= 2 {
+                if let Some(root) = ROOT.get().as_any().downcast_ref::<tmpfs::TmpDir>() {
+                    if let Some(d) = root.walk_fast(&dir[1..], true, 16, |i| i.clone())? {
+                        if !d.is_dir() { return Err(ENOTDIR) }
+                        return Ok((d, dir.to_vec(), name.to_vec()));
+                    }
+                } else if let Some(root) = ROOT.get().as_any().downcast_ref::<ext4::Ext4Inode>() {
+                    if let Some(d) = root.walk_fast(&dir[1..], true, 16, |i| i.clone() as Arc<dyn Inode>)? {
+                        if !d.is_dir() { return Err(ENOTDIR) }
+                        return Ok((d, dir.to_vec(), name.to_vec()));
+                    }
+                }
+            }
+        } else if dir == b"." {
+            let (d, dp) = match start {
+                Some(s) => (s.inode, s.path),
+                None => crate::task::current().cwd(),
+            };
+            if !d.is_dir() { return Err(ENOTDIR) }
+            return Ok((d, dp, name.to_vec()));
+        } else {
+            let (base, base_path) = match &start {
+                Some(s) => (s.inode.clone(), s.path.clone()),
+                None => crate::task::current().cwd(),
+            };
+            let found = if let Some(td) = base.as_any().downcast_ref::<tmpfs::TmpDir>() {
+                td.walk_fast(dir, true, 16, |i| i.clone())?
+            } else if let Some(ed) = base.as_any().downcast_ref::<ext4::Ext4Inode>() {
+                ed.walk_fast(dir, true, 16, |i| i.clone() as Arc<dyn Inode>)?
+            } else {
+                None
+            };
+            if let Some(d) = found {
+                if !d.is_dir() { return Err(ENOTDIR) }
+                return Ok((d, join(&base_path, dir), name.to_vec()));
+            }
+        }
+    }
     let (d, dp) = resolve(start, dir, true)?;
     if !d.is_dir() { return Err(ENOTDIR) }
-    if name.len() > 255 { return Err(ENAMETOOLONG) }
     Ok((d, dp, name.to_vec()))
 }
 

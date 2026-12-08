@@ -7,11 +7,13 @@ use crate::task::{self, current, current_arc, futex, process::{self, *}, signal:
 use super::R;
 
 pub fn sys_clone(f: &mut TrapFrame, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64) -> R {
+    let _p = crate::prof::span(crate::prof::P::Fork);
     let a = CloneArgs { flags: flags & !0xff, stack, parent_tid: ptid, child_tid: ctid, tls, exit_signal: (flags & 0xff) as u32 };
     Ok(process::clone(f, a)? as i64)
 }
 
 pub fn sys_clone3(f: &mut TrapFrame, args: u64, size: usize) -> R {
+    let _p = crate::prof::span(crate::prof::P::Fork);
     if size < 64 { return Err(EINVAL) }
     let a: [u64; 8] = uaccess::read(args)?;
     // flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls
@@ -21,6 +23,7 @@ pub fn sys_clone3(f: &mut TrapFrame, args: u64, size: usize) -> R {
 }
 
 pub fn sys_execve(f: &mut TrapFrame, dirfd: i32, path: u64, argv: u64, envp: u64, flags: u32) -> R {
+    let _p = crate::prof::span(crate::prof::P::Execve);
     let p = uaccess::read_cstr(path, 4096)?;
     let argv = uaccess::read_strv(argv)?;
     let envp = uaccess::read_strv(envp)?;
@@ -42,7 +45,19 @@ pub fn sys_wait4(pid: i32, status: u64, options: u32, rusage: u64) -> R {
 }
 
 pub fn sys_waitid(idtype: u32, id: i32, info: u64, options: u32, rusage: u64) -> R {
-    let target = match idtype { 0 => WaitTarget::Any, 1 => WaitTarget::Pid(id), 2 => WaitTarget::Pgid(if id == 0 { current().proc.pgid() } else { id }), _ => return Err(EINVAL) };
+    let target = match idtype {
+        0 => WaitTarget::Any,
+        1 => WaitTarget::Pid(id),
+        2 => WaitTarget::Pgid(if id == 0 { current().proc.pgid() } else { id }),
+        3 => {
+            // P_PIDFD
+            let f = super::fs::file(id)?;
+            let pf = f.inode.as_any().downcast_ref::<PidFd>().ok_or(EINVAL)?;
+            let p = pf.proc.upgrade().ok_or(ECHILD)?;
+            WaitTarget::Pid(p.pid_in_ns(&current().proc.pid_ns))
+        }
+        _ => return Err(EINVAL),
+    };
     if options & (WEXITED | WUNTRACED | WCONTINUED) == 0 { return Err(EINVAL) }
     let (p, st, _) = process::wait(target, options)?;
     if info != 0 {
@@ -183,9 +198,11 @@ pub fn sys_rt_sigtimedwait(set: u64, info: u64, timeout: u64, size: u64) -> R {
 pub fn sys_rt_sigqueueinfo(pid: i32, sig: u32, info: u64) -> R {
     let mut b = [0u8; 128];
     uaccess::copy_from_user(&mut b, info)?;
-    let p = process::find_proc(pid).ok_or(ESRCH)?;
+    let cur = current();
+    let p = cur.proc.pid_ns.find_proc(pid).ok_or(ESRCH)?;
     let si = SigInfo { signo: sig as i32, code: i32::from_ne_bytes(b[8..12].try_into().unwrap()), pid: i32::from_ne_bytes(b[16..20].try_into().unwrap()), value: u64::from_ne_bytes(b[24..32].try_into().unwrap()), ..Default::default() };
-    send_proc(&p, sig, Some(si));
+    let from_anc = crate::ns::PidNs::is_ancestor_of(&cur.proc.pid_ns, &p.pid_ns);
+    send_proc_ex(&p, sig, Some(si), from_anc);
     Ok(0)
 }
 
@@ -217,14 +234,122 @@ pub fn sys_sigaltstack(ss: u64, old: u64) -> R {
 
 pub fn sys_tgkill(tgid: i32, tid: i32, sig: u32) -> R {
     if sig > 64 || tid <= 0 { return Err(EINVAL) }
-    let t = task::find_task(tid).ok_or(ESRCH)?;
-    if tgid != -1 && t.pid() != tgid { return Err(ESRCH) }
     let cur = current();
-    let si = SigInfo { signo: sig as i32, code: -6 /* SI_TKILL */, pid: cur.pid(), uid: cur.proc.creds().uid, ..Default::default() };
+    let t = cur.proc.pid_ns.find_task(tid).ok_or(ESRCH)?;
+    if tgid != -1 && t.proc.pid_in_ns(&cur.proc.pid_ns) != tgid { return Err(ESRCH) }
+    let si = SigInfo {
+        signo: sig as i32,
+        code: -6, /* SI_TKILL */
+        pid: cur.proc.pid_in_ns(&t.proc.pid_ns),
+        uid: t.proc.user_ns().from_kuid(cur.proc.creds().uid),
+        ..Default::default()
+    };
     send_task(&t, sig, Some(si));
     Ok(0)
 }
-pub fn sys_pidfd_send_signal(_fd: i32, _sig: u32) -> R { Err(ENOSYS) }
+/// Linux `pidfd` inode (`pidfd_open(2)` / `pidfd_send_signal(2)` / `waitid(P_PIDFD)`).
+pub struct PidFd {
+    pub ino: u64,
+    pub proc: alloc::sync::Weak<Process>,
+    pub exit_wq: alloc::sync::Arc<crate::task::wait::WaitQueue>,
+}
+
+impl crate::fs::Inode for PidFd {
+    fn stat(&self) -> crate::fs::Stat {
+        crate::fs::Stat { dev: 9, ino: self.ino, mode: 0o600, nlink: 1, ..Default::default() }
+    }
+    fn seekable(&self) -> bool { false }
+    fn poll(&self, _f: &crate::fs::File) -> u32 {
+        let dead = self.proc.upgrade().map(|p| p.inner.lock().exit_status.is_some()).unwrap_or(true);
+        if dead { crate::fs::POLLIN | crate::fs::POLLRDNORM } else { 0 }
+    }
+    fn ioctl(&self, _f: &crate::fs::File, cmd: u32, arg: u64) -> KResult<i64> {
+        // PIDFD_GET_INFO: _IOWR(0xFF, 11, struct pidfd_info) (sizes 64..=88 across VER0..VER3)
+        if (cmd & 0xffff) == 0xff0b {
+            let sz = ((cmd >> 16) & 0x3fff) as usize;
+            if sz < 64 { return Err(EINVAL) }
+            let req_mask: u64 = uaccess::read(arg)?;
+            let p = self.proc.upgrade().ok_or(ESRCH)?;
+            let cur = current();
+            let vpid = p.pid_in_ns(&cur.proc.pid_ns) as u32;
+            let vppid = p.inner.lock().parent.upgrade().map(|par| par.pid_in_ns(&cur.proc.pid_ns)).unwrap_or(0) as u32;
+            let c = p.creds();
+            let uns = cur.proc.user_ns();
+            let exit_st = p.inner.lock().exit_status;
+            let mut out = [0u8; 88];
+            let mut mask: u64 = (1 << 0) | (1 << 1); // PIDFD_INFO_PID | PIDFD_INFO_CREDS
+            if req_mask & (1 << 3) != 0 && exit_st.is_some() {
+                mask |= 1 << 3; // PIDFD_INFO_EXIT
+            }
+            if req_mask & (1 << 5) != 0 && sz >= 88 {
+                mask |= 1 << 5; // PIDFD_INFO_SUPPORTED_MASK
+            }
+            let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_ne_bytes());
+            let w64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_ne_bytes());
+            w64(&mut out, 0, mask);
+            w64(&mut out, 8, 0); // cgroupid
+            w32(&mut out, 16, vpid); // pid
+            w32(&mut out, 20, vpid); // tgid
+            w32(&mut out, 24, vppid); // ppid
+            w32(&mut out, 28, uns.from_kuid(c.uid));
+            w32(&mut out, 32, uns.from_kgid(c.gid));
+            w32(&mut out, 36, uns.from_kuid(c.euid));
+            w32(&mut out, 40, uns.from_kgid(c.egid));
+            w32(&mut out, 44, uns.from_kuid(c.suid));
+            w32(&mut out, 48, uns.from_kgid(c.sgid));
+            w32(&mut out, 52, uns.from_kuid(c.euid));
+            w32(&mut out, 56, uns.from_kgid(c.egid));
+            if let Some(st) = exit_st {
+                w32(&mut out, 60, st as u32);
+            }
+            if sz >= 88 {
+                w64(&mut out, 80, (1 << 0) | (1 << 1) | (1 << 3) | (1 << 5));
+            }
+            let copy = sz.min(out.len());
+            uaccess::copy_to_user(arg, &out[..copy])?;
+            return Ok(0);
+        }
+        Err(ENOTTY)
+    }
+    fn wait_queue(&self) -> Option<&crate::task::wait::WaitQueue> { Some(&self.exit_wq) }
+    fn as_any(&self) -> &dyn core::any::Any { self }
+}
+
+pub fn sys_pidfd_open(pid: i32, flags: u32) -> R {
+    if pid <= 0 || (flags & !(crate::fs::O_NONBLOCK | crate::fs::O_EXCL)) != 0 {
+        return Err(EINVAL);
+    }
+    let cur = current();
+    let p = if let Some(p) = cur.proc.pid_ns.find_proc(pid) {
+        p
+    } else if flags & crate::fs::O_EXCL != 0 {
+        cur.proc.pid_ns.find_task(pid).ok_or(ESRCH)?.proc.clone()
+    } else {
+        return Err(ESRCH);
+    };
+    let node = alloc::sync::Arc::new(PidFd {
+        ino: crate::fs::alloc_ino(),
+        proc: alloc::sync::Arc::downgrade(&p),
+        exit_wq: p.exit_wq.clone(),
+    });
+    let fl = crate::fs::O_RDWR | (flags & crate::fs::O_NONBLOCK);
+    let f = crate::fs::File::new(node, fl, b"anon_inode:[pidfd]".to_vec())?;
+    let fd = cur.fdt().lock().alloc(f, true)?; // pidfd is always O_CLOEXEC
+    Ok(fd as i64)
+}
+
+pub fn sys_pidfd_send_signal(fd: i32, sig: u32) -> R {
+    if sig > 64 { return Err(EINVAL) }
+    let f = super::fs::file(fd)?;
+    let pf = f.inode.as_any().downcast_ref::<PidFd>().ok_or(EBADF)?;
+    let p = pf.proc.upgrade().ok_or(ESRCH)?;
+    if p.inner.lock().exit_status.is_some() { return Err(ESRCH) }
+    if sig == 0 { return Ok(0) }
+    let cur = current();
+    let from_anc = crate::ns::PidNs::is_ancestor_of(&cur.proc.pid_ns, &p.pid_ns);
+    send_proc_ex(&p, sig, None, from_anc);
+    Ok(0)
+}
 
 pub fn sys_arch_prctl(code: u32, addr: u64) -> R {
     let cur = current();
@@ -239,7 +364,7 @@ pub fn sys_arch_prctl(code: u32, addr: u64) -> R {
     }
 }
 
-pub fn sys_prctl(op: u32, a2: u64, _a3: u64) -> R {
+pub fn sys_prctl(op: u32, a2: u64, a3: u64, a4: u64, a5: u64) -> R {
     let cur = current();
     match op {
         1 => { // PR_SET_PDEATHSIG
@@ -258,15 +383,53 @@ pub fn sys_prctl(op: u32, a2: u64, _a3: u64) -> R {
             cur.proc.inner.lock().dumpable = a2 as u8;
             Ok(0)
         }
+        7 => Ok(cur.proc.creds().keepcaps as i64), // PR_GET_KEEPCAPS
+        8 => { // PR_SET_KEEPCAPS
+            if a2 > 1 { return Err(EINVAL) }
+            cur.proc.inner.lock().creds.keepcaps = a2 != 0;
+            Ok(0)
+        }
         15 => { // PR_SET_NAME
             let n = uaccess::read_cstr(a2, 64).unwrap_or_default();
             let mut c = [0u8; 16]; let l = n.len().min(15); c[..l].copy_from_slice(&n[..l]);
             *cur.comm.lock() = c; Ok(0)
         }
         16 => { let c = *cur.comm.lock(); uaccess::copy_to_user(a2, &c)?; Ok(0) }
+        21 => Ok(cur.seccomp_mode.load(Ordering::Acquire) as i64), // PR_GET_SECCOMP
+        22 => { // PR_SET_SECCOMP
+            match a2 as u32 {
+                1 => crate::seccomp::set_mode_strict(),
+                2 => crate::seccomp::attach_filter(a3, 0),
+                _ => Err(EINVAL),
+            }
+        }
+        23 => { // PR_CAPBSET_READ
+            if a2 > crate::ns::CAP_LAST_CAP as u64 { return Err(EINVAL) }
+            Ok(((cur.proc.creds().cap_bounding >> a2) & 1) as i64)
+        }
+        24 => { // PR_CAPBSET_DROP
+            if a2 > crate::ns::CAP_LAST_CAP as u64 { return Err(EINVAL) }
+            let uns = cur.proc.user_ns();
+            if !crate::ns::ns_capable(&uns, cur.proc.keuid(), cur.proc.cap_eff(), &uns, crate::ns::CAP_SETPCAP) {
+                return Err(EPERM);
+            }
+            cur.proc.inner.lock().creds.cap_bounding &= !(1u64 << a2);
+            Ok(0)
+        }
         36 => { cur.proc.inner.lock().subreaper = a2 != 0; Ok(0) } // PR_SET_CHILD_SUBREAPER
         37 => { let v = cur.proc.inner.lock().subreaper as i32; uaccess::write(a2, &v)?; Ok(0) } // PR_GET_CHILD_SUBREAPER
-        8 | 38 | 39 | 22 | 21 | 24 | 23 | 47 | 59 => Ok(0),
+        38 => { // PR_SET_NO_NEW_PRIVS
+            if a2 != 1 || a3 != 0 || a4 != 0 || a5 != 0 { return Err(EINVAL) }
+            cur.no_new_privs.store(true, Ordering::Release);
+            Ok(0)
+        }
+        39 => { // PR_GET_NO_NEW_PRIVS
+            if a2 != 0 || a3 != 0 || a4 != 0 || a5 != 0 { return Err(EINVAL) }
+            Ok(cur.no_new_privs.load(Ordering::Acquire) as i64)
+        }
+        52 => Ok(0), // PR_GET_SPECULATION_CTRL: PR_SPEC_NOT_AFFECTED
+        53 => Err(EINVAL), // PR_SET_SPECULATION_CTRL
+        47 | 59 => Ok(0), // PR_CAP_AMBIENT / PR_SET_VMA
         _ => Err(EINVAL),
     }
 }
@@ -305,57 +468,197 @@ pub fn sys_get_robust_list(tid: i32, head: u64, len: u64) -> R {
 
 pub fn sys_setresuid(r: u32, e: u32, s: u32) -> R {
     let cur = current();
+    let uns = cur.proc.user_ns();
+    let kr = if r == u32::MAX { None } else { Some(uns.to_kuid(r).ok_or(EINVAL)?) };
+    let ke = if e == u32::MAX { None } else { Some(uns.to_kuid(e).ok_or(EINVAL)?) };
+    let ks = if s == u32::MAX { None } else { Some(uns.to_kuid(s).ok_or(EINVAL)?) };
+    let has_cap = crate::ns::ns_capable(&uns, cur.proc.keuid(), cur.proc.cap_eff(), &uns, crate::ns::CAP_SETUID);
     let mut pi = cur.proc.inner.lock();
     let c = &mut pi.creds;
-    if c.euid != 0 {
-        for v in [r, e, s] { if v != u32::MAX && v != c.uid && v != c.euid && v != c.suid { return Err(EPERM) } }
+    let old_euid_ns = uns.from_kuid(c.euid);
+    let old_any_root = uns.from_kuid(c.uid) == 0 || old_euid_ns == 0 || uns.from_kuid(c.suid) == 0;
+    if !has_cap {
+        for v in [kr, ke, ks].into_iter().flatten() {
+            if v != c.uid && v != c.euid && v != c.suid { return Err(EPERM) }
+        }
     }
-    if r != u32::MAX { c.uid = r }
-    if e != u32::MAX { c.euid = e; cur.proc.set_euid(e); }
-    if s != u32::MAX { c.suid = s }
+    if let Some(v) = kr { c.uid = v }
+    if let Some(v) = ke { c.euid = v; cur.proc.set_keuid(v); cur.proc.set_euid(uns.from_kuid(v)); }
+    if let Some(v) = ks { c.suid = v }
+    let new_euid_ns = uns.from_kuid(c.euid);
+    let new_all_nonroot = uns.from_kuid(c.uid) != 0 && new_euid_ns != 0 && uns.from_kuid(c.suid) != 0;
+    if old_any_root && new_all_nonroot && !c.keepcaps {
+        c.cap_permitted = 0;
+        c.cap_effective = 0;
+        cur.proc.set_cap_eff(0);
+    } else if old_euid_ns == 0 && new_euid_ns != 0 {
+        c.cap_effective = 0;
+        cur.proc.set_cap_eff(0);
+    } else if old_euid_ns != 0 && new_euid_ns == 0 {
+        c.cap_effective = c.cap_permitted;
+        cur.proc.set_cap_eff(c.cap_effective);
+    }
     Ok(0)
 }
 pub fn sys_setresgid(r: u32, e: u32, s: u32) -> R {
     let cur = current();
+    let uns = cur.proc.user_ns();
+    let kr = if r == u32::MAX { None } else { Some(uns.to_kgid(r).ok_or(EINVAL)?) };
+    let ke = if e == u32::MAX { None } else { Some(uns.to_kgid(e).ok_or(EINVAL)?) };
+    let ks = if s == u32::MAX { None } else { Some(uns.to_kgid(s).ok_or(EINVAL)?) };
+    let has_cap = crate::ns::ns_capable(&uns, cur.proc.keuid(), cur.proc.cap_eff(), &uns, crate::ns::CAP_SETGID);
     let mut pi = cur.proc.inner.lock();
     let c = &mut pi.creds;
-    if r != u32::MAX { c.gid = r } if e != u32::MAX { c.egid = e } if s != u32::MAX { c.sgid = s }
+    if !has_cap {
+        for v in [kr, ke, ks].into_iter().flatten() {
+            if v != c.gid && v != c.egid && v != c.sgid { return Err(EPERM) }
+        }
+    }
+    if let Some(v) = kr { c.gid = v }
+    if let Some(v) = ke { c.egid = v }
+    if let Some(v) = ks { c.sgid = v }
     Ok(0)
 }
-pub fn sys_getresuid(r: u64, e: u64, s: u64) -> R { let c = current().proc.creds(); uaccess::write(r, &c.uid)?; uaccess::write(e, &c.euid)?; uaccess::write(s, &c.suid)?; Ok(0) }
-pub fn sys_getresgid(r: u64, e: u64, s: u64) -> R { let c = current().proc.creds(); uaccess::write(r, &c.gid)?; uaccess::write(e, &c.egid)?; uaccess::write(s, &c.sgid)?; Ok(0) }
-pub fn sys_getpgid(pid: i32) -> R { let p = if pid == 0 { current().proc.clone() } else { process::find_proc(pid).ok_or(ESRCH)? }; Ok(p.pgid() as i64) }
-pub fn sys_getsid(pid: i32) -> R { let p = if pid == 0 { current().proc.clone() } else { process::find_proc(pid).ok_or(ESRCH)? }; Ok(p.sid() as i64) }
+pub fn sys_getresuid(r: u64, e: u64, s: u64) -> R {
+    let cur = current();
+    let uns = cur.proc.user_ns();
+    let c = cur.proc.creds();
+    uaccess::write(r, &uns.from_kuid(c.uid))?;
+    uaccess::write(e, &uns.from_kuid(c.euid))?;
+    uaccess::write(s, &uns.from_kuid(c.suid))?;
+    Ok(0)
+}
+pub fn sys_getresgid(r: u64, e: u64, s: u64) -> R {
+    let cur = current();
+    let uns = cur.proc.user_ns();
+    let c = cur.proc.creds();
+    uaccess::write(r, &uns.from_kgid(c.gid))?;
+    uaccess::write(e, &uns.from_kgid(c.egid))?;
+    uaccess::write(s, &uns.from_kgid(c.sgid))?;
+    Ok(0)
+}
+pub fn sys_getpgid(pid: i32) -> R {
+    let cur = current();
+    let p = if pid == 0 { cur.proc.clone() } else { cur.proc.pid_ns.find_proc(pid).ok_or(ESRCH)? };
+    Ok(p.pgid_in_ns(&cur.proc.pid_ns) as i64)
+}
+pub fn sys_getsid(pid: i32) -> R {
+    let cur = current();
+    let p = if pid == 0 { cur.proc.clone() } else { cur.proc.pid_ns.find_proc(pid).ok_or(ESRCH)? };
+    Ok(p.sid_in_ns(&cur.proc.pid_ns) as i64)
+}
 pub fn sys_capget(hdr: u64, data: u64) -> R {
     let mut h: [u32; 2] = uaccess::read(hdr)?;
-    if h[0] != 0x20080522 && h[0] != 0x20071026 && h[0] != 0x19980330 { h[0] = 0x20080522; uaccess::write(hdr, &h)?; return Err(EINVAL) }
+    let words = match h[0] {
+        0x19980330 => 1usize,
+        0x20071026 | 0x20080522 => 2usize,
+        _ => {
+            h[0] = 0x20080522;
+            uaccess::write(hdr, &h)?;
+            return if data == 0 { Ok(0) } else { Err(EINVAL) };
+        }
+    };
+    let pid = h[1] as i32;
+    if pid < 0 { return Err(EINVAL) }
+    let cur = current();
+    let target = if pid == 0 || pid == cur.proc.vpid || pid == cur.vtid {
+        cur.proc.clone()
+    } else {
+        cur.proc.pid_ns.find_proc(pid).ok_or(ESRCH)?
+    };
     if data != 0 {
-        let full = if current().proc.creds().euid == 0 { u32::MAX } else { 0 };
-        let d: [u32; 6] = [full, full, 0, full & 0x1ff, full & 0x1ff, 0];
-        uaccess::write(data, &d)?;
+        let c = target.creds();
+        let d: [u32; 6] = [
+            c.cap_effective as u32,
+            c.cap_permitted as u32,
+            c.cap_inheritable as u32,
+            (c.cap_effective >> 32) as u32,
+            (c.cap_permitted >> 32) as u32,
+            (c.cap_inheritable >> 32) as u32,
+        ];
+        if words == 1 {
+            uaccess::write(data, &[d[0], d[1], d[2]])?;
+        } else {
+            uaccess::write(data, &d)?;
+        }
     }
+    Ok(0)
+}
+pub fn sys_capset(hdr: u64, data: u64) -> R {
+    let mut h: [u32; 2] = uaccess::read(hdr)?;
+    let words = match h[0] {
+        0x19980330 => 1usize,
+        0x20071026 | 0x20080522 => 2usize,
+        _ => {
+            h[0] = 0x20080522;
+            uaccess::write(hdr, &h)?;
+            return Err(EINVAL);
+        }
+    };
+    let pid = h[1] as i32;
+    let cur = current();
+    if pid != 0 && pid != cur.vtid && pid != cur.proc.vpid {
+        return Err(EPERM);
+    }
+    let (eff, prm, inh) = if words == 1 {
+        let d: [u32; 3] = uaccess::read(data)?;
+        (d[0] as u64, d[1] as u64, d[2] as u64)
+    } else {
+        let d: [u32; 6] = uaccess::read(data)?;
+        (
+            (d[0] as u64) | ((d[3] as u64) << 32),
+            (d[1] as u64) | ((d[4] as u64) << 32),
+            (d[2] as u64) | ((d[5] as u64) << 32),
+        )
+    };
+    let eff = eff & crate::ns::CAP_FULL_SET;
+    let prm = prm & crate::ns::CAP_FULL_SET;
+    let inh = inh & crate::ns::CAP_FULL_SET;
+    let mut pi = cur.proc.inner.lock();
+    let c = &mut pi.creds;
+    let has_setpcap = (c.cap_effective & crate::ns::cap_bit(crate::ns::CAP_SETPCAP)) != 0;
+    // Linux capset validation:
+    // - new permitted must be subset of old permitted
+    // - new effective must be subset of new permitted
+    // - new inheritable must be subset of (old inheritable | old permitted), or bounding if CAP_SETPCAP
+    if (prm & !c.cap_permitted) != 0 { return Err(EPERM) }
+    if (eff & !prm) != 0 { return Err(EPERM) }
+    let allowed_inh = if has_setpcap { c.cap_inheritable | c.cap_permitted | c.cap_bounding } else { c.cap_inheritable | c.cap_permitted };
+    if (inh & !allowed_inh) != 0 { return Err(EPERM) }
+    c.cap_effective = eff;
+    c.cap_permitted = prm;
+    c.cap_inheritable = inh;
+    cur.proc.set_cap_eff(eff);
     Ok(0)
 }
 
 pub fn sys_getgroups(size: i32, list: u64) -> R {
     if size < 0 { return Err(EINVAL) }
-    let gs = current().proc.inner.lock().groups.clone();
+    let cur = current();
+    let uns = cur.proc.user_ns();
+    let gs = cur.proc.inner.lock().groups.clone();
     if size == 0 { return Ok(gs.len() as i64) }
     if (size as usize) < gs.len() { return Err(EINVAL) }
     for (i, &g) in gs.iter().enumerate() {
-        uaccess::write(list + (i * 4) as u64, &g)?;
+        uaccess::write(list + (i * 4) as u64, &uns.from_kgid(g))?;
     }
     Ok(gs.len() as i64)
 }
 pub fn sys_setgroups(size: i32, list: u64) -> R {
-    if current().proc.euid() != 0 { return Err(EPERM) }
+    let cur = current();
+    let uns = cur.proc.user_ns();
+    if !uns.setgroups_allowed() { return Err(EPERM) }
+    if !crate::ns::ns_capable(&uns, cur.proc.keuid(), cur.proc.cap_eff(), &uns, crate::ns::CAP_SETGID) {
+        return Err(EPERM);
+    }
     if size < 0 || size > 65536 { return Err(EINVAL) }
     let mut gs = alloc::vec::Vec::with_capacity(size as usize);
     for i in 0..size as usize {
         let g: u32 = uaccess::read(list + (i * 4) as u64)?;
-        gs.push(g);
+        let kg = uns.to_kgid(g).ok_or(EINVAL)?;
+        gs.push(kg);
     }
-    current().proc.inner.lock().groups = gs;
+    cur.proc.inner.lock().groups = gs;
     Ok(0)
 }
 
@@ -500,6 +803,7 @@ pub fn sys_reboot(m1: u32, m2: u32, cmd: u32) -> R {
     match cmd {
         0x4321FEDC | 0xCDEF0123 => crate::power::poweroff(0),
         0x01234567 | 0xA1B2C3D4 => crate::power::reboot(),
+        0x45584543 => crate::kexec::execute(),
         0 | 0x89ABCDEF => Ok(0),
         _ => Err(EINVAL),
     }

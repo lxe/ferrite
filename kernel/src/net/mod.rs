@@ -1,6 +1,14 @@
-//! Sockets: AF_UNIX stream, datagram and seqpacket, with SCM_RIGHTS and
-//! SCM_CREDENTIALS. Every socket waits on its own wait queue; whoever changes
-//! a socket's state (data queued, space freed, peer closed) wakes that queue.
+//! Sockets: AF_UNIX stream, datagram and seqpacket (with SCM_RIGHTS and
+//! SCM_CREDENTIALS), AF_NETLINK (`netlink`), TCP/UDP/ICMP/DHCP/DNS (`inet`),
+//! and NIC drivers (`nic`, `igc`, `virtio_net`).
+pub mod igc;
+pub mod inet;
+pub mod netlink;
+mod netconsole;
+pub mod nic;
+pub mod virtio_net;
+
+use netlink::{AF_NETLINK, NetlinkRoute, Uevent};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -38,7 +46,25 @@ struct Ucred { pid: i32, uid: u32, gid: u32 }
 fn my_cred() -> Ucred {
     let c = current();
     let cr = c.proc.creds();
+    // Store host PID + host kuid/kgid (zero atomics/locks on hot send path).
     Ucred { pid: c.pid(), uid: cr.euid, gid: cr.egid }
+}
+fn translate_cred(c: Ucred) -> Ucred {
+    let cur = current();
+    let pid = if cur.proc.pid_ns.is_init {
+        c.pid
+    } else {
+        crate::task::process::find_proc(c.pid)
+            .map(|p| p.pid_in_ns(&cur.proc.pid_ns))
+            .unwrap_or(0)
+    };
+    let (uid, gid) = if cur.proc.in_init_userns() {
+        (c.uid, c.gid)
+    } else {
+        let uns = cur.proc.user_ns();
+        (uns.from_kuid(c.uid), uns.from_kgid(c.gid))
+    };
+    Ucred { pid, uid, gid }
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -73,10 +99,11 @@ struct Inner {
     sndtimeo: u64,
 }
 
-pub struct Socket { ty: u32, inner: SpinLock<Inner>, wq: WaitQueue, ino: u64, me: Weak<Socket> }
+pub struct Socket { ty: u32, inner: SpinLock<Inner>, wq: WaitQueue, ino: u64, me: Weak<Socket>, netns: Arc<crate::ns::NetNs> }
 
 impl Socket {
     fn new(ty: u32) -> Arc<Socket> {
+        let netns = current().ns().net_ns.clone();
         Arc::new_cyclic(|me| Socket {
             ty,
             inner: SpinLock::new(Inner {
@@ -88,6 +115,7 @@ impl Socket {
             wq: WaitQueue::new(),
             ino: fs::alloc_ino(),
             me: me.clone(),
+            netns,
         })
     }
     fn arc(&self) -> Arc<Socket> { self.me.upgrade().unwrap() }
@@ -197,7 +225,10 @@ impl Socket {
         if let Some(k) = to {
             if self.connection() { return Err(if i.st == St::Connected { EISCONN } else { EOPNOTSUPP }) }
             drop(i);
-            let t = BOUND.lock().get(&k).and_then(|w| w.upgrade()).ok_or(ECONNREFUSED)?;
+            let t = match &k {
+                Key::Abs(n) if !self.netns.is_init => self.netns.abstract_unix.lock().get(n).and_then(|w| w.upgrade()).ok_or(ECONNREFUSED)?,
+                _ => BOUND.lock().get(&k).and_then(|w| w.upgrade()).ok_or(ECONNREFUSED)?,
+            };
             if t.ty != self.ty { return Err(EPROTOTYPE) }
             return Ok((t, from));
         }
@@ -303,8 +334,16 @@ impl Drop for Socket {
             (core::mem::take(&mut i.peer), core::mem::take(&mut i.backlog), i.key.take())
         };
         if let Some(k) = key {
-            let mut b = BOUND.lock();
-            if b.get(&k).map(|w| w.strong_count() == 0).unwrap_or(false) { b.remove(&k); }
+            match k {
+                Key::Abs(ref n) if !self.netns.is_init => {
+                    let mut b = self.netns.abstract_unix.lock();
+                    if b.get(n).map(|w| w.strong_count() == 0).unwrap_or(false) { b.remove(n); }
+                }
+                _ => {
+                    let mut b = BOUND.lock();
+                    if b.get(&k).map(|w| w.strong_count() == 0).unwrap_or(false) { b.remove(&k); }
+                }
+            }
         }
         drop(backlog);
         if let Some(p) = peer.upgrade() {
@@ -424,17 +463,22 @@ fn sockaddr(a: &Addr) -> Vec<u8> {
     }
     v
 }
-fn lookup(a: &Addr) -> KResult<Arc<Socket>> {
-    let key = match a {
-        Addr::Abstract(n) => Key::Abs(n.clone()),
+fn lookup(s: &Socket, a: &Addr) -> KResult<Arc<Socket>> {
+    match a {
+        Addr::Abstract(n) => {
+            if !s.netns.is_init {
+                return s.netns.abstract_unix.lock().get(n).and_then(|w| w.upgrade()).ok_or(ECONNREFUSED);
+            }
+            BOUND.lock().get(&Key::Abs(n.clone())).and_then(|w| w.upgrade()).ok_or(ECONNREFUSED)
+        }
         Addr::Path(p) => {
             let i = fs::resolve_inode(None, p, true)?;
             if i.kind() != S_IFSOCK { return Err(ECONNREFUSED) }
-            Key::Ino(Arc::as_ptr(&i) as *const u8 as usize)
+            let key = Key::Ino(Arc::as_ptr(&i) as *const u8 as usize);
+            BOUND.lock().get(&key).and_then(|w| w.upgrade()).ok_or(ECONNREFUSED)
         }
-        Addr::Unnamed => return Err(EINVAL),
-    };
-    BOUND.lock().get(&key).and_then(|w| w.upgrade()).ok_or(ECONNREFUSED)
+        Addr::Unnamed => Err(EINVAL),
+    }
 }
 pub(crate) fn put_addr(addr: u64, lenp: u64, a: &[u8]) -> KResult<()> {
     if addr == 0 || lenp == 0 { return Ok(()) }
@@ -480,10 +524,17 @@ fn bind(s: &Arc<Socket>, a: Addr) -> KResult<()> {
             (Key::Ino(Arc::as_ptr(&node) as *const u8 as usize), Some(node), Addr::Path(p))
         }
     };
-    {
-        let mut b = BOUND.lock();
-        if b.get(&key).map(|w| w.strong_count() > 0).unwrap_or(false) { return Err(EADDRINUSE) }
-        b.insert(key.clone(), s.me.clone());
+    match &key {
+        Key::Abs(n) if !s.netns.is_init => {
+            let mut b = s.netns.abstract_unix.lock();
+            if b.get(n).map(|w| w.strong_count() > 0).unwrap_or(false) { return Err(EADDRINUSE) }
+            b.insert(n.clone(), s.me.clone());
+        }
+        _ => {
+            let mut b = BOUND.lock();
+            if b.get(&key).map(|w| w.strong_count() > 0).unwrap_or(false) { return Err(EADDRINUSE) }
+            b.insert(key.clone(), s.me.clone());
+        }
     }
     let mut i = s.inner.lock();
     i.addr = sockaddr(&a);
@@ -493,7 +544,7 @@ fn bind(s: &Arc<Socket>, a: Addr) -> KResult<()> {
 }
 
 fn connect(s: &Arc<Socket>, a: Addr, nonblock: bool) -> KResult<()> {
-    let target = lookup(&a)?;
+    let target = lookup(s, &a)?;
     if target.ty != s.ty { return Err(EPROTOTYPE) }
     if !s.connection() {
         let mut i = s.inner.lock();
@@ -563,7 +614,7 @@ fn sendmsg(fd: i32, mh: u64, flags: u32) -> KResult<usize> {
     let to = if name != 0 && namelen != 0 {
         Some(match read_addr(name, namelen)? {
             Addr::Abstract(n) => Key::Abs(n),
-            a @ Addr::Path(_) => { let t = lookup(&a)?; let k = t.inner.lock().key.clone().ok_or(ECONNREFUSED)?; k }
+            a @ Addr::Path(_) => { let t = lookup(&s, &a)?; let k = t.inner.lock().key.clone().ok_or(ECONNREFUSED)?; k }
             Addr::Unnamed => return Err(EINVAL),
         })
     } else { None };
@@ -613,11 +664,24 @@ fn recvmsg(fd: i32, mh: u64, flags: u32) -> KResult<usize> {
     } else {
         uaccess::write(mh + 8, &0u32)?;
     }
-    // control messages
+    // control messages (Linux order: SCM_CREDENTIALS first, then SCM_RIGHTS)
     let mut used = 0usize;
     let mut cbuf = Vec::new();
+    if let Some(c) = r.cred {
+        let c = translate_cred(c);
+        if cbuf.len() + 28 <= ctllen {
+            cbuf.extend_from_slice(&28u64.to_ne_bytes());
+            cbuf.extend_from_slice(&SOL_SOCKET.to_ne_bytes());
+            cbuf.extend_from_slice(&SCM_CREDENTIALS.to_ne_bytes());
+            cbuf.extend_from_slice(&c.pid.to_ne_bytes());
+            cbuf.extend_from_slice(&c.uid.to_ne_bytes());
+            cbuf.extend_from_slice(&c.gid.to_ne_bytes());
+            while cbuf.len() % 8 != 0 && cbuf.len() < ctllen { cbuf.push(0); }
+        } else { mflags |= MSG_CTRUNC; }
+    }
     if !r.fds.is_empty() {
-        let room = ctllen.saturating_sub(16) / 4;
+        let avail = ctllen.saturating_sub(cbuf.len());
+        let room = avail.saturating_sub(16) / 4;
         let take = r.fds.len().min(room);
         if take < r.fds.len() { mflags |= MSG_CTRUNC; }
         if take > 0 {
@@ -633,19 +697,8 @@ fn recvmsg(fd: i32, mh: u64, flags: u32) -> KResult<usize> {
             cbuf.extend_from_slice(&SOL_SOCKET.to_ne_bytes());
             cbuf.extend_from_slice(&SCM_RIGHTS.to_ne_bytes());
             for n in nums { cbuf.extend_from_slice(&n.to_ne_bytes()); }
-            while cbuf.len() % 8 != 0 { cbuf.push(0); }
-        }
-    }
-    if let Some(c) = r.cred {
-        if cbuf.len() + 28 <= ctllen {
-            cbuf.extend_from_slice(&28u64.to_ne_bytes());
-            cbuf.extend_from_slice(&SOL_SOCKET.to_ne_bytes());
-            cbuf.extend_from_slice(&SCM_CREDENTIALS.to_ne_bytes());
-            cbuf.extend_from_slice(&c.pid.to_ne_bytes());
-            cbuf.extend_from_slice(&c.uid.to_ne_bytes());
-            cbuf.extend_from_slice(&c.gid.to_ne_bytes());
             while cbuf.len() % 8 != 0 && cbuf.len() < ctllen { cbuf.push(0); }
-        } else { mflags |= MSG_CTRUNC; }
+        }
     }
     if !cbuf.is_empty() {
         let n = cbuf.len().min(ctllen);
@@ -659,6 +712,23 @@ fn recvmsg(fd: i32, mh: u64, flags: u32) -> KResult<usize> {
 
 pub fn dispatch(nr: u64, a: [u64; 6]) -> KResult<i64> {
     let fd = a[0] as i32;
+    if nr == 41 && a[0] == AF_NETLINK {
+        let ty = a[1] as u32;
+        let nonblock = if ty & SOCK_NONBLOCK != 0 { O_NONBLOCK } else { 0 };
+        let node: Arc<dyn Inode> = match a[2] {
+            0 => NetlinkRoute::new(), // NETLINK_ROUTE
+            15 => Uevent::new(), // NETLINK_KOBJECT_UEVENT
+            _ => return Err(EPROTONOSUPPORT),
+        };
+        let f = File::new(node, O_RDWR | nonblock, b"socket:[netlink]".to_vec())?;
+        return Ok(current().fdt().lock().alloc(f, ty & SOCK_CLOEXEC != 0)? as i64);
+    }
+    if nr != 41 && nr != 53 {
+        if let Ok(f) = crate::syscall::fs::file(fd) {
+            if let Some(s) = f.inode.as_any().downcast_ref::<NetlinkRoute>() { return netlink::dispatch_route(nr, a, &f, s) }
+            if let Some(s) = f.inode.as_any().downcast_ref::<Uevent>() { return netlink::dispatch_uevent(nr, a, &f, s) }
+        }
+    }
     if nr == 41 && (a[0] == crate::inet::AF_INET as u64 || a[0] == crate::inet::AF_INET6 as u64) {
         let ty = a[1] as u32;
         if ty & !(0xf | SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 { return Err(EINVAL) }
@@ -714,7 +784,7 @@ pub fn dispatch(nr: u64, a: [u64; 6]) -> KResult<i64> {
             let to = if a[4] != 0 && a[5] != 0 {
                 match read_addr(a[4], a[5] as u32)? {
                     Addr::Abstract(n) => Some(Key::Abs(n)),
-                    x @ Addr::Path(_) => { let t = lookup(&x)?; let k = t.inner.lock().key.clone(); Some(k.ok_or(ECONNREFUSED)?) }
+                    x @ Addr::Path(_) => { let t = lookup(&s, &x)?; let k = t.inner.lock().key.clone(); Some(k.ok_or(ECONNREFUSED)?) }
                     Addr::Unnamed => return Err(EINVAL),
                 }
             } else { None };
@@ -835,7 +905,7 @@ fn getsockopt(fd: i32, level: i32, opt: i32, val: u64, lenp: u64) -> KResult<i64
         7 => (i.sndbuf as i32).to_ne_bytes().to_vec(),
         8 => (i.rcvbuf as i32).to_ne_bytes().to_vec(),
         16 => (i.passcred as i32).to_ne_bytes().to_vec(),
-        17 => { let c = i.peercred; let mut b = c.pid.to_ne_bytes().to_vec(); b.extend_from_slice(&c.uid.to_ne_bytes()); b.extend_from_slice(&c.gid.to_ne_bytes()); b } // SO_PEERCRED
+        17 => { let c = translate_cred(i.peercred); let mut b = c.pid.to_ne_bytes().to_vec(); b.extend_from_slice(&c.uid.to_ne_bytes()); b.extend_from_slice(&c.gid.to_ne_bytes()); b } // SO_PEERCRED
         30 => ((i.st == St::Listening) as i32).to_ne_bytes().to_vec(),             // SO_ACCEPTCONN
         39 => 1i32.to_ne_bytes().to_vec(),                                           // SO_DOMAIN
         38 => 0i32.to_ne_bytes().to_vec(),                                           // SO_PROTOCOL

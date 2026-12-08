@@ -1,0 +1,8 @@
+export PATH="$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/bin"
+setopt NO_BEEP INTERACTIVE_COMMENTS APPEND_HISTORY
+unsetopt PROMPT_SP
+HISTFILE=~/.zsh_history HISTSIZE=10000 SAVEHIST=10000
+autoload -Uz compinit
+if [[ -f ~/.zcompdump ]]; then compinit -C; else compinit -u; fi
+PROMPT='%B%F{cyan}%n@ferrite%f%b:%B%F{yellow}%~%f%b %# '
+alias ls='ls --color=auto' ll='ls -la' vim=nvim dmesg='cat /proc/kmsg'

@@ -1,0 +1,22 @@
+Quick commands:
+  desktop             Launch Sway (120 Hz, 2 split terminals; Super+Shift+E exits)
+  fastfetch           System summary
+  dmesg               Kernel boot log (also saved to /var/log/ferrite-boot.log)
+  agy                 Antigravity CLI (self-hosted agent)
+  sudo reboot         Reboot back to Arch
+
+Display & mode switching (inside Sway, or via env before `desktop`):
+  swaymsg -t get_outputs                       Show active mode, Hz, scale, and modes
+  swaymsg output '*' mode 3840x2160@120Hz      Switch resolution/refresh live
+  swaymsg output '*' scale 1.333333            Adjust fractional scaling live
+  FERRITE_SCALE=1.5 FERRITE_HZ=60 desktop      Override scale / Hz on launch
+
+Self-host rebuild & instant hot-reload (no firmware reboot, ~6s with thin LTO):
+  cd ~/ferrite && cargo build --release && sudo ferrite-kexec target/x86_64-unknown-none/release/ferrite
+
+Live kernel profiler (zero overhead when built without --features prof):
+  cargo build --release --features prof && sudo ferrite-kexec target/x86_64-unknown-none/release/ferrite
+  echo 0 > /proc/prof && <run workload> && cat /proc/prof
+
+Sway keys: Super+Enter terminal | Super+d launcher | Super+Shift+q close | Super+Shift+e exit
+Type 'desktop' to start Sway.

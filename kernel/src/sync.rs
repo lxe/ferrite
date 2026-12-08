@@ -375,6 +375,8 @@ impl<T> LazyBrRwLock<T> {
         }
         LazyBrWriteGuard { lock: self }
     }
+    #[inline] pub fn write(&self) -> LazyBrWriteGuard<'_, T> { self.lock() }
+    #[inline] pub fn get_mut(&mut self) -> &mut T { self.data.get_mut() }
     #[inline] pub fn data_ptr(&self) -> *mut T { self.data.get() }
 }
 impl<T> Drop for LazyBrRwLock<T> {
@@ -393,6 +395,71 @@ impl<T> Deref for LazyBrWriteGuard<'_, T> { type Target = T; #[inline] fn deref(
 impl<T> DerefMut for LazyBrWriteGuard<'_, T> { #[inline] fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.lock.data.get() } } }
 impl<T> Drop for LazyBrWriteGuard<'_, T> {
     #[inline] fn drop(&mut self) { self.lock.writer.store(0, Ordering::Release); }
+}
+
+/// Sleeping mutex for locks held across blocking I/O (e.g. ext4 metadata & JBD2
+/// commits over NVMe). Never disables interrupts: waiters sleep on a `WaitQueue`
+/// instead of spinning with `cli`, keeping CPU 0 responsive to NVMe/NIC/timer
+/// IRQs and preventing SMP spinlock starvation. Falls back to spinning before
+/// the scheduler is up or when called with IRQs disabled (e.g. panic/shutdown).
+pub struct SleepMutex<T: ?Sized> {
+    locked: AtomicBool,
+    wq: crate::task::wait::WaitQueue,
+    data: UnsafeCell<T>,
+}
+unsafe impl<T: ?Sized + Send> Sync for SleepMutex<T> {}
+unsafe impl<T: ?Sized + Send> Send for SleepMutex<T> {}
+
+pub struct SleepMutexGuard<'a, T: ?Sized> {
+    lock: &'a SleepMutex<T>,
+}
+
+impl<T> SleepMutex<T> {
+    pub const fn new(v: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            wq: crate::task::wait::WaitQueue::new(),
+            data: UnsafeCell::new(v),
+        }
+    }
+}
+impl<T: ?Sized> SleepMutex<T> {
+    #[inline]
+    pub fn lock(&self) -> SleepMutexGuard<'_, T> {
+        if self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            return SleepMutexGuard { lock: self };
+        }
+        let can_sleep = crate::arch::gdt::percpu().current != 0 && cpu::irqs_enabled();
+        loop {
+            if self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                return SleepMutexGuard { lock: self };
+            }
+            if can_sleep {
+                let res = crate::task::wait::wait_until(&[&self.wq], None, || {
+                    self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()
+                });
+                if res.is_ok() {
+                    return SleepMutexGuard { lock: self };
+                }
+                crate::task::sched::schedule();
+            } else {
+                cpu::pause();
+            }
+        }
+    }
+}
+impl<T: ?Sized> Deref for SleepMutexGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T { unsafe { &*self.lock.data.get() } }
+}
+impl<T: ?Sized> DerefMut for SleepMutexGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.lock.data.get() } }
+}
+impl<T: ?Sized> Drop for SleepMutexGuard<'_, T> {
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+        self.lock.wq.wake_all();
+    }
 }
 
 /// Write-once cell for boot-time globals.

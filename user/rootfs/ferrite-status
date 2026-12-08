@@ -1,0 +1,6 @@
+#!/bin/sh
+# swaybar status line: memory, load, date
+while :; do
+  printf '%s   load %s   %s  \n' "$(free -h | awk '/^Mem/ {print $3 " / " $2}')" "$(cut -d' ' -f1 /proc/loadavg)" "$(date '+%a %d %b  %H:%M')"
+  sleep 5
+done

@@ -1,6 +1,7 @@
 //! File and filesystem syscalls.
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 use crate::errno::*;
 use crate::fs::{self, *};
 use crate::mm::uaccess::{self, read_cstr};
@@ -75,13 +76,20 @@ pub fn sys_pread(fd: i32, buf: u64, len: usize, off: i64) -> R {
         Ok(f.inode.read_at(off as u64, &mut IoBuf::U(buf, len), Some(f))? as i64)
     })
 }
+const RWF_APPEND: u32 = 0x10;
+const RWF_NOAPPEND: u32 = 0x20;
+
 pub fn sys_pwrite(fd: i32, buf: u64, len: usize, off: i64) -> R {
     if off < 0 { return Err(EINVAL) }
     uaccess::check(buf, len)?;
     with_file(fd, |f| {
         if !f.seekable { return Err(ESPIPE) }
         if !f.writable() { return Err(EBADF) }
-        Ok(f.inode.write_at(off as u64, &IoSrc::U(buf, len), Some(f))? as i64)
+        // Linux pwrite64(2) honors O_APPEND (appending at EOF without moving
+        // the file offset); callers that want positional writes on O_APPEND
+        // fds use pwritev2(..., RWF_NOAPPEND).
+        let pos = if f.flags() & O_APPEND != 0 { f.inode.stat().size } else { off as u64 };
+        Ok(f.inode.write_at(pos, &IoSrc::U(buf, len), Some(f))? as i64)
     })
 }
 
@@ -112,16 +120,19 @@ pub fn sys_readv(fd: i32, iov: u64, cnt: usize, off: Option<i64>) -> R {
     }
     Ok(total)
 }
-pub fn sys_writev(fd: i32, iov: u64, cnt: usize, off: Option<i64>) -> R {
+pub fn sys_writev(fd: i32, iov: u64, cnt: usize, off: Option<i64>, rwf: u32) -> R {
     let f = file(fd)?;
     if let Some(o) = off {
         if o < 0 { return Err(EINVAL) }
         if !f.seekable { return Err(ESPIPE) }
+        if !f.writable() { return Err(EBADF) }
     }
     let vecs = iovecs(iov, cnt)?;
+    let force_append = ((f.flags() & O_APPEND != 0) || (rwf & RWF_APPEND != 0))
+        && (rwf & RWF_NOAPPEND == 0);
     // POSIX requires writev() of <= PIPE_BUF (4096) bytes to be a single atomic
     // write (critical for musl stdio, which flushes line + '\n' via 2-iov writev).
-    if off.is_none() && vecs.len() > 1 {
+    if off.is_none() && rwf == 0 && vecs.len() > 1 {
         let sum: usize = vecs.iter().map(|&(_, l)| l).fold(0usize, usize::saturating_add);
         if sum > 0 && sum <= crate::fs::pipe::PIPE_BUF {
             let mut storage = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
@@ -139,7 +150,10 @@ pub fn sys_writev(fd: i32, iov: u64, cnt: usize, off: Option<i64>) -> R {
     for (b, l) in vecs {
         if l == 0 { continue }
         let n = match off {
-            Some(o) => f.inode.write_at(o as u64 + total as u64, &IoSrc::U(b, l), Some(&f)),
+            Some(o) => {
+                let pos = if force_append { f.inode.stat().size } else { o as u64 + total as u64 };
+                f.inode.write_at(pos, &IoSrc::U(b, l), Some(&f))
+            }
             None => f.write(&IoSrc::U(b, l)),
         };
         match n { Ok(n) => { total += n as i64; if n < l { break } } Err(e) => { if total == 0 { return Err(e) } break } }
@@ -156,10 +170,9 @@ pub fn sys_openat(dirfd: i32, path: u64, flags: u32, mode: u32) -> R {
 }
 
 fn check_dir_write(dir: &Arc<dyn Inode>) -> KResult<()> {
-    if current().proc.euid() == 0 { return Ok(()) }
-    let c = current().proc.creds();
+    if current().proc.keuid() == 0 { return Ok(()) }
     let st = dir.stat();
-    let bits = if st.uid == c.euid { st.mode >> 6 } else if st.gid == c.egid { st.mode >> 3 } else { st.mode } & 7;
+    let bits = current().proc.perm_bits(st.uid, st.gid, st.mode, false);
     if bits & 3 != 3 { return Err(EACCES) }
     Ok(())
 }
@@ -173,6 +186,7 @@ pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<Fil
     }
     let start = start_at(dirfd, p)?;
     let follow = flags & O_NOFOLLOW == 0;
+    let mut created = false;
     let (inode, canon): (Arc<dyn Inode>, SmallPath) = if flags & O_CREAT != 0 {
         let (dir, dpath, name) = fs::resolve_parent(start, p)?;
         if name == b"." || name == b".." || p.ends_with(b"/") { return Err(EISDIR) }
@@ -200,7 +214,12 @@ pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<Fil
                                     Err(ENOENT) => {
                                         check_dir_write(&td)?;
                                         let um = task::current().umask();
-                                        break (td.create(&tname, S_IFREG | (mode & 0o7777 & !um), 0)?, fs::join(&tdp, &tname).into());
+                                        created = true;
+                                        let node = td.create(&tname, S_IFREG | (mode & 0o7777 & !um), 0)?;
+                                        if fs::inotify::has_watches() {
+                                            fs::inotify::notify_inode(&td, fs::inotify::IN_CREATE, 0, &tname);
+                                        }
+                                        break (node, fs::join(&tdp, &tname).into());
                                     }
                                     Err(e) => return Err(e),
                                 }
@@ -213,7 +232,12 @@ pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<Fil
             Err(ENOENT) => {
                 check_dir_write(&dir)?;
                 let um = task::current().umask();
-                (dir.create(&name, S_IFREG | (mode & 0o7777 & !um), 0)?, fs::join(&dpath, &name).into())
+                created = true;
+                let node = dir.create(&name, S_IFREG | (mode & 0o7777 & !um), 0)?;
+                if fs::inotify::has_watches() {
+                    fs::inotify::notify_inode(&dir, fs::inotify::IN_CREATE, 0, &name);
+                }
+                (node, fs::join(&dpath, &name).into())
             }
             Err(e) => return Err(e),
         }
@@ -226,11 +250,10 @@ pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<Fil
     let acc = flags & O_ACCMODE;
     if m == S_IFDIR && (acc != O_RDONLY || flags & O_CREAT != 0) && flags & O_PATH == 0 { return Err(EISDIR) }
     if flags & O_PATH != 0 { return File::new(inode, flags, canon) }
-    // permission check (root bypasses all, lock-free euid check)
-    if current().proc.euid() != 0 {
-        let creds = current().proc.creds();
+    // permission check (host root bypasses all; POSIX: mode on O_CREAT applies only to future opens)
+    if !created && current().proc.keuid() != 0 {
         let st = inode.stat();
-        let bits = if st.uid == creds.euid { st.mode >> 6 } else if st.gid == creds.egid { st.mode >> 3 } else { st.mode } & 7;
+        let bits = current().proc.perm_bits(st.uid, st.gid, st.mode, false);
         if (acc != O_WRONLY && bits & 4 == 0) || (acc != O_RDONLY && bits & 2 == 0) { return Err(EACCES) }
     }
     if m == S_IFREG {
@@ -250,7 +273,7 @@ pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<Fil
     // acquiring a controlling terminal (never via /dev/console, like Linux)
     if is_chr && rdev == ((4 << 8) | 64) && flags & O_NOCTTY == 0 {
         let cur = current();
-        let leader = { let pi = cur.proc.inner.lock(); pi.sid == cur.proc.pid && !pi.ctty };
+        let leader = { let pi = cur.proc.inner.lock(); pi.sid == cur.proc.pid && pi.ctty.is_none() };
         if leader { let _ = f.inode.ioctl(&f, 0x540E, 0); }
     }
     Ok(f)
@@ -494,7 +517,13 @@ pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> R {
 struct KStat { dev: u64, ino: u64, nlink: u64, mode: u32, uid: u32, gid: u32, _pad0: u32, rdev: u64, size: i64, blksize: i64, blocks: i64, atime: i64, atime_ns: i64, mtime: i64, mtime_ns: i64, ctime: i64, ctime_ns: i64, _unused: [i64; 3] }
 
 fn put_stat(addr: u64, s: &Stat) -> KResult<()> {
-    let k = KStat { dev: s.dev, ino: s.ino, nlink: s.nlink as u64, mode: s.mode, uid: s.uid, gid: s.gid, _pad0: 0, rdev: s.rdev, size: s.size as i64,
+    let (uid, gid) = if current().proc.in_init_userns() {
+        (s.uid, s.gid)
+    } else {
+        let uns = current().proc.user_ns();
+        (uns.from_kuid(s.uid), uns.from_kgid(s.gid))
+    };
+    let k = KStat { dev: s.dev, ino: s.ino, nlink: s.nlink as u64, mode: s.mode, uid, gid, _pad0: 0, rdev: s.rdev, size: s.size as i64,
         blksize: s.blksize as i64, blocks: s.blocks as i64, atime: s.atime.0, atime_ns: s.atime.1, mtime: s.mtime.0, mtime_ns: s.mtime.1,
         ctime: s.ctime.0, ctime_ns: s.ctime.1, _unused: [0; 3] };
     uaccess::write(addr, &k)
@@ -517,7 +546,7 @@ pub fn sys_fstatat(dirfd: i32, path: u64, buf: u64, flags: u32) -> R {
     Ok(0)
 }
 
-pub fn sys_statx(dirfd: i32, path: u64, flags: u32, _mask: u32, buf: u64) -> R {
+pub fn sys_statx(dirfd: i32, path: u64, flags: u32, mask: u32, buf: u64) -> R {
     if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | 0x800 | 0x6000) != 0 { return Err(EINVAL) }
     let mut storage = core::mem::MaybeUninit::<[u8; 256]>::uninit();
     let p = uaccess::read_cstr_into(path, 4096, &mut storage)?;
@@ -532,11 +561,19 @@ pub fn sys_statx(dirfd: i32, path: u64, flags: u32, _mask: u32, buf: u64) -> R {
     let mut b = [0u8; 256];
     let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_ne_bytes());
     let w64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_ne_bytes());
-    w32(&mut b, 0, 0x7ff); // STATX_BASIC_STATS
+    // Report STATX_MNT_ID_UNIQUE (0x4000) if requested, else STATX_MNT_ID (0x1000).
+    let mnt_flag = if mask & 0x4000 != 0 { 0x4000 } else { 0x1000 };
+    w32(&mut b, 0, 0x7ff | mnt_flag); // STATX_BASIC_STATS | STATX_MNT_ID[_UNIQUE]
     w32(&mut b, 4, s.blksize);
+    let (uid, gid) = if current().proc.in_init_userns() {
+        (s.uid, s.gid)
+    } else {
+        let uns = current().proc.user_ns();
+        (uns.from_kuid(s.uid), uns.from_kgid(s.gid))
+    };
     w32(&mut b, 16, s.nlink);
-    w32(&mut b, 20, s.uid);
-    w32(&mut b, 24, s.gid);
+    w32(&mut b, 20, uid);
+    w32(&mut b, 24, gid);
     b[28..30].copy_from_slice(&(s.mode as u16).to_ne_bytes());
     w64(&mut b, 32, s.ino);
     w64(&mut b, 40, s.size);
@@ -548,14 +585,20 @@ pub fn sys_statx(dirfd: i32, path: u64, flags: u32, _mask: u32, buf: u64) -> R {
     w32(&mut b, 132, (s.rdev & 0xff) as u32);
     w32(&mut b, 136, (s.dev >> 8) as u32);
     w32(&mut b, 140, (s.dev & 0xff) as u32);
+    w64(&mut b, 144, s.dev.max(1)); // stx_mnt_id
     uaccess::copy_to_user(buf, &b)?;
     Ok(0)
 }
 
 fn statfs_for(i: &Arc<dyn Inode>, buf: u64) -> R {
-    let (total, free) = crate::mm::frame::stats();
     let magic = i.fs_magic();
-    let v: [u64; 15] = [magic, 4096, total as u64, free as u64, free as u64, 1 << 20, 1 << 19, 0, 255, 4096, 0x20, 0, 0, 0, 0];
+    let v: [u64; 15] = match i.fs_stats() {
+        Some(s) => [magic, s.bsize, s.blocks, s.bfree, s.bfree, s.files, s.ffree, 0, 255, s.bsize, 0x20 | s.read_only as u64, 0, 0, 0, 0],
+        None => {
+            let (total, free) = crate::mm::frame::stats();
+            [magic, 4096, total as u64, free as u64, free as u64, 1 << 20, 1 << 19, 0, 255, 4096, 0x20, 0, 0, 0, 0]
+        }
+    };
     uaccess::write(buf, &v)?;
     Ok(0)
 }
@@ -608,12 +651,29 @@ pub fn sys_getdents(fd: i32, buf: u64, len: usize, is64: bool) -> R {
 }
 
 pub fn sys_getcwd(buf: u64, size: usize) -> R {
-    let (cwd, p) = current().cwd();
+    let cur = current();
+    let (cwd, p, root_path, chrooted) = {
+        let fsc = cur.fs.lock().clone();
+        let g = fsc.lock();
+        (g.cwd.clone(), g.cwd_path.clone(), g.root_path.clone(), g.chrooted.load(Ordering::Acquire))
+    };
     if cwd.stat().nlink == 0 { return Err(ENOENT) }
-    if p.len() + 1 > size { return Err(ERANGE) }
-    uaccess::copy_to_user(buf, &p)?;
-    uaccess::copy_to_user(buf + p.len() as u64, &[0])?;
-    Ok(p.len() as i64 + 1)
+    let out: Vec<u8> = if !chrooted || root_path == b"/" {
+        p
+    } else if p == root_path {
+        b"/".to_vec()
+    } else if p.starts_with(&root_path) && p.get(root_path.len()) == Some(&b'/') {
+        p[root_path.len()..].to_vec()
+    } else if p == b"/" {
+        // After chdir("/") inside chroot, cwd_path was stored as "/" relative to chroot
+        p
+    } else {
+        return Err(ENOENT);
+    };
+    if out.len() + 1 > size { return Err(ERANGE) }
+    uaccess::copy_to_user(buf, &out)?;
+    uaccess::copy_to_user(buf + out.len() as u64, &[0])?;
+    Ok(out.len() as i64 + 1)
 }
 
 fn set_cwd(i: Arc<dyn Inode>, p: Vec<u8>) -> R {
@@ -625,15 +685,44 @@ fn set_cwd(i: Arc<dyn Inode>, p: Vec<u8>) -> R {
 }
 pub fn sys_chdir(path: u64) -> R { let p = path_arg(path)?; let (i, c) = fs::resolve(None, &p, true)?; set_cwd(i, c) }
 pub fn sys_fchdir(fd: i32) -> R { let f = file(fd)?; set_cwd(f.inode.clone(), f.path.to_vec()) }
-pub fn sys_chroot(path: u64) -> R { let p = path_arg(path)?; let (i, _) = fs::resolve(None, &p, true)?; if !i.is_dir() { return Err(ENOTDIR) } Ok(0) }
+pub fn sys_chroot(path: u64) -> R {
+    let cur = current();
+    let uns = cur.proc.user_ns();
+    if !crate::ns::ns_capable(&uns, cur.proc.keuid(), cur.proc.cap_eff(), &uns, crate::ns::CAP_SYS_CHROOT) {
+        return Err(EPERM);
+    }
+    let p = path_arg(path)?;
+    let (i, canon) = fs::resolve(None, &p, true)?;
+    if !i.is_dir() { return Err(ENOTDIR) }
+    let is_chrooted = Arc::as_ptr(&i) as *const u8 != Arc::as_ptr(&fs::root()) as *const u8;
+    let fsc = cur.fs.lock().clone();
+    {
+        let mut g = fsc.lock();
+        let full_root = if g.chrooted.load(Ordering::Acquire) && g.root_path != b"/" {
+            if canon == b"/" { g.root_path.clone() } else { fs::join(&g.root_path, canon.strip_prefix(b"/").unwrap_or(&canon)) }
+        } else {
+            canon
+        };
+        g.root = i;
+        g.root_path = full_root;
+        g.chrooted.store(is_chrooted, Ordering::Release);
+    }
+    if is_chrooted {
+        cur.custom_vfs.store(true, Ordering::Release);
+    }
+    Ok(0)
+}
 
 pub fn sys_mkdirat(dirfd: i32, path: u64, mode: u32) -> R {
     let p = path_arg(path)?;
     let (d, _, name) = fs::resolve_parent(start_at(dirfd, &p)?, &p)?;
-    if name == b"." || name == b".." { return Err(EEXIST) }
+    if name.is_empty() || name == b"." || name == b".." { return Err(EEXIST) }
     check_dir_write(&d)?;
     let um = current().umask();
     d.create(&name, S_IFDIR | (mode & 0o7777 & !um), 0)?;
+    if fs::inotify::has_watches() {
+        fs::inotify::notify_inode(&d, fs::inotify::IN_CREATE | fs::inotify::IN_ISDIR, 0, &name);
+    }
     Ok(0)
 }
 
@@ -645,6 +734,10 @@ pub fn sys_mknodat(dirfd: i32, path: u64, mode: u32, dev: u64) -> R {
     check_dir_write(&d)?;
     let um = current().umask();
     d.create(&name, typ | (mode & 0o7777 & !um), dev)?;
+    if fs::inotify::has_watches() {
+        let isdir = if typ == S_IFDIR { fs::inotify::IN_ISDIR } else { 0 };
+        fs::inotify::notify_inode(&d, fs::inotify::IN_CREATE | isdir, 0, &name);
+    }
     Ok(0)
 }
 
@@ -670,6 +763,10 @@ pub fn sys_unlinkat(dirfd: i32, path: u64, flags: u32) -> R {
         }
     }
     d.unlink(&name, flags & AT_REMOVEDIR != 0)?;
+    if fs::inotify::has_watches() {
+        let isdir = if flags & AT_REMOVEDIR != 0 { fs::inotify::IN_ISDIR } else { 0 };
+        fs::inotify::notify_inode(&d, fs::inotify::IN_DELETE | isdir, 0, &name);
+    }
     Ok(0)
 }
 
@@ -686,6 +783,11 @@ pub fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> R {
     }
     if flags & 1 != 0 && ndir.lookup(&nname).is_ok() { return Err(EEXIST) }
     odir.rename(&oname, &ndir, &nname)?;
+    if fs::inotify::has_watches() {
+        let cookie = fs::inotify::next_cookie();
+        fs::inotify::notify_inode(&odir, fs::inotify::IN_MOVED_FROM, cookie, &oname);
+        fs::inotify::notify_inode(&ndir, fs::inotify::IN_MOVED_TO, cookie, &nname);
+    }
     Ok(0)
 }
 
@@ -764,13 +866,14 @@ pub fn sys_faccessat(dirfd: i32, path: u64, mode: u32, flags: u32) -> R {
     let (i, _) = lookup_at(dirfd, &p, flags & (AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))?;
     if mode == 0 { return Ok(0) }
     let st = i.stat();
+    let use_real = (flags & 0x200) == 0; // AT_EACCESS = 0x200
     let c = current().proc.creds();
-    let uid = if flags & 0x200 != 0 { c.euid } else { c.uid };
+    let uid = if use_real { c.uid } else { c.euid };
     if uid == 0 {
         if mode & 1 != 0 && st.mode & 0o111 == 0 && st.mode & S_IFMT != S_IFDIR { return Err(EACCES) }
         return Ok(0);
     }
-    let bits = if st.uid == uid { st.mode >> 6 } else if st.gid == c.gid { st.mode >> 3 } else { st.mode } & 7;
+    let bits = current().proc.perm_bits(st.uid, st.gid, st.mode, use_real);
     if mode & bits != mode { return Err(EACCES) }
     Ok(0)
 }
@@ -892,22 +995,57 @@ pub fn sys_memfd_create(name: u64, flags: u32) -> R {
 static DEVTMPFS: crate::sync::Once<Arc<dyn Inode>> = crate::sync::Once::new();
 pub fn set_devtmpfs(d: Arc<dyn Inode>) { DEVTMPFS.set(d); }
 
-pub fn sys_mount(src: u64, target: u64, fstype: u64, _flags: u64, _data: u64) -> R {
+pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> R {
+    let cur = current();
+    let mnt_ns = cur.ns().mnt_ns.clone();
+    let uns = cur.proc.user_ns();
+    if !crate::ns::ns_capable(&uns, cur.proc.keuid(), cur.proc.cap_eff(), &mnt_ns.user_ns, crate::ns::CAP_SYS_ADMIN) {
+        return Err(EPERM);
+    }
     let t = path_arg(target)?;
+    // MS_BIND (0x1000): bind-mount an existing file/directory onto target
+    if flags & 0x1000 != 0 {
+        let source = path_arg(src)?;
+        let (inode, _) = fs::resolve(None, &source, true)?;
+        fs::mount(&t, inode, "bind", &source)?;
+        return Ok(0);
+    }
+    // Propagation flags (MS_SHARED/PRIVATE/SLAVE/UNBINDABLE/REMOUNT) without fstype
     let typ = if fstype != 0 { read_cstr(fstype, 64)? } else { Vec::new() };
     let source = if src != 0 { read_cstr(src, 4096)? } else { b"none".to_vec() };
     let (root, name): (Arc<dyn Inode>, &'static str) = match &typ[..] {
-        b"proc" => (fs::proc::new_root(), "proc"),
+        b"proc" => (fs::proc::new_root_for(cur.proc.pid_ns.clone()), "proc"),
         b"tmpfs" | b"ramfs" => (tmpfs::TmpDir::new_root_mode(0o1777), "tmpfs"),
         b"devtmpfs" => (DEVTMPFS.get().clone(), "devtmpfs"),
         b"sysfs" => (crate::sysfs::root(), "sysfs"),
         b"devpts" => (tmpfs::TmpDir::new_root(), "devpts"),
+        b"ext4" => {
+            let dev = crate::blk::lookup_by_path(&source)?;
+            (fs::ext4::mount(dev)?, "ext4")
+        }
+        b"vfat" | b"fat32" => {
+            let dev = crate::blk::lookup_by_path(&source)?;
+            (fs::fat32::mount(dev)?, "vfat")
+        }
         b"cgroup2" | b"cgroup" | b"mqueue" | b"debugfs" | b"securityfs" | b"pstore" | b"bpf" | b"tracefs" | b"configfs" | b"fusectl" | b"hugetlbfs" =>
             (tmpfs::TmpDir::new_root(), "tmpfs"),
-        b"" => return Ok(0), // remount / bind: accept
+        b"" => return Ok(0), // remount / propagation change: accept
         _ => return Err(ENODEV),
     };
     fs::mount(&t, root, name, &source)?;
     Ok(0)
 }
-pub fn sys_umount(target: u64, _flags: u32) -> R { let t = path_arg(target)?; fs::umount(&t)?; Ok(0) }
+pub fn sys_umount(target: u64, _flags: u32) -> R {
+    let cur = current();
+    let mnt_ns = cur.ns().mnt_ns.clone();
+    let uns = cur.proc.user_ns();
+    if !crate::ns::ns_capable(&uns, cur.proc.keuid(), cur.proc.cap_eff(), &mnt_ns.user_ns, crate::ns::CAP_SYS_ADMIN) {
+        return Err(EPERM);
+    }
+    let t = path_arg(target)?;
+    if mnt_ns.is_init {
+        crate::fs::ext4::sync_all(true);
+    }
+    fs::umount(&t)?;
+    Ok(0)
+}

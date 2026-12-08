@@ -8,6 +8,8 @@ pub mod params;
 pub mod pcm;
 pub mod ctl;
 pub mod virtio_snd;
+pub mod hda;
+pub mod usb_audio;
 
 use alloc::format;
 use alloc::string::String;
@@ -97,6 +99,8 @@ fn open(rdev: u64) -> KResult<Arc<dyn Inode>> {
 /// Probe sound hardware. Called once at boot after PCI and /dev are up.
 pub fn init() {
     virtio_snd::probe();
+    hda::probe();
+    usb_audio::probe();
 }
 
 /// Make a card visible: /dev/snd nodes and /proc/asound entries.
@@ -109,7 +113,7 @@ pub fn register_card(card: Card) {
     };
     if first { crate::fs::dev::register_chrdev(MAJOR, "alsa", open); }
     let n = card.number as u64;
-    let mk = |name: String, minor: u64| { let _ = crate::fs::dev::mknod(name.as_bytes(), S_IFCHR | 0o600, crate::fs::dev::mkdev(MAJOR, minor)); };
+    let mk = |name: String, minor: u64| { let _ = crate::fs::dev::mknod(name.as_bytes(), S_IFCHR | 0o666, crate::fs::dev::mkdev(MAJOR, minor)); };
     mk(format!("snd/controlC{}", n), n * 32 + MINOR_CONTROL);
     for p in &card.pcms {
         // static minors give each direction 8 devices; more would collide

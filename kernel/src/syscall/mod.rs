@@ -26,25 +26,68 @@ fn trace_exit(nr: u64, r: &R) {
 
 #[cold]
 #[inline(never)]
-fn syscall_handler_strace(f: &mut TrapFrame) {
+fn syscall_handler_traced(f: &mut TrapFrame, sw: u8) {
     crate::arch::cpu::irq_enable();
-    let nr = f.rax;
+    let kstrace = sw & task::SW_KSTRACE != 0;
+    let ptrace_sys = sw & task::SW_PTRACE_SYSCALL != 0;
     let a = [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9];
-    trace_enter(nr, &a);
-    let r = dispatch(f, nr);
-    trace_exit(nr, &r);
-    match r {
-        Ok(v) => f.rax = v as u64,
-        Err(e) => f.rax = (-(e.0 as i64)) as u64,
+    if kstrace {
+        trace_enter(f.err, &a);
     }
+    let run_syscall = if ptrace_sys {
+        task::ptrace::on_syscall_enter(f)
+    } else {
+        true
+    };
+    let nr = f.err;
+    if run_syscall {
+        let cur = task::current();
+        if cur.seccomp_mode.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+            let ptr = cur.seccomp_head.load(core::sync::atomic::Ordering::Acquire);
+            let allowed = !ptr.is_null() && nr < 512 && unsafe {
+                ((*ptr).allow_bitmap[(nr >> 6) as usize] >> (nr & 63)) & 1 != 0
+            };
+            if !allowed {
+                crate::arch::cpu::irq_disable();
+                if !crate::seccomp::check_syscall_slow(f, ptr) {
+                    return;
+                }
+                crate::arch::cpu::irq_enable();
+            }
+        }
+        let r = dispatch(f, nr);
+        if kstrace {
+            trace_exit(nr, &r);
+        }
+        match r {
+            Ok(v) => f.rax = v as u64,
+            Err(e) => f.rax = (-(e.0 as i64)) as u64,
+        }
+    }
+    task::ptrace::on_syscall_exit(f);
     task::exit_to_user(f);
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn syscall_handler(f: &mut TrapFrame) {
-    if STRACE.load(core::sync::atomic::Ordering::Relaxed) {
-        syscall_handler_strace(f);
-        return;
+    let cur = task::current();
+    let sw = cur.syscall_work.load(core::sync::atomic::Ordering::Relaxed);
+    if sw != 0 {
+        if sw & (task::SW_PTRACE_SYSCALL | task::SW_PTRACE_SINGLESTEP | task::SW_KSTRACE) != 0 {
+            syscall_handler_traced(f, sw);
+            return;
+        }
+        // Seccomp-only fast path (no ptrace / kstrace): O(1) lock-free allow bitmap.
+        let nr = f.rax;
+        let ptr = cur.seccomp_head.load(core::sync::atomic::Ordering::Acquire);
+        let allowed = !ptr.is_null() && nr < 512 && unsafe {
+            ((*ptr).allow_bitmap[(nr >> 6) as usize] >> (nr & 63)) & 1 != 0
+        };
+        if allowed {
+            crate::prof::add(crate::prof::P::SeccompFast, 1);
+        } else if !crate::seccomp::check_syscall_slow(f, ptr) {
+            return;
+        }
     }
     let nr = f.rax;
     // Fast inline lane for the hottest syscalls so `syscall_handler` needs
@@ -66,8 +109,8 @@ extern "C" fn syscall_handler(f: &mut TrapFrame) {
     // Pure atomic/register syscalls: skip sti+cli (~40 cycles on Raptor Lake).
     let fast: Option<i64> = match nr {
         110 => Some(task::current().proc.ppid() as i64),
-        39 => Some(task::current().pid() as i64),
-        186 => Some(task::current().tid as i64),
+        39 => Some(task::current().proc.vpid as i64),
+        186 => Some(task::current().vtid as i64),
         107 => Some(task::current().proc.euid() as i64),
         _ => None,
     };
@@ -111,7 +154,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         17 => sys_pread(i(f.rdi), f.rsi, f.rdx as usize, f.r10 as i64),
         18 => sys_pwrite(i(f.rdi), f.rsi, f.rdx as usize, f.r10 as i64),
         19 => sys_readv(i(f.rdi), f.rsi, f.rdx as usize, None),
-        20 => sys_writev(i(f.rdi), f.rsi, f.rdx as usize, None),
+        20 => sys_writev(i(f.rdi), f.rsi, f.rdx as usize, None, 0),
         21 => sys_faccessat(crate::fs::AT_FDCWD, f.rdi, f.rsi as u32, 0),
         22 => sys_pipe2(f.rdi, 0),
         23 => sys_select(i(f.rdi), f.rsi, f.rdx, f.r10, f.r8),
@@ -127,20 +170,24 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         36 => sys_getitimer(i(f.rdi), f.rsi),
         37 => sys_alarm(f.rdi as u32),
         38 => sys_setitimer(i(f.rdi), f.rsi, f.rdx),
-        39 => Ok(task::current().pid() as i64),
+        39 => Ok(task::current().proc.vpid as i64),
         40 => sys_sendfile(i(f.rdi), i(f.rsi), f.rdx, f.r10 as usize),
         41..=55 | 288 | 299 | 307 => crate::net::dispatch(nr, args(f)),
         56 => sys_clone(f, f.rdi, f.rsi, f.rdx, f.r10, f.r8),
         57 => sys_clone(f, 17, 0, 0, 0, 0),
         58 => sys_clone(f, 0x4000 | 0x100 | 17, 0, 0, 0, 0),
         59 => sys_execve(f, crate::fs::AT_FDCWD, f.rdi, f.rsi, f.rdx, 0),
-        60 => crate::task::process::exit_thread(((f.rdi & 0xff) << 8) as i32),
+        60 => crate::task::process::exit_thread_with_frame(((f.rdi & 0xff) << 8) as i32, Some(f)),
         61 => sys_wait4(i(f.rdi), f.rsi, f.rdx as u32, f.r10),
         62 => crate::task::signal::kill(i(f.rdi), f.rsi as u32).map(|_| 0),
         63 => sys_uname(f.rdi),
         72 => sys_fcntl(i(f.rdi), f.rsi as u32, f.rdx),
         73 => sys_flock(i(f.rdi), f.rsi as u32),
-        74 | 75 => { task::current().fdt().lock().get(i(f.rdi))?; Ok(0) }
+        74 | 75 => {
+            let file = task::current().fdt().lock().get(i(f.rdi))?;
+            file.inode.sync()?;
+            Ok(0)
+        }
         76 => sys_truncate(f.rdi, f.rsi as i64),
         77 => sys_ftruncate(i(f.rdi), f.rsi as i64),
         78 => sys_getdents(i(f.rdi), f.rsi, f.rdx as usize, false),
@@ -166,15 +213,16 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         98 => sys_getrusage(i(f.rdi), f.rsi),
         99 => sys_sysinfo(f.rdi),
         100 => sys_times(f.rdi),
-        102 => Ok(task::current().proc.creds().uid as i64),
-        104 => Ok(task::current().proc.creds().gid as i64),
+        101 => task::ptrace::sys_ptrace(f.rdi, i(f.rsi), f.rdx, f.r10),
+        102 => Ok(task::current().proc.user_ns().from_kuid(task::current().proc.creds().uid) as i64),
+        104 => Ok(task::current().proc.user_ns().from_kgid(task::current().proc.creds().gid) as i64),
         105 => sys_setresuid(f.rdi as u32, f.rdi as u32, f.rdi as u32),
         106 => sys_setresgid(f.rdi as u32, f.rdi as u32, f.rdi as u32),
         107 => Ok(task::current().proc.euid() as i64),
-        108 => Ok(task::current().proc.creds().egid as i64),
+        108 => Ok(task::current().proc.user_ns().from_kgid(task::current().proc.creds().egid) as i64),
         109 => crate::task::process::setpgid(i(f.rdi), i(f.rsi)).map(|_| 0),
         110 => Ok(task::current().proc.ppid() as i64),
-        111 => Ok(task::current().proc.pgid() as i64),
+        111 => Ok(task::current().proc.pgid_in_ns(&task::current().proc.pid_ns) as i64),
         112 => crate::task::process::setsid().map(|v| v as i64),
         113 => sys_setresuid(f.rdi as u32, f.rsi as u32, u32::MAX),
         114 => sys_setresgid(f.rdi as u32, f.rsi as u32, u32::MAX),
@@ -188,7 +236,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         122 | 123 => Ok(0), // setfsuid/setfsgid
         124 => sys_getsid(i(f.rdi)),
         125 => sys_capget(f.rdi, f.rsi),
-        126 => Ok(0),
+        126 => sys_capset(f.rdi, f.rsi),
         127 => sys_rt_sigpending(f.rdi),
         128 => sys_rt_sigtimedwait(f.rdi, f.rsi, f.rdx, f.r10),
         129 => sys_rt_sigqueueinfo(i(f.rdi), f.rsi as u32, f.rdx),
@@ -203,17 +251,17 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         141 => sys_setpriority(i(f.rdi), i(f.rsi), i(f.rdx)),
         142..=148 => sys_sched_misc(nr, args(f)),
         149 | 150 | 151 | 152 => Ok(0), // mlock family
-        157 => sys_prctl(f.rdi as u32, f.rsi, f.rdx),
+        157 => sys_prctl(f.rdi as u32, f.rsi, f.rdx, f.r10, f.r8),
         158 => sys_arch_prctl(f.rdi as u32, f.rsi),
         160 => sys_prlimit(0, f.rdi as u32, f.rsi, 0),
         161 => sys_chroot(f.rdi),
-        162 => Ok(0),
+        162 => { if !crate::fs::ext4::sync_all(false) { crate::nvme::flush_all(); } Ok(0) }
         165 => sys_mount(f.rdi, f.rsi, f.rdx, f.r10, f.r8),
         166 => sys_umount(f.rdi, f.rsi as u32),
         169 => sys_reboot(f.rdi as u32, f.rsi as u32, f.rdx as u32),
         170 => sys_sethostname(f.rdi, f.rsi as usize),
         171 => sys_setdomainname(f.rdi, f.rsi as usize),
-        186 => Ok(task::current().tid as i64),
+        186 => Ok(task::current().vtid as i64),
         200 => sys_tgkill(-1, i(f.rdi), f.rsi as u32),
         201 => sys_time(f.rdi),
         202 => sys_futex(f.rdi, f.rsi as u32, f.rdx as u32, f.r10, f.r8, f.r9 as u32),
@@ -221,7 +269,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         204 => sys_sched_getaffinity(i(f.rdi), f.rsi as usize, f.rdx),
         213 => sys_epoll_create1(0),
         217 => sys_getdents(i(f.rdi), f.rsi, f.rdx as usize, true),
-        218 => { task::current().clear_child_tid.store(f.rdi, core::sync::atomic::Ordering::Relaxed); Ok(task::current().tid as i64) }
+        218 => { task::current().clear_child_tid.store(f.rdi, core::sync::atomic::Ordering::Relaxed); Ok(task::current().vtid as i64) }
         219 => Err(EINTR),
         221 => Ok(0), // fadvise64
         222..=226 => sys_timer(nr, args(f)),
@@ -229,13 +277,15 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         228 => sys_clock_gettime(i(f.rdi), f.rsi),
         229 => sys_clock_getres(i(f.rdi), f.rsi),
         230 => sys_clock_nanosleep(i(f.rdi), f.rsi as u32, f.rdx, f.r10),
-        231 => crate::task::process::exit_group(((f.rdi & 0xff) << 8) as i32),
+        231 => crate::task::process::exit_group_with_frame(((f.rdi & 0xff) << 8) as i32, Some(f)),
         232 => sys_epoll_pwait(i(f.rdi), f.rsi, i(f.rdx), i(f.r10) as i64, 0),
         233 => sys_epoll_ctl(i(f.rdi), i(f.rsi), i(f.rdx), f.r10),
         234 => sys_tgkill(i(f.rdi), i(f.rsi), f.rdx as u32),
         235 => sys_utimes(crate::fs::AT_FDCWD, f.rdi, f.rsi),
         247 => sys_waitid(f.rdi as u32, i(f.rsi), f.rdx, f.r10 as u32, f.r8),
-        253..=255 => Err(ENOSYS), // inotify: not supported, callers fall back
+        253 => crate::fs::inotify::sys_inotify_init1(0),
+        254 => crate::fs::inotify::sys_inotify_add_watch(i(f.rdi), f.rsi, f.rdx as u32),
+        255 => crate::fs::inotify::sys_inotify_rm_watch(i(f.rdi), i(f.rsi)),
         257 => sys_openat(i(f.rdi), f.rsi, f.rdx as u32, f.r10 as u32),
         258 => sys_mkdirat(i(f.rdi), f.rsi, f.rdx as u32),
         259 => sys_mknodat(i(f.rdi), f.rsi, f.rdx as u32, f.r10),
@@ -251,6 +301,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         269 => sys_faccessat(i(f.rdi), f.rsi, f.rdx as u32, 0),
         270 => sys_pselect6(i(f.rdi), f.rsi, f.rdx, f.r10, f.r8, f.r9),
         271 => sys_ppoll(f.rdi, f.rsi as u32, f.rdx, f.r10, f.r8),
+        272 => crate::task::process::unshare(f.rdi).map(|_| 0),
         273 => { task::current().robust_list.store(f.rdi, core::sync::atomic::Ordering::Relaxed); Ok(0) }
         274 => sys_get_robust_list(i(f.rdi), f.rsi, f.rdx),
         275 | 276 | 278 => Err(EINVAL), // splice/tee/vmsplice
@@ -267,25 +318,28 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         291 => sys_epoll_create1(f.rdi as u32),
         292 => sys_dup3(i(f.rdi), i(f.rsi), f.rdx as u32, false),
         293 => sys_pipe2(f.rdi, f.rsi as u32),
-        294 => Err(ENOSYS),
+        294 => crate::fs::inotify::sys_inotify_init1(f.rdi as u32),
         295 => sys_readv(i(f.rdi), f.rsi, f.rdx as usize, Some(f.r10 as i64)),
-        296 => sys_writev(i(f.rdi), f.rsi, f.rdx as usize, Some(f.r10 as i64)),
+        296 => sys_writev(i(f.rdi), f.rsi, f.rdx as usize, Some(f.r10 as i64), 0),
         297 => sys_rt_sigqueueinfo(i(f.rsi), f.rdx as u32, f.r10),
         302 => sys_prlimit(i(f.rdi), f.rsi as u32, f.rdx, f.r10),
         309 => sys_getcpu(f.rdi, f.rsi),
-        310 | 311 => Err(ENOSYS), // process_vm_readv/writev
+        310 => task::ptrace::sys_process_vm_rw(i(f.rdi), f.rsi, f.rdx, f.r10, f.r8, f.r9, false),
+        311 => task::ptrace::sys_process_vm_rw(i(f.rdi), f.rsi, f.rdx, f.r10, f.r8, f.r9, true),
         316 => sys_renameat2(i(f.rdi), f.rsi, i(f.rdx), f.r10, f.r8 as u32),
+        317 => crate::seccomp::sys_seccomp(f.rdi as u32, f.rsi as u32, f.rdx),
         318 => sys_getrandom(f.rdi, f.rsi as usize, f.rdx as u32),
         319 => sys_memfd_create(f.rdi, f.rsi as u32),
+        320 => crate::kexec::sys_kexec_file_load(i(f.rdi), i(f.rsi), f.rdx as usize, f.r10, f.r8),
         322 => sys_execve(f, i(f.rdi), f.rsi, f.rdx, f.r10, f.r8 as u32),
         324 => sys_membarrier(i(f.rdi), f.rsi as u32, i(f.rdx)),
         326 => sys_copy_file_range(i(f.rdi), f.rsi, i(f.rdx), f.r10, f.r8 as usize),
         327 => { if f.r9 & !0x3f != 0 { Err(EOPNOTSUPP) } else { let o = f.r10 as i64; sys_readv(i(f.rdi), f.rsi, f.rdx as usize, if o == -1 { None } else { Some(o) }) } }
-        328 => { if f.r9 & !0x3f != 0 { Err(EOPNOTSUPP) } else { let o = f.r10 as i64; sys_writev(i(f.rdi), f.rsi, f.rdx as usize, if o == -1 { None } else { Some(o) }) } }
+        328 => { if f.r9 & !0x3f != 0 { Err(EOPNOTSUPP) } else { let o = f.r10 as i64; sys_writev(i(f.rdi), f.rsi, f.rdx as usize, if o == -1 { None } else { Some(o) }, f.r9 as u32) } }
         332 => sys_statx(i(f.rdi), f.rsi, f.rdx as u32, f.r10 as u32, f.r8),
         334 => Err(ENOSYS), // rseq: glibc copes
         424 => sys_pidfd_send_signal(i(f.rdi), f.rsi as u32),
-        434 => Err(ENOSYS), // pidfd_open
+        434 => sys_pidfd_open(i(f.rdi), f.rsi as u32),
         435 => sys_clone3(f, f.rdi, f.rsi as usize),
         436 => sys_close_range(f.rdi as u32, f.rsi as u32, f.rdx as u32),
         439 => sys_faccessat(i(f.rdi), f.rsi, f.rdx as u32, f.r10 as u32),

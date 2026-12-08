@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use crate::sync::SpinLock;
 use super::{p2v, PAGE_SIZE};
 
-pub const MAX_ORDER: usize = 11; // up to 4 MiB blocks
+pub const MAX_ORDER: usize = 15; // up to 64 MiB contiguous blocks (needed for Blackwell GSP-RM DMA)
 
 #[repr(C)]
 pub struct PageMeta {
@@ -19,15 +19,27 @@ struct Buddy {
     meta: *mut PageMeta,
     npages: usize,
     free_pages: usize,
+    /// Contiguous RAM ranges `[start_pfn, end_pfn)` deferred from boot-time buddy
+    /// insertion so large-RAM boots (16–128 GiB) don't touch every 4 MiB block up front.
+    deferred: [(usize, usize); 128],
+    ndeferred: usize,
 }
 unsafe impl Send for Buddy {}
 
 const NONE: usize = usize::MAX;
+const CARVE_CHUNK_PAGES: usize = 16384; // 64 MiB per on-demand buddy refill
 
 #[repr(C)]
 struct Link { next: usize, prev: usize }
 
-static BUDDY: SpinLock<Buddy> = SpinLock::new(Buddy { heads: [NONE; MAX_ORDER], meta: core::ptr::null_mut(), npages: 0, free_pages: 0 });
+static BUDDY: SpinLock<Buddy> = SpinLock::new(Buddy {
+    heads: [NONE; MAX_ORDER],
+    meta: core::ptr::null_mut(),
+    npages: 0,
+    free_pages: 0,
+    deferred: [(0, 0); 128],
+    ndeferred: 0,
+});
 static mut META: *mut PageMeta = core::ptr::null_mut();
 static mut NPAGES: usize = 0;
 
@@ -51,7 +63,52 @@ impl Buddy {
         if n != NONE { link(n).prev = p }
         self.m(pfn).free = 0;
     }
-    fn alloc(&mut self, order: usize) -> Option<usize> {
+    fn defer_range(&mut self, s: usize, e: usize) {
+        if s >= e { return }
+        if self.ndeferred < self.deferred.len() {
+            self.deferred[self.ndeferred] = (s, e);
+            self.ndeferred += 1;
+            self.free_pages += e - s;
+        } else {
+            add_range_eager(self, s, e);
+        }
+    }
+    /// Carve up to `CARVE_CHUNK_PAGES` (64 MiB) from any deferred range overlapping
+    /// `[min_pfn, max_pfn)` into the live buddy free lists.
+    fn carve_in_range(&mut self, min_pfn: usize, max_pfn: usize) -> bool {
+        for i in 0..self.ndeferred {
+            let (s, e) = self.deferred[i];
+            let lo = s.max(min_pfn);
+            let hi = e.min(max_pfn);
+            if lo >= hi { continue }
+            let take_hi = hi.min(lo + CARVE_CHUNK_PAGES);
+            // Replace deferred[i] with up to two leftover pieces [s, lo) and [take_hi, e)
+            let left = (s, lo);
+            let right = (take_hi, e);
+            self.ndeferred -= 1;
+            self.deferred[i] = self.deferred[self.ndeferred];
+            if left.0 < left.1 {
+                if self.ndeferred < self.deferred.len() {
+                    self.deferred[self.ndeferred] = left;
+                    self.ndeferred += 1;
+                } else {
+                    add_range_uncounted(self, left.0, left.1);
+                }
+            }
+            if right.0 < right.1 {
+                if self.ndeferred < self.deferred.len() {
+                    self.deferred[self.ndeferred] = right;
+                    self.ndeferred += 1;
+                } else {
+                    add_range_uncounted(self, right.0, right.1);
+                }
+            }
+            add_range_uncounted(self, lo, take_hi);
+            return true;
+        }
+        false
+    }
+    fn alloc_raw(&mut self, order: usize) -> Option<usize> {
         if order >= MAX_ORDER { return None }
         let mut o = order;
         while o < MAX_ORDER && self.heads[o] == NONE { o += 1 }
@@ -65,8 +122,54 @@ impl Buddy {
         self.free_pages -= 1 << order;
         Some(pfn)
     }
-    fn free(&mut self, mut pfn: usize, mut order: usize) {
-        self.free_pages += 1 << order;
+    fn alloc(&mut self, order: usize) -> Option<usize> {
+        loop {
+            if let Some(pfn) = self.alloc_raw(order) { return Some(pfn) }
+            if !self.carve_in_range(0, usize::MAX) { return None }
+        }
+    }
+    fn alloc_in_range_raw(&mut self, order: usize, min_pfn: usize, max_pfn: usize) -> Option<usize> {
+        if order >= MAX_ORDER { return None }
+        let want = 1usize << order;
+        if min_pfn.checked_add(want).is_none_or(|e| e > max_pfn) { return None }
+        for o in order..MAX_ORDER {
+            let mut cur = self.heads[o];
+            let block_sz = 1usize << o;
+            while cur != NONE {
+                let next = link(cur).next;
+                // Choose a sub-block of size `want` inside [cur, cur + block_sz) ∩ [min_pfn, max_pfn)
+                let lo = cur.max((min_pfn + want - 1) & !(want - 1));
+                let hi = (cur + block_sz).min(max_pfn);
+                if lo + want <= hi {
+                    self.remove(cur, o);
+                    // Recursively split down to the sub-block starting at `lo`
+                    let mut b_pfn = cur;
+                    let mut b_ord = o;
+                    while b_ord > order {
+                        b_ord -= 1;
+                        let half = 1usize << b_ord;
+                        if lo >= b_pfn + half {
+                            self.push(b_pfn, b_ord);
+                            b_pfn += half;
+                        } else {
+                            self.push(b_pfn + half, b_ord);
+                        }
+                    }
+                    self.free_pages -= want;
+                    return Some(b_pfn);
+                }
+                cur = next;
+            }
+        }
+        None
+    }
+    fn alloc_in_range(&mut self, order: usize, min_pfn: usize, max_pfn: usize) -> Option<usize> {
+        loop {
+            if let Some(pfn) = self.alloc_in_range_raw(order, min_pfn, max_pfn) { return Some(pfn) }
+            if !self.carve_in_range(min_pfn, max_pfn) { return None }
+        }
+    }
+    fn free_uncounted(&mut self, mut pfn: usize, mut order: usize) {
         while order + 1 < MAX_ORDER {
             let buddy = pfn ^ (1 << order);
             if buddy >= self.npages { break }
@@ -77,6 +180,10 @@ impl Buddy {
             order += 1;
         }
         self.push(pfn, order);
+    }
+    fn free(&mut self, pfn: usize, order: usize) {
+        self.free_pages += 1 << order;
+        self.free_uncounted(pfn, order);
     }
 }
 
@@ -130,11 +237,13 @@ pub fn init(regions: &[(u64, u64)]) {
         if s >= e { continue }
         let (a, z) = ((ms >> 12) as usize, (me >> 12) as usize);
         if s < z && e > a {
-            add_range(&mut b, s, a.max(s));
+            b.defer_range(s, a.max(s));
             s = z.max(s);
         }
-        add_range(&mut b, s, e);
+        b.defer_range(s, e);
     }
+    // Seed one initial 64 MiB chunk below 4 GiB so early boot allocations hit hot lists
+    b.carve_in_range(0, LOW_LIMIT_PFN);
 }
 
 /// Register RAM pages at or above 4 GiB after `paging::init` has installed
@@ -175,16 +284,16 @@ pub fn init_high(regions: &[(u64, u64)]) {
         if s >= e { continue }
         let (a, z) = skip_high;
         if z > a && s < z && e > a {
-            add_range(&mut b, s, a.max(s));
+            b.defer_range(s, a.max(s));
             s = z.max(s);
         }
         if s < e {
-            add_range(&mut b, s, e);
+            b.defer_range(s, e);
         }
     }
 }
 
-fn add_range(b: &mut Buddy, mut s: usize, e: usize) {
+fn add_range_eager(b: &mut Buddy, mut s: usize, e: usize) {
     while s < e {
         let mut order = 0;
         while order + 1 < MAX_ORDER && s & ((1 << (order + 1)) - 1) == 0 && s + (1 << (order + 1)) <= e { order += 1 }
@@ -193,17 +302,32 @@ fn add_range(b: &mut Buddy, mut s: usize, e: usize) {
     }
 }
 
+fn add_range_uncounted(b: &mut Buddy, mut s: usize, e: usize) {
+    while s < e {
+        let mut order = 0;
+        while order + 1 < MAX_ORDER && s & ((1 << (order + 1)) - 1) == 0 && s + (1 << (order + 1)) <= e { order += 1 }
+        b.free_uncounted(s, order);
+        s += 1 << order;
+    }
+}
+
 #[inline]
 pub fn meta(pfn: usize) -> &'static PageMeta { unsafe { &*META.add(pfn) } }
 
-/// Per-CPU cache of single free pages (Linux "pcp" lists): order-0
-/// alloc/free hit only this CPU's cache-line-isolated list with zero buddy
-/// contention across cores.
-const PCP_HIGH: usize = 256;
-const PCP_BATCH: usize = 64;
-struct Pcp { n: usize, pfns: [usize; PCP_HIGH] }
+/// Per-CPU cache of free order-0 (4 KiB) and order-9 (2 MiB huge) pages:
+/// hot 4 KiB and 2 MiB THP alloc/free hit only this CPU's cache-line-isolated
+/// list with zero global buddy contention across cores.
+const PCP_HIGH: usize = 512;
+const PCP_BATCH: usize = 128;
+const PCP_HUGE_HIGH: usize = 16;
+struct Pcp {
+    n: usize,
+    pfns: [usize; PCP_HIGH],
+    nhuge: usize,
+    huge: [usize; PCP_HUGE_HIGH],
+}
 static PCPS: [crate::sync::CachePadded<SpinLock<Pcp>>; crate::arch::smp::MAX_CPUS] =
-    [const { crate::sync::CachePadded::new(SpinLock::new(Pcp { n: 0, pfns: [0; PCP_HIGH] })) }; crate::arch::smp::MAX_CPUS];
+    [const { crate::sync::CachePadded::new(SpinLock::new(Pcp { n: 0, pfns: [0; PCP_HIGH], nhuge: 0, huge: [0; PCP_HUGE_HIGH] })) }; crate::arch::smp::MAX_CPUS];
 
 #[inline(always)]
 fn my_pcp() -> &'static SpinLock<Pcp> {
@@ -230,7 +354,44 @@ pub fn alloc_pages(order: usize) -> Option<usize> {
     meta(pfn).refcount.store(1, Ordering::Relaxed);
     Some(pfn)
 }
+/// Allocate 2^order contiguous pages whose PFN range lies strictly inside
+/// `[min_pfn, max_pfn)` (used by `kexec` to stage segments below 4 GiB and
+/// disjoint from the target kernel's physical address range).
+pub fn alloc_pages_in_range(order: usize, min_pfn: usize, max_pfn: usize) -> Option<usize> {
+    let pfn = BUDDY.lock().alloc_in_range(order, min_pfn, max_pfn)?;
+    meta(pfn).refcount.store(1, Ordering::Relaxed);
+    Some(pfn)
+}
+
 pub fn alloc_page() -> Option<usize> { alloc_pages(0) }
+/// Allocate `count` physically contiguous 4 KiB pages (`1..=512`), each initialized
+/// with its own refcount == 1 so every page can be independently `get`/`put` while
+/// supporting contiguous zero-bounce DMA and merged user-copies. Unused buddy tail
+/// pages are returned immediately to the buddy allocator.
+pub fn alloc_contig_individual(count: usize) -> Option<usize> {
+    if count == 0 || count > (1 << (MAX_ORDER - 1)) { return None; }
+    if count == 1 { return alloc_page(); }
+    let order = count.next_power_of_two().trailing_zeros() as usize;
+    let base = BUDDY.lock().alloc(order)?;
+    let total = 1usize << order;
+    for i in 0..count {
+        meta(base + i).refcount.store(1, Ordering::Relaxed);
+    }
+    if count < total {
+        let mut p = base + count;
+        let end = base + total;
+        let mut b = BUDDY.lock();
+        while p < end {
+            let mut o = 0;
+            while o + 1 < MAX_ORDER && (p & ((1 << (o + 1)) - 1)) == 0 && p + (1 << (o + 1)) <= end {
+                o += 1;
+            }
+            b.free(p, o);
+            p += 1 << o;
+        }
+    }
+    Some(base)
+}
 pub fn alloc_zeroed() -> Option<usize> {
     let pfn = alloc_page()?;
     zero_page(pfn);
@@ -241,47 +402,97 @@ pub fn zero_pages(pfn: usize, n: usize) {
     // ERMS rep stosb: 64-byte full-cache-line zero-fill microcode on Raptor Lake
     unsafe { core::arch::asm!("rep stosb", inout("rdi") p2v((pfn as u64) << 12) => _, inout("rcx") n * PAGE_SIZE => _, in("al") 0u8, options(nostack)) };
 }
-/// Zero a 2 MiB huge page with non-temporal streaming stores (`movnti`) so
-/// clearing 2 MiB bypasses RFO (Read-For-Ownership) and avoids thrashing L1/L2/L3.
-#[inline]
-pub fn zero_huge_nt(pfn: usize) {
-    let start = p2v((pfn as u64) << 12);
-    let end = start + (512 * PAGE_SIZE) as u64;
+/// Zero a 2 MiB huge page with hybrid clearing (matching Linux `folio_zero_user`):
+/// the faulting 64 KiB window around `fault_off` is zeroed temporally via ERMS
+/// `rep stosb` so immediate user reads/writes hit L1/L2, while the remaining
+/// 1,984 KiB is streamed with 256-bit AVX2 `vmovntdq` (48 GB/s, zero L2 eviction).
+/// Saves and restores `ymm0` without `vzeroupper` in non-preemptive kernel context.
+#[inline(never)]
+pub fn zero_huge_hybrid(pfn: usize, fault_off: usize) {
+    const HUGE_BYTES: usize = 512 * PAGE_SIZE;
+    const HOT_WIN: usize = 64 * 1024;
+    let base = p2v((pfn as u64) << 12);
+    let hot_start = (fault_off & !(HOT_WIN - 1)).min(HUGE_BYTES - HOT_WIN) as u64;
+    let hot_end = hot_start + HOT_WIN as u64;
+    let end = base + HUGE_BYTES as u64;
+
+    #[repr(C, align(32))]
+    struct YmmSave([u8; 32]);
+    let mut saved = core::mem::MaybeUninit::<YmmSave>::uninit();
     unsafe {
         core::arch::asm!(
+            "vmovdqu [{save}], ymm0",
+            "vpxor ymm0, ymm0, ymm0",
+            // Prefix [base .. base + hot_start)
+            "cmp {p1}, {e1}",
+            "jae 3f",
+            ".p2align 5",
             "2:",
-            "movnti [{p}], {z}",
-            "movnti [{p} + 8], {z}",
-            "movnti [{p} + 16], {z}",
-            "movnti [{p} + 24], {z}",
-            "movnti [{p} + 32], {z}",
-            "movnti [{p} + 40], {z}",
-            "movnti [{p} + 48], {z}",
-            "movnti [{p} + 56], {z}",
-            "add {p}, 64",
-            "cmp {p}, {e}",
+            "vmovntdq [{p1}], ymm0",
+            "vmovntdq [{p1} + 32], ymm0",
+            "vmovntdq [{p1} + 64], ymm0",
+            "vmovntdq [{p1} + 96], ymm0",
+            "add {p1}, 128",
+            "cmp {p1}, {e1}",
             "jb 2b",
+            "3:",
+            // Suffix [base + hot_end .. end)
+            "cmp {p2}, {e2}",
+            "jae 5f",
+            ".p2align 5",
+            "4:",
+            "vmovntdq [{p2}], ymm0",
+            "vmovntdq [{p2} + 32], ymm0",
+            "vmovntdq [{p2} + 64], ymm0",
+            "vmovntdq [{p2} + 96], ymm0",
+            "add {p2}, 128",
+            "cmp {p2}, {e2}",
+            "jb 4b",
+            "5:",
             "sfence",
-            p = inout(reg) start => _,
-            e = in(reg) end,
-            z = in(reg) 0u64,
+            "vmovdqu ymm0, [{save}]",
+            save = in(reg) saved.as_mut_ptr(),
+            p1 = inout(reg) base => _,
+            e1 = in(reg) base + hot_start,
+            p2 = inout(reg) base + hot_end => _,
+            e2 = in(reg) end,
+            options(nostack)
+        );
+        // Temporal ERMS zeroing of the faulting 64 KiB window last so it stays hot in L1/L2
+        core::arch::asm!(
+            "rep stosb",
+            inout("rdi") base + hot_start => _,
+            inout("rcx") HOT_WIN => _,
+            in("al") 0u8,
             options(nostack)
         );
     }
 }
 /// A zeroed, naturally aligned 2 MiB block whose 512 pages are refcounted
-/// individually (each starts at 1), so a huge mapping can later be split or
-/// freed page by page.
-pub fn alloc_huge() -> Option<usize> {
-    let pfn = BUDDY.lock().alloc(9)?;
+/// individually (each starts at 1), keeping the 64 KiB window around `fault_off`
+/// warm in L1/L2 while streaming the rest non-temporally.
+pub fn alloc_huge_at(fault_off: usize) -> Option<usize> {
+    let pfn = {
+        let mut p = my_pcp().lock();
+        if p.nhuge > 0 {
+            p.nhuge -= 1;
+            Some(p.huge[p.nhuge])
+        } else {
+            None
+        }
+    };
+    let pfn = match pfn {
+        Some(x) => x,
+        None => BUDDY.lock().alloc(9)?,
+    };
     for i in 0..512 { meta(pfn + i).refcount.store(1, Ordering::Relaxed); }
-    zero_huge_nt(pfn);
+    zero_huge_hybrid(pfn, fault_off);
     Some(pfn)
 }
 /// Drop one reference to a 2 MiB block of 512 contiguous pages. When this
 /// caller is the sole owner (all refcounts == 1), returns the order-9 block
-/// straight to the buddy allocator in O(1), bypassing PCP and avoiding
-/// order-9 fragmentation.
+/// straight to this CPU's huge-page cache (or buddy on overflow), bypassing
+/// order-0 PCP and avoiding order-9 fragmentation.
 pub fn put_huge(pfn: usize) {
     debug_assert!(pfn + 512 <= npages(), "frame::put_huge oob pfn={:#x}", pfn);
     let mut all_one = true;
@@ -293,7 +504,17 @@ pub fn put_huge(pfn: usize) {
     }
     if all_one {
         for k in 0..512 { meta(pfn + k).refcount.store(0, Ordering::Relaxed); }
-        BUDDY.lock().free(pfn, 9);
+        let mut p = my_pcp().lock();
+        if p.nhuge == PCP_HUGE_HIGH {
+            let mut b = BUDDY.lock();
+            for _ in 0..(PCP_HUGE_HIGH / 2) {
+                p.nhuge -= 1;
+                b.free(p.huge[p.nhuge], 9);
+            }
+        }
+        let idx = p.nhuge;
+        p.huge[idx] = pfn;
+        p.nhuge += 1;
         return;
     }
     for k in 0..512 { put(pfn + k); }
@@ -420,7 +641,8 @@ pub fn stats() -> (usize, usize) {
     let mut n = 0usize;
     let mut ks = 0usize;
     for i in 0..ncpus {
-        n += PCPS[i].0.lock().n;
+        let p = PCPS[i].0.lock();
+        n += p.n + p.nhuge * 512;
         ks += KSTACK_CACHES[i].0.lock().n * 4;
     }
     let b = BUDDY.lock();

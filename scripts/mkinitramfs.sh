@@ -5,13 +5,21 @@ OUT=$(realpath -m "$1"); INIT=${2:-}
 ROOT=$(mktemp -d)
 trap 'rm -rf "$ROOT"' EXIT
 mkdir -p "$ROOT"/bin "$ROOT"/sbin "$ROOT"/usr/bin "$ROOT"/usr/sbin "$ROOT"/etc "$ROOT"/tests "$ROOT"/proc "$ROOT"/sys "$ROOT"/dev "$ROOT"/tmp "$ROOT"/root
-cp /usr/bin/busybox "$ROOT"/bin/busybox
-for a in $(/usr/bin/busybox --list-full); do [ -e "$ROOT/$a" ] || ln -s /bin/busybox "$ROOT/$a"; done
+BUSYBOX=$(command -v busybox)
+cp "$BUSYBOX" "$ROOT"/bin/busybox
+for a in $("$BUSYBOX" --list-full); do [ -e "$ROOT/$a" ] || ln -s /bin/busybox "$ROOT/$a"; done
 cp build/tests/* "$ROOT"/tests/ 2>/dev/null || true
 [ -d user/scripts ] && cp user/scripts/* "$ROOT"/tests/ 2>/dev/null || true
-# glibc runtime for dynamically linked binaries
+# glibc runtime for dynamically linked binaries (Arch: /usr/lib; Debian/Ubuntu: /lib64, /lib/x86_64-linux-gnu)
 mkdir -p "$ROOT"/usr/lib
-for l in ld-linux-x86-64.so.2 libc.so.6 libm.so.6; do cp -L /usr/lib/$l "$ROOT"/usr/lib/; done
+for l in ld-linux-x86-64.so.2 libc.so.6 libm.so.6; do
+  found=""
+  for dir in /usr/lib /lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu /lib64; do
+    if [ -e "$dir/$l" ]; then found="$dir/$l"; break; fi
+  done
+  [ -n "$found" ] || { echo "mkinitramfs: missing $l" >&2; exit 1; }
+  cp -L "$found" "$ROOT"/usr/lib/
+done
 ln -s usr/lib "$ROOT"/lib64; ln -s usr/lib "$ROOT"/lib
 # FULL=1: CPython 3 (trimmed stdlib + extension deps) and the user/py tests
 if [ -n "$FULL" ]; then
@@ -26,7 +34,8 @@ fi
 # BINS="zsh curl ...": host binaries with their shared-library closure
 add_libs() { ldd "$1" 2>/dev/null | awk '/=> \//{print $3}' | while read -r l; do [ -e "$ROOT/usr/lib/$(basename "$l")" ] || cp -L "$l" "$ROOT"/usr/lib/; done; }
 for b in $BINS; do
-  p=$(command -v "$b"); cp -L "$p" "$ROOT"/usr/bin/; add_libs "$p"
+  # replace busybox's applet link (an absolute symlink: copying through it would write the host's busybox)
+  p=$(command -v "$b"); rm -f "$ROOT/usr/bin/$b" "$ROOT/bin/$b"; cp -L "$p" "$ROOT"/usr/bin/; add_libs "$p"
   case $b in
     zsh) V=$(ls /usr/lib/zsh); mkdir -p "$ROOT"/usr/lib/zsh; cp -a /usr/lib/zsh/$V "$ROOT"/usr/lib/zsh/
          for so in /usr/lib/zsh/$V/zsh/*.so /usr/lib/zsh/$V/zsh/*/*.so; do add_libs "$so"; done

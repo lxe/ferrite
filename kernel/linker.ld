@@ -28,6 +28,18 @@ SECTIONS {
     *(.data.boot)
     *(.data .data.*)
     *(.got .got.*)
+    . = ALIGN(8);
+    __llvm_prf_data_start = .;
+    KEEP(*(__llvm_prf_data))
+    __llvm_prf_data_end = .;
+    . = ALIGN(8);
+    __llvm_prf_cnts_start = .;
+    KEEP(*(__llvm_prf_cnts))
+    __llvm_prf_cnts_end = .;
+    . = ALIGN(8);
+    __llvm_prf_names_start = .;
+    KEEP(*(__llvm_prf_names))
+    __llvm_prf_names_end = .;
   } :data
   . = ALIGN(4096);
   .noinit (NOLOAD) : AT(ADDR(.noinit) - KVMA) { *(.noinit) } :data

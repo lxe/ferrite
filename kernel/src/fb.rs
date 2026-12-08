@@ -129,7 +129,7 @@ impl Inode for FbState {
     fn seekable(&self) -> bool { true }
     fn mmio_page(&self, idx: u64) -> Option<(u64, bool)> {
         let off = idx.checked_mul(4096)?;
-        if (off as usize) < self.size {
+        if (off as usize) < self.size && !DETACHED.load(Ordering::Acquire) {
             // Graphical compositor mmap'ing /dev/fb0 -> pause text fbcon cleanly.
             FBCON_ACTIVE.store(false, Ordering::Release);
             Some((self.phys + off, true)) // PAT write-combining
@@ -138,6 +138,7 @@ impl Inode for FbState {
         }
     }
     fn read_at(&self, off: u64, buf: &mut IoBuf, _file: Option<&File>) -> KResult<usize> {
+        if DETACHED.load(Ordering::Acquire) { return Err(ENXIO) }
         let off = off as usize;
         if off >= self.size { return Ok(0) }
         let n = buf.len().min(self.size - off);
@@ -146,6 +147,7 @@ impl Inode for FbState {
         Ok(n)
     }
     fn write_at(&self, off: u64, src: &IoSrc, _file: Option<&File>) -> KResult<usize> {
+        if DETACHED.load(Ordering::Acquire) { return Err(ENXIO) }
         let off = off as usize;
         if off >= self.size { return Ok(0) }
         let n = src.len().min(self.size - off);
@@ -212,15 +214,53 @@ impl Inode for FbState {
     fn as_any(&self) -> &dyn Any { self }
 }
 
+/// The firmware framebuffer for a DRM driver to present into:
+/// (kernel virtual address, width, height, stride in bytes), XRGB8888.
+pub fn scanout() -> Option<(u64, u32, u32, u32)> {
+    if DETACHED.load(Ordering::Acquire) { return None }
+    FB.try_get().map(|f| (f.va, f.width, f.height, f.stride_bytes))
+}
+
+/// A GPU driver is about to take over the device under the firmware
+/// framebuffer (on NVIDIA, GSP-RM reprograms BAR1), so the memory stops being
+/// a screen and writes to it could land in the driver's memory: drop fbcon for
+/// good (console text, KD_TEXT and the panic banner all go through it), and
+/// refuse /dev/fb0 maps and DRM presents from here on.
+pub fn detach() {
+    FBCON_ACTIVE.store(false, Ordering::Release);
+    *FBCON.lock() = None;
+    // Clear UEFI GOP framebuffer to clean dark background before handing BAR1
+    // back to GSP-RM so stale boot text doesn't linger during modeset transition.
+    if !DETACHED.swap(true, Ordering::AcqRel) {
+        if let Some(f) = FB.try_get() {
+            let base = f.va as *mut u32;
+            let stride_px = (f.stride_bytes as usize) / 4;
+            for y in 0..f.height as usize {
+                let row = unsafe { core::slice::from_raw_parts_mut(base.add(y * stride_px), f.width as usize) };
+                row.fill(FBC_BG);
+            }
+        }
+    }
+}
+
+/// /sys/class/graphics/fb0/virtual_size ("W,H"), as on Linux.
+pub fn sysfs() {
+    if let Some(f) = FB.try_get() {
+        let d = crate::sysfs::mkdirs("class/graphics/fb0");
+        crate::sysfs::put_file(&d, b"virtual_size", alloc::format!("{},{}\n", f.width, f.height).as_bytes());
+    }
+}
+
 // ---- Full VT102 / `TERM=linux` framebuffer console (`fbcon`) ----
-const FBC_BG: u32 = 0x0011_111b; // Catppuccin Mocha Crust
-const FBC_FG: u32 = 0x00cd_d6f4; // Catppuccin Mocha Text
+// Matched to Ferrite's Sway/foot palette (#08050e background, #e5e0ef text, #f59fff accent)
+const FBC_BG: u32 = 0x0008_050e;
+const FBC_FG: u32 = 0x00e5_e0ef;
 
 const PALETTE16: [u32; 16] = [
-    0x0045_475a, 0x00f3_8ba8, 0x00a6_e3a1, 0x00f9_e2af,
-    0x0089_b4fa, 0x00f5_c2e7, 0x0094_e2d5, 0x00ba_c2de,
-    0x0058_5b70, 0x00f3_8ba8, 0x00a6_e3a1, 0x00f9_e2af,
-    0x0089_b4fa, 0x00f5_c2e7, 0x0094_e2d5, 0x00cd_d6f4,
+    0x0024_1d33, 0x00ff_6b8a, 0x007e_f0a6, 0x00ff_d180,
+    0x008d_b4ff, 0x00f5_9fff, 0x007c_e7f0, 0x00d5_cee6,
+    0x005c_5273, 0x00ff_859f, 0x0099_f5bb, 0x00ff_dd9e,
+    0x00a8_c7ff, 0x00f9_bcff, 0x009e_eff5, 0x00f2_eeff,
 ];
 
 fn color256(idx: u32) -> u32 {
@@ -248,6 +288,8 @@ impl Cell {
 }
 
 static FBCON_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Set once a GPU driver takes over the device the framebuffer lives on.
+static DETACHED: AtomicBool = AtomicBool::new(false);
 static FBCON: SpinLock<Option<Box<FbCon>>> = SpinLock::new(None);
 
 struct FbCon {
@@ -768,6 +810,24 @@ pub fn fbcon_write(bytes: &[u8]) {
     }
 }
 
+/// KDGETMODE: graphics while fbcon exists but is paused.
+pub fn fbcon_graphics() -> bool { FBCON.lock().is_some() && !fbcon_active() }
+
+/// KDSETMODE on the console: KD_GRAPHICS (`text == false`) stops fbcon drawing
+/// so a client owns /dev/fb0; KD_TEXT resumes it and repaints the screen from
+/// its cell buffer. No-op when fbcon is off (no `console=tty0`/`fbcon`).
+pub fn fbcon_set_text(text: bool) {
+    let con = FBCON.lock();
+    let Some(c) = con.as_ref() else { return };
+    if text {
+        FBCON_ACTIVE.store(true, Ordering::Release);
+        c.clear_vram(FBC_BG); // the graphics client drew the margins too
+        c.redraw_rows(0, c.rows - 1);
+    } else {
+        FBCON_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
 /// Re-enable `fbcon` and unlock its spinlock during a kernel panic so panic text
 /// is always visible on bare-metal displays even if a panic occurred mid-print or in graphics mode.
 pub unsafe fn force_unlock_panic() {
@@ -813,8 +873,7 @@ fn parse_efifb(cmdline: &str) -> Option<(u64, u32, u32, u32)> {
 }
 
 pub fn init(cmdline: &str) {
-    let early = crate::console::take_early_log();
-    let prev_panic = crate::console::init_ram_ring();
+    let (early, prev_panic) = crate::console::init_ram_ring();
 
     let (id, phys, width, height, stride_bytes, force_con) = if let Some((pa, w, h, st)) = parse_efifb(cmdline) {
         ("efi-gop", pa, w, h, st, true)
@@ -847,17 +906,23 @@ pub fn init(cmdline: &str) {
     if enable_con {
         let mut con = FbCon::new(va, width, height, stride_bytes);
         let (rows, cols) = (con.rows as u16, con.cols as u16);
-        let banner = format!(
-            "\x1b[36m=== Ferrite OS (Rust x86_64) - {} {}x{} ({}x{} VT102) ===\x1b[0m\r\n",
-            id, width, height, cols, rows
-        );
+        let banner = crate::klog::format_banner(id, width, height, cols, rows);
         con.write_bytes(banner.as_bytes());
         if !prev_panic.is_empty() {
-            con.write_bytes(b"\x1b[31m=== Previous Boot Panic Log (from RAM ring) ===\x1b[0m\r\n");
+            con.write_bytes(b"\r\n  \x1b[48;2;54;16;26m\x1b[38;2;255;107;138m PREV PANIC \x1b[0m \x1b[38;2;255;107;138mRecovered from RAM log ring:\x1b[0m\r\n");
             con.write_bytes(&prev_panic);
-            con.write_bytes(b"\r\n\x1b[31m=== End Previous Boot Log ===\x1b[0m\r\n");
+            con.write_bytes(b"\r\n  \x1b[38;2;114;104;138m------------------------------------------------------------\x1b[0m\r\n");
         }
-        con.write_bytes(&early);
+        // Replay early boot lines through structured klog formatter (filters noisy ram/pci dumps unless verbose)
+        if let Ok(early_str) = core::str::from_utf8(&early) {
+            for line in early_str.split('\n') {
+                let l = line.trim_end_matches('\r');
+                if l.is_empty() { continue }
+                if let Some(styled) = crate::klog::render_fbcon_line(l) {
+                    con.write_bytes(styled.as_bytes());
+                }
+            }
+        }
         *FBCON.lock() = Some(con);
         FBCON_ACTIVE.store(true, Ordering::Release);
         crate::tty::set_console_winsize(rows, cols);

@@ -6,7 +6,9 @@
 //!   \EFI\ferrite\initramfs.cpio.zst  zstd initramfs, decompressed here
 //!   \EFI\ferrite\initramfs.cpio  plain initramfs, used when there is no .zst
 //!                                (optional: no module if neither exists)
-//!   \EFI\ferrite\cmdline.txt     kernel command line (optional: empty)
+//!   \EFI\ferrite\cmdline.txt     kernel command line (optional: empty), unless
+//!                                the boot manager passed options (a systemd-boot
+//!                                entry's `options` line), which win
 //!
 //! Then it loads the kernel's PT_LOAD segments at their physical addresses,
 //! puts the uncompressed initramfs below 4 GiB if it fits (above otherwise),
@@ -91,15 +93,30 @@ fn main() -> Status {
     }
 }
 
+/// The options the boot manager passed in LoadedImage, if they are printable
+/// text. Firmware boot entries can carry binary data there, which is ignored.
+fn load_options() -> Option<String> {
+    let li = boot::open_protocol_exclusive::<uefi::proto::loaded_image::LoadedImage>(boot::image_handle()).ok()?;
+    let s = String::from(li.load_options_as_cstr16().ok()?);
+    let s = String::from(s.trim());
+    (!s.is_empty() && s.bytes().all(|b| (0x20..0x7f).contains(&b))).then_some(s)
+}
+
 /// All the work that needs boot services. Every Vec and protocol handle is
 /// dropped before this returns, so nothing touches the firmware allocator or
 /// CloseProtocol after ExitBootServices.
 fn prepare() -> Result<Prepared, String> {
     // --- files from the volume the loader was loaded from (LoadedImage -> SimpleFileSystem)
+    let boot_opts = load_options();
     let mut sfs = boot::get_image_file_system(boot::image_handle()).map_err(|e| alloc::format!("no file system on the boot volume: {e:?}"))?;
     let mut root = sfs.open_volume().map_err(|e| alloc::format!("open_volume: {e:?}"))?;
-    let kernel = read_file(&mut root, KERNEL_PATH)?.ok_or_else(|| alloc::format!("{KERNEL_PATH} not found"))?;
-    println!("ferrite-loader: read {} ({} bytes)", KERNEL_PATH, kernel.len());
+    let custom_kpath = boot_opts.as_deref()
+        .and_then(|o| o.split_ascii_whitespace().find_map(|t| t.strip_prefix("ferrite.kernel=")))
+        .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\\') && !n.contains(".."))
+        .and_then(|n| uefi::CString16::try_from(alloc::format!("\\EFI\\ferrite\\{n}").as_str()).ok());
+    let kpath: &CStr16 = custom_kpath.as_deref().unwrap_or(KERNEL_PATH);
+    let kernel = read_file(&mut root, kpath)?.ok_or_else(|| alloc::format!("{kpath} not found"))?;
+    println!("ferrite-loader: read {} ({} bytes)", kpath, kernel.len());
     // initramfs.cpio.zst wins over initramfs.cpio when both are present
     let t = Timer::start();
     let (initrd, compressed) = match read_file(&mut root, INITRD_ZST_PATH)? {
@@ -153,12 +170,15 @@ fn prepare() -> Result<Prepared, String> {
         _ => (0, 0),
     };
 
-    // --- command line: cmdline.txt (whitespace-trimmed) + efifb=...
+    // --- command line: the boot manager's options, else cmdline.txt (whitespace-trimmed), + efifb=...
     let mut cmdline = String::new();
-    if let Some(c) = &cmdline_file {
+    if let Some(o) = boot_opts {
+        println!("ferrite-loader: using the boot entry's options instead of {}", CMDLINE_PATH);
+        cmdline.push_str(o.trim());
+    } else if let Some(c) = &cmdline_file {
         cmdline.push_str(core::str::from_utf8(c).map_err(|_| "cmdline.txt is not UTF-8")?.trim());
     }
-    match framebuffer() {
+    match framebuffer(&cmdline) {
         Some(fb) => {
             if !cmdline.is_empty() { cmdline.push(' ') }
             cmdline.push_str(&fb);
@@ -341,25 +361,131 @@ fn make_executable(page: u64) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum GopPref {
+    Best,
+    Keep,
+    Exact(usize, usize),
+}
+
+fn parse_gop_pref(cmdline: &str) -> GopPref {
+    let Some(val) = cmdline.split_ascii_whitespace().find_map(|t| t.strip_prefix("gop=")) else {
+        return GopPref::Best;
+    };
+    if val == "keep" {
+        return GopPref::Keep;
+    }
+    if let Some((ws, hs)) = val.split_once('x')
+        && let (Ok(w), Ok(h)) = (ws.parse::<usize>(), hs.parse::<usize>())
+        && w > 0 && h > 0 && w <= 8192 && h <= 8192
+    {
+        return GopPref::Exact(w, h);
+    }
+    GopPref::Best
+}
+
 /// The GOP framebuffer as `efifb=<phys hex>,<width>,<height>,<stride px>,<bgrx|rgbx>`.
-/// Keeps the current mode. Opens GOP non-exclusively so the firmware console
-/// keeps drawing until ExitBootServices. Prints every GOP handle's mode, which
-/// tells us tomorrow which output on the 5090 the firmware is driving.
-fn framebuffer() -> Option<String> {
+/// Enumerates all GOP modes on every handle, selects the highest-resolution
+/// linear 32bpp mode by default (override with `gop=keep` or `gop=WxH`), and
+/// re-reads the framebuffer address/stride after any mode switch. Opens GOP
+/// non-exclusively so the firmware console keeps drawing until ExitBootServices.
+fn framebuffer(cmdline: &str) -> Option<String> {
+    let pref = parse_gop_pref(cmdline);
     let handles = boot::find_handles::<GraphicsOutput>().ok()?;
     let mut chosen = None;
     for (i, &h) in handles.iter().enumerate() {
         let params = OpenProtocolParams { handle: h, agent: boot::image_handle(), controller: None };
         let Ok(mut gop) = (unsafe { boot::open_protocol::<GraphicsOutput>(params, OpenProtocolAttributes::GetProtocol) }) else { continue };
+        let cur = gop.current_mode_info();
+        let (cur_w, cur_h) = cur.resolution();
+        let cur_fmt = cur.pixel_format();
+
+        let mut linear = Vec::new();
+        let mut seen_dims: Vec<(usize, usize)> = Vec::new();
+        for m in gop.modes() {
+            let mi = m.info();
+            let (mw, mh) = mi.resolution();
+            let mf = mi.pixel_format();
+            if matches!(mf, PixelFormat::Bgr | PixelFormat::Rgb) && mw > 0 && mh > 0 && mw <= 8192 && mh <= 8192 {
+                if !seen_dims.contains(&(mw, mh)) {
+                    seen_dims.push((mw, mh));
+                }
+                linear.push(m);
+            }
+        }
+        // Rank landscape modes above square/portrait, then highest pixel count, then widest
+        let mode_rank = |w: usize, h: usize| -> (u8, u64, usize) {
+            (u8::from(w > h), w as u64 * h as u64, w)
+        };
+        seen_dims.sort_by(|&(aw, ah), &(bw, bh)| mode_rank(bw, bh).cmp(&mode_rank(aw, ah)));
+        let mut mode_list = String::new();
+        for (idx, &(mw, mh)) in seen_dims.iter().enumerate() {
+            if idx > 0 { mode_list.push(' '); }
+            let _ = write!(mode_list, "{mw}x{mh}");
+        }
+        println!("ferrite-loader: GOP {i}: current {cur_w}x{cur_h} {:?}; {} linear modes: [{}]", cur_fmt, linear.len(), mode_list);
+
+        if chosen.is_none() && !linear.is_empty() {
+            match pref {
+                GopPref::Keep => {}
+                GopPref::Exact(tw, th) => {
+                    if cur_w != tw || cur_h != th || !matches!(cur_fmt, PixelFormat::Bgr | PixelFormat::Rgb) {
+                        if let Some(target) = linear.iter().find(|m| m.info().resolution() == (tw, th)) {
+                            match gop.set_mode(target) {
+                                Ok(()) => println!("ferrite-loader: GOP {i}: switched {cur_w}x{cur_h} -> {tw}x{th} (gop=)"),
+                                Err(e) => println!("ferrite-loader: GOP {i}: set_mode {tw}x{th} failed ({e:?}), keeping {cur_w}x{cur_h}"),
+                            }
+                        } else {
+                            println!("ferrite-loader: GOP {i}: requested {tw}x{th} not in GOP mode list, keeping {cur_w}x{cur_h}");
+                        }
+                    }
+                }
+                GopPref::Best => {
+                    linear.sort_by(|a, b| {
+                        let (aw, ah) = a.info().resolution();
+                        let (bw, bh) = b.info().resolution();
+                        mode_rank(bw, bh).cmp(&mode_rank(aw, ah))
+                    });
+                    for target in &linear {
+                        let (tw, th) = target.info().resolution();
+                        if tw == cur_w && th == cur_h && matches!(cur_fmt, PixelFormat::Bgr | PixelFormat::Rgb) {
+                            break;
+                        }
+                        match gop.set_mode(target) {
+                            Ok(()) => {
+                                println!("ferrite-loader: GOP {i}: switched {cur_w}x{cur_h} -> {tw}x{th}");
+                                break;
+                            }
+                            Err(e) => {
+                                println!("ferrite-loader: GOP {i}: set_mode {tw}x{th} failed ({e:?}), trying next");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let info = gop.current_mode_info();
         let (w, hgt) = info.resolution();
         let fmt = info.pixel_format();
         let base = if fmt == PixelFormat::BltOnly { 0 } else { gop.frame_buffer().as_mut_ptr() as u64 };
-        println!("ferrite-loader: GOP {i}: {w}x{hgt} stride {} {:?} fb {base:#x}", info.stride(), fmt);
+        println!("ferrite-loader: GOP {i}: active {w}x{hgt} stride {} {:?} fb {base:#x}", info.stride(), fmt);
         let tag = match fmt { PixelFormat::Bgr => "bgrx", PixelFormat::Rgb => "rgbx", _ => continue };
         if chosen.is_none() && base != 0 {
             let mut s = String::new();
             let _ = write!(s, "efifb={base:#x},{w},{hgt},{},{tag}", info.stride());
+            if !seen_dims.is_empty() {
+                s.push_str(" gop.modes=");
+                let start_len = s.len();
+                for (idx, &(mw, mh)) in seen_dims.iter().enumerate() {
+                    let entry = alloc::format!("{}{mw}x{mh}", if idx == 0 { "" } else { "," });
+                    if s.len() - start_len + entry.len() > 240 {
+                        s.push_str(",+");
+                        break;
+                    }
+                    s.push_str(&entry);
+                }
+            }
             chosen = Some(s);
         }
     }

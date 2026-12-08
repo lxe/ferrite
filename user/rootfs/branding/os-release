@@ -1,0 +1,8 @@
+NAME="Ferrite"
+PRETTY_NAME="Ferrite"
+ID=ferrite
+ID_LIKE=arch
+BUILD_ID=rolling
+ANSI_COLOR="38;2;137;180;250"
+HOME_URL="https://github.com/lxe/ferrite"
+LOGO=ferrite

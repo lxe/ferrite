@@ -136,9 +136,11 @@ fn hid_to_vt_bytes(usage: u8, mods: u8, caps: bool, out: &mut [u8; 8]) -> usize 
 fn on_hid_report(slot: u8, dci: u8, data: &[u8]) {
     let mut vt_feed = [0u8; 48];
     let mut vt_len = 0usize;
+    let grabbed;
     {
         let mut hids = HIDS.lock();
         let Some(h) = hids.iter_mut().find(|x| x.slot == slot && x.dci == dci) else { return };
+        grabbed = h.dev.grabbed();
         match &mut h.kind {
             HidKind::Keyboard { prev, caps } => {
                 if data.len() < 8 { return }
@@ -200,8 +202,9 @@ fn on_hid_report(slot: u8, dci: u8, data: &[u8]) {
             }
         }
     }
-    // Deliver translated keystrokes to console TTY outside HIDS lock (avoids lock nesting!)
-    if vt_len > 0 {
+    // Deliver translated keystrokes to console TTY outside HIDS lock (avoids lock nesting!),
+    // unless a client has grabbed the keyboard or a graphics compositor owns the display.
+    if vt_len > 0 && !grabbed && !crate::fb::fbcon_graphics() {
         crate::tty::console_feed_bytes(&vt_feed[..vt_len]);
     }
 }

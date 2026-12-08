@@ -116,12 +116,37 @@ int main(void) {
     printf("abs future fires: %d\n", poll(&pf, 1, 500));
     close(t);
 
-    /* CLOCK_REALTIME timerfd */
+    /* CLOCK_REALTIME timerfd: relative, absolute future, absolute past, periodic past */
     t = timerfd_create(CLOCK_REALTIME, 0);
     its.it_interval.tv_sec = 0; its.it_interval.tv_nsec = 0;
     its.it_value.tv_sec = 0; its.it_value.tv_nsec = 10000000;
     timerfd_settime(t, 0, &its, NULL);
     SYSV("realtime timer read", read(t, &v, 8));
+    close(t);
+
+    t = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK);
+    struct timespec rt0, rt1;
+    clock_gettime(CLOCK_REALTIME, &rt0);
+    /* absolute CLOCK_REALTIME in the future (+30ms) must NOT fire early */
+    its.it_interval.tv_sec = 0; its.it_interval.tv_nsec = 0;
+    its.it_value = rt0;
+    its.it_value.tv_nsec += 30000000;
+    if (its.it_value.tv_nsec >= 1000000000) { its.it_value.tv_sec++; its.it_value.tv_nsec -= 1000000000; }
+    SYS("rt abs future settime", timerfd_settime(t, TFD_TIMER_ABSTIME, &its, NULL));
+    SYS("rt abs future not yet", read(t, &v, 8));
+    pf.fd = t; pf.events = POLLIN; pf.revents = 0;
+    printf("rt abs future poll %d\n", poll(&pf, 1, 500));
+    clock_gettime(CLOCK_REALTIME, &rt1);
+    SYSV("rt abs future read", read(t, &v, 8));
+    printf("rt abs future exp %llu elapsed>=20ms %d\n", (unsigned long long)v, ms_between(&rt0, &rt1) >= 20);
+    /* absolute CLOCK_REALTIME in the past (-50ms) expires immediately */
+    clock_gettime(CLOCK_REALTIME, &rt0);
+    its.it_value = rt0;
+    if (its.it_value.tv_nsec >= 50000000) its.it_value.tv_nsec -= 50000000;
+    else { its.it_value.tv_sec--; its.it_value.tv_nsec += 950000000; }
+    SYS("rt abs past settime", timerfd_settime(t, TFD_TIMER_ABSTIME, &its, NULL));
+    SYSV("rt abs past read", read(t, &v, 8));
+    printf("rt abs past exp %llu\n", (unsigned long long)v);
     close(t);
 
     /* errors */

@@ -18,10 +18,16 @@ pub const MAP_SHARED: u32 = 0x01;
 pub const MAP_PRIVATE: u32 = 0x02;
 pub const MAP_FIXED: u32 = 0x10;
 pub const MAP_ANONYMOUS: u32 = 0x20;
+pub const MAP_32BIT: u32 = 0x40;
 pub const MAP_GROWSDOWN: u32 = 0x100;
 pub const MAP_NORESERVE: u32 = 0x4000;
 pub const MAP_POPULATE: u32 = 0x8000;
 pub const MAP_FIXED_NOREPLACE: u32 = 0x100000;
+/// Internal VMA flag: disable automatic 2 MiB THP promotion (set by `MADV_NOHUGEPAGE`
+/// or sub-2 MiB `MADV_DONTNEED` so allocator arenas like jemalloc avoid THP split storms).
+const VMA_NOHUGEPAGE: u32 = 1 << 30;
+/// Single-page `invlpg` threshold before falling back to full TLB reload (matches Linux's 33).
+const TLB_SINGLE_PAGE_CEILING: usize = 32;
 
 /// PTE software bit: page is mapped but PROT_NONE (P cleared, frame kept).
 const SW_PROTNONE: u64 = 1 << 9;
@@ -92,7 +98,7 @@ pub fn tlb_shootdown_ipi() {
             if cur_mm.pml4 == pml4 {
                 let start = SD_START.load(Ordering::Relaxed);
                 let end = SD_END.load(Ordering::Relaxed);
-                if end > start && (end - start) <= 4 * 4096 {
+                if end > start && (end - start) <= (TLB_SINGLE_PAGE_CEILING as u64) * 4096 {
                     let mut a = start;
                     while a < end {
                         unsafe { cpu::invlpg(a) };
@@ -131,12 +137,7 @@ pub fn membarrier_sync(private_only: bool) {
     if targets == 0 { return }
     SD_PML4.store(0, Ordering::Release);
     SD_PENDING.store(targets.count_ones(), Ordering::Release);
-    let mut m = targets;
-    while m != 0 {
-        let c = m.trailing_zeros() as usize;
-        m &= m - 1;
-        crate::irq::send_ipi(smp::apic_id_of(c), crate::irq::TLB_SHOOTDOWN_VEC);
-    }
+    crate::irq::send_ipi_mask(targets, crate::irq::TLB_SHOOTDOWN_VEC);
     while SD_PENDING.load(Ordering::Acquire) != 0 {
         cpu::pause();
     }
@@ -251,6 +252,7 @@ impl Mm {
     #[cold]
     #[inline(never)]
     fn shootdown_others_slow(&self, start: u64, end: u64, new_gen: u64) {
+        let _ps = crate::prof::span(crate::prof::P::TlbShootdown);
         let _g = SHOOTDOWN_LOCK.lock();
         let my_bit = 1u64 << gdt::cpu_id();
         let targets = self.active_cpus.load(Ordering::SeqCst) & !my_bit;
@@ -261,12 +263,7 @@ impl Mm {
         SD_END.store(end, Ordering::Relaxed);
         SD_GEN.store(new_gen, Ordering::Relaxed);
         SD_PENDING.store(targets.count_ones(), Ordering::Release);
-        let mut m = targets;
-        while m != 0 {
-            let c = m.trailing_zeros() as usize;
-            m &= m - 1;
-            crate::irq::send_ipi(smp::apic_id_of(c), crate::irq::TLB_SHOOTDOWN_VEC);
-        }
+        crate::irq::send_ipi_mask(targets, crate::irq::TLB_SHOOTDOWN_VEC);
         while SD_PENDING.load(Ordering::Acquire) != 0 {
             cpu::pause();
         }
@@ -345,25 +342,128 @@ impl Mm {
         Err(ENOMEM)
     }
 
+    /// Linux x86-64 `MAP_32BIT` allocator (used by `libnvidia-glcore` JIT stubs):
+    /// allocates strictly below 2 GiB (`0x8000_0000`), preferring `[0x4000_0000, 0x8000_0000)`.
+    fn get_unmapped_32bit(inner: &MmInner, len: u64, hint: u64) -> KResult<u64> {
+        const LIMIT_32: u64 = 0x8000_0000;
+        if len >= LIMIT_32 { return Err(ENOMEM) }
+        if hint >= 0x10000 && hint.checked_add(len).is_some_and(|e| e <= LIMIT_32)
+            && is_free(&inner.vmas, hint, hint + len)
+        {
+            return Ok(hint);
+        }
+        let mut top = LIMIT_32.min(inner.mmap_base);
+        for (_, v) in inner.vmas.range(..top).rev() {
+            if v.end <= top && top - v.end >= len {
+                let cand = top - len;
+                if cand >= 0x10000 { return Ok(cand) }
+            }
+            top = top.min(v.start);
+        }
+        if top >= len + 0x10000 { return Ok(top - len) }
+        Err(ENOMEM)
+    }
+
+    fn collect_dirty_in_range(pml4: u64, inner: &MmInner, start: u64, end: u64) -> Vec<(Arc<dyn Inode>, Vec<(u64, usize)>)> {
+        let mut out = Vec::new();
+        // Scan VMAs overlapping [start, end)
+        let mut iter_start = start;
+        if let Some((&k, v)) = inner.vmas.range(..start).next_back() {
+            if v.end > start { iter_start = k; }
+        }
+        for (_, v) in inner.vmas.range(iter_start..end) {
+            if v.start >= end { break }
+            if !v.shared() || (v.prot & PROT_WRITE) == 0 { continue }
+            let Some(ref f) = v.file else { continue };
+            let lo = start.max(v.start);
+            let hi = end.min(v.end);
+            if lo >= hi { continue }
+            let mut pages = Vec::new();
+            let mut a = lo;
+            while a < hi {
+                let l4 = table(pml4)[((a >> 39) & 511) as usize];
+                if l4 & P == 0 { a = ((a >> 39) + 1) << 39; continue }
+                let l3 = table(l4 & ADDR_MASK)[((a >> 30) & 511) as usize];
+                if l3 & P == 0 { a = ((a >> 30) + 1) << 30; continue }
+                let pd = table(l3 & ADDR_MASK)[((a >> 21) & 511) as usize];
+                if pd & P == 0 || pd & PS != 0 { a = ((a >> 21) + 1) << 21; continue }
+                let pt = table(pd & ADDR_MASK);
+                let pt_end = (((a >> 21) + 1) << 21).min(hi);
+                while a < pt_end {
+                    let slot = &mut pt[((a >> 12) & 511) as usize];
+                    let e = *slot;
+                    if (e & P) != 0 && (e & SW_MMIO) == 0 && (e & D) != 0 {
+                        *slot = e & !D;
+                        let pfn = ((e & ADDR_MASK) >> 12) as usize;
+                        frame::get(pfn);
+                        pages.push((v.pgoff + (a - v.start) / 4096, pfn));
+                    }
+                    a += 4096;
+                }
+            }
+            if !pages.is_empty() {
+                out.push((f.clone(), pages));
+            }
+        }
+        out
+    }
+
+    fn flush_dirty(dirty: Vec<(Arc<dyn Inode>, Vec<(u64, usize)>)>) -> KResult<()> {
+        let mut first_err = None;
+        for (inode, pages) in dirty {
+            if let Err(e) = inode.writeback_pages(&pages) {
+                if first_err.is_none() { first_err = Some(e); }
+            }
+            for (_, pfn) in pages {
+                frame::put(pfn);
+            }
+        }
+        match first_err { Some(e) => Err(e), None => Ok(()) }
+    }
+
+    pub fn msync(&self, addr: u64, len: u64) -> KResult<()> {
+        if addr & 4095 != 0 || addr >= USER_END { return Err(EINVAL) }
+        if len == 0 { return Ok(()) }
+        let len = len.checked_add(4095).ok_or(ENOMEM)? & !4095;
+        let end = addr.checked_add(len).ok_or(ENOMEM)?.min(USER_END);
+        let dirty = {
+            let inner = self.inner.write();
+            Self::collect_dirty_in_range(self.pml4, &inner, addr, end)
+        };
+        if !dirty.is_empty() {
+            flush_all();
+            Self::flush_dirty(dirty)?;
+        }
+        Ok(())
+    }
+
     pub fn mmap(&self, addr: u64, len: u64, prot: u32, flags: u32, file: Option<Arc<dyn Inode>>, off: u64, name: VmaName) -> KResult<u64> {
         if len == 0 { return Err(EINVAL) }
         let len = (len + 4095) & !4095;
-        let mut inner = self.inner.write();
-        let start = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
-            if addr & 4095 != 0 || addr + len > USER_END { return Err(EINVAL) }
-            if flags & MAP_FIXED_NOREPLACE != 0 && !is_free(&inner.vmas, addr, addr + len) { return Err(EEXIST) }
-            self.unmap_locked(&mut inner, addr, len);
-            addr
-        } else {
-            let s = Self::get_unmapped(&inner, len, addr & !4095)?;
-            if s < inner.mmap_base { inner.free_hint = s; }
-            s
+        let mut dirty = Vec::new();
+        let start = {
+            let mut inner = self.inner.write();
+            let start = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
+                if addr & 4095 != 0 || addr + len > USER_END { return Err(EINVAL) }
+                if flags & MAP_FIXED_NOREPLACE != 0 && !is_free(&inner.vmas, addr, addr + len) { return Err(EEXIST) }
+                dirty = Self::collect_dirty_in_range(self.pml4, &inner, addr, addr + len);
+                self.unmap_locked(&mut inner, addr, len);
+                addr
+            } else if flags & MAP_32BIT != 0 {
+                Self::get_unmapped_32bit(&inner, len, addr & !4095)?
+            } else {
+                let s = Self::get_unmapped(&inner, len, addr & !4095)?;
+                if s < inner.mmap_base { inner.free_hint = s; }
+                s
+            };
+            let vma = Vma { start, end: start + len, prot, flags: flags & (MAP_SHARED | MAP_PRIVATE | MAP_GROWSDOWN), file, pgoff: off / 4096, name };
+            inner.vmas.insert(start, vma);
+            if flags & MAP_POPULATE != 0 {
+                for a in (start..start + len).step_by(PAGE_SIZE) { let _ = self.fault_locked(&mut inner, a, false, false); }
+            }
+            start
         };
-        let vma = Vma { start, end: start + len, prot, flags: flags & (MAP_SHARED | MAP_PRIVATE | MAP_GROWSDOWN), file, pgoff: off / 4096, name };
-        inner.vmas.insert(start, vma);
-        if flags & MAP_POPULATE != 0 {
-            for a in (start..start + len).step_by(PAGE_SIZE) { let _ = self.fault_locked(&mut inner, a, false, false); }
-        }
+        if !dirty.is_empty() { let _ = Self::flush_dirty(dirty); }
         Ok(start)
     }
 
@@ -371,8 +471,13 @@ impl Mm {
         if addr & 4095 != 0 || len == 0 || addr >= USER_END { return Err(EINVAL) }
         let len = len.checked_add(4095).ok_or(EINVAL)? & !4095;
         if len > USER_END - addr { return Err(EINVAL) }
-        let mut inner = self.inner.write();
-        self.unmap_locked(&mut inner, addr, len);
+        let dirty = {
+            let mut inner = self.inner.write();
+            let d = Self::collect_dirty_in_range(self.pml4, &inner, addr, addr + len);
+            self.unmap_locked(&mut inner, addr, len);
+            d
+        };
+        if !dirty.is_empty() { let _ = Self::flush_dirty(dirty); }
         Ok(())
     }
 
@@ -482,39 +587,126 @@ impl Mm {
     /// On SMP, allocates & zeroes 2 MiB THP / 4 KiB anon pages and copies COW
     /// pages OUTSIDE `Mm::inner` so multiple threads in the same address space
     /// zero/copy memory in parallel instead of serializing behind `Mm::inner`.
-    pub fn fault(&self, addr: u64, write: bool, exec: bool) -> KResult<()> {
-        if smp::online_cpus() > 1 {
-            if let Some(res) = self.fault_smp_prepare(addr, write, exec) {
-                return res;
+    /// Walk (or lock-freely allocate via `compare_exchange`) intermediate L3/L2/L1
+    /// page tables for `page` while holding only shared `self.inner.read()`.
+    /// Safe because all page-table teardown/splitting paths (`munmap`, `mprotect`,
+    /// `fork`, `Mm::drop`, THP-split `dontneed`) take `inner.write()`.
+    #[inline]
+    fn ensure_l1_shared(&self, page: u64) -> Option<&'static mut [u64]> {
+        let mut cur_pa = self.pml4;
+        for level in [3u32, 2, 1] {
+            let t = table(cur_pa);
+            let idx = ((page >> (12 + 9 * level)) & 511) as usize;
+            let slot = unsafe { &*(t.as_ptr().add(idx) as *const AtomicU64) };
+            let mut e = slot.load(Ordering::Acquire);
+            if e & P == 0 {
+                let np = frame::alloc_zeroed()?;
+                let entry = ((np as u64) << 12) | P | W | U;
+                match slot.compare_exchange(0, entry, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => e = entry,
+                    Err(existing) => {
+                        frame::free_pages(np, 0);
+                        e = existing;
+                    }
+                }
             }
+            if e & P == 0 || e & PS != 0 { return None }
+            cur_pa = e & ADDR_MASK;
+        }
+        Some(table(cur_pa))
+    }
+
+    /// Atomically install `new_pte` into an empty leaf PTE slot while holding only
+    /// shared `self.inner.read()`.
+    #[inline]
+    fn try_install_pte_shared(&self, page: u64, new_pte: u64) -> bool {
+        let Some(pt) = self.ensure_l1_shared(page) else { return false };
+        let slot = unsafe { &*(pt.as_ptr().add(((page >> 12) & 511) as usize) as *const AtomicU64) };
+        slot.compare_exchange(0, new_pte, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+    }
+
+    /// Install a batch of already-referenced file page-cache frames `[win_start ..]`
+    /// into a single L1 page table under shared `self.inner.read()`.
+    /// `win_start` and `win_start + pfns.len()*4096` must lie in the same 2 MiB L1
+    /// page table. Releases any frame whose PTE slot was already populated (or all
+    /// frames on failure). Returns `true` if `fault_slot` is now mapped (`P` set).
+    #[inline]
+    fn install_file_pages_shared(
+        &self,
+        win_start: u64,
+        pfns: &[usize],
+        fault_slot: usize,
+        pte_fl: u64,
+    ) -> bool {
+        let Some(pt) = self.ensure_l1_shared(win_start) else {
+            for &pfn in pfns {
+                if pfn != 0 { frame::put(pfn); }
+            }
+            return false;
+        };
+        let base_idx = ((win_start >> 12) & 511) as usize;
+        let mut fault_ok = false;
+        let mut extra = 0u64;
+        for (i, &pfn) in pfns.iter().enumerate() {
+            if pfn == 0 { continue; }
+            let slot = unsafe { &*(pt.as_ptr().add(base_idx + i) as *const AtomicU64) };
+            let new_pte = ((pfn as u64) << 12) | pte_fl;
+            match slot.compare_exchange(0, new_pte, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => {
+                    if i == fault_slot { fault_ok = true; } else { extra += 1; }
+                }
+                Err(existing) => {
+                    frame::put(pfn);
+                    if i == fault_slot && (existing & P) != 0 {
+                        fault_ok = true;
+                    }
+                }
+            }
+        }
+        if extra > 0 {
+            crate::prof::add(crate::prof::P::FaultAround, extra);
+        }
+        fault_ok
+    }
+
+    pub fn fault(&self, addr: u64, write: bool, exec: bool) -> KResult<()> {
+        let _ps = crate::prof::span(crate::prof::P::PageFault);
+        if let Some(res) = self.fault_prepare(addr, write, exec) {
+            return res;
         }
         let mut inner = self.inner.write();
         self.fault_locked(&mut inner, addr, write, exec)
     }
 
-    /// Speculatively prepare (allocate + zero/copy) a page OUTSIDE `Mm::inner`
-    /// on SMP, then re-verify under `Mm::inner.write()` and install.
+    /// Speculatively prepare a faulting page OUTSIDE `Mm::inner` (file I/O may sleep,
+    /// and page allocation/zeroing/copying scales across CPUs without holding the write
+    /// lock), then re-verify under `Mm::inner.write()` and install in a single pass.
     /// Returns `Some(KResult)` if handled, or `None` to fall back to `fault_locked`.
     #[inline(never)]
-    fn fault_smp_prepare(&self, addr: u64, write: bool, exec: bool) -> Option<KResult<()>> {
+    fn fault_prepare(&self, addr: u64, write: bool, exec: bool) -> Option<KResult<()>> {
         let page = addr & !4095;
-        enum Prep { Huge(u64), Anon4k, Cow(u64, usize) }
+        let is_smp = smp::online_cpus() > 1;
+        enum Prep {
+            Huge(u64),
+            Cow(u64, usize),
+            File { file: Arc<dyn Inode>, idx: u64, priv_copy: bool },
+        }
         let prep = {
             let r = self.inner.read();
             let vma = find_vma(&r.vmas, addr)?;
             if write && vma.prot & PROT_WRITE == 0 { return Some(Err(EACCES)) }
             if exec && vma.prot & PROT_EXEC == 0 { return Some(Err(EACCES)) }
             if vma.prot == 0 { return Some(Err(EACCES)) }
-            if write && vma.file.is_none() && !vma.shared() && vma.flags & MAP_GROWSDOWN == 0 {
+            let huge_cand = if is_smp && write && vma.file.is_none() && !vma.shared() && vma.flags & (MAP_GROWSDOWN | VMA_NOHUGEPAGE) == 0 {
                 let h = page & !(HUGE - 1);
                 if h >= vma.start && h + HUGE <= vma.end {
                     let pde_empty = paging::pde(self.pml4, h, false).map(|p| *p == 0).unwrap_or(true);
-                    if pde_empty {
-                        Some(Prep::Huge(h))
-                    } else { None }
+                    if pde_empty { Some(Prep::Huge(h)) } else { None }
                 } else { None }
-            } else { None }
-            .or_else(|| {
+            } else { None };
+            if let Some(p) = huge_cand {
+                Some(p)
+            } else {
                 // Read-only PTE probe: never call `paging::walk` under `.read()`
                 // because `walk()` splits huge PDEs!
                 let pte_val = match paging::pde(self.pml4, page, false) {
@@ -531,25 +723,185 @@ impl Mm {
                     None => 0,
                 };
                 if pte_val & P != 0 {
-                    if write && pte_val & W == 0 && !vma.shared() {
+                    if is_smp && write && pte_val & W == 0 && !vma.shared() {
                         let old_pfn = ((pte_val & ADDR_MASK) >> 12) as usize;
                         if old_pfn == zero_pfn() || frame::refcount(old_pfn) > 1 {
                             frame::get(old_pfn);
-                            return Some(Prep::Cow(pte_val, old_pfn));
+                            Some(Prep::Cow(pte_val, old_pfn))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else if let Some(ref f) = vma.file {
+                    let idx = vma.pgoff + (page - vma.start) / 4096;
+                    // Fast lock-retaining path for warm RAM page-cache hits (ext4, tmpfs):
+                    // avoids dropping Mm::inner.read(), cloning Arc<dyn Inode>, and re-walking
+                    // the VMA tree, and performs Linux-style 64 KiB read/exec fault-around in
+                    // the same L1 page table.
+                    const FAULT_AROUND_PAGES: usize = 16;
+                    const FAULT_AROUND_BYTES: u64 = (FAULT_AROUND_PAGES as u64) * 4096;
+                    if !write {
+                        let aligned = page & !(FAULT_AROUND_BYTES - 1);
+                        let win_start = aligned.max(vma.start);
+                        let win_end = (aligned + FAULT_AROUND_BYTES).min(vma.end);
+                        let win_pages = ((win_end - win_start) / 4096) as usize;
+                        let fault_slot = ((page - win_start) / 4096) as usize;
+                        let win_idx = vma.pgoff + (win_start - vma.start) / 4096;
+                        let mut pfns = [0usize; FAULT_AROUND_PAGES];
+                        if f.get_cached_pages(win_idx, fault_slot, &mut pfns[..win_pages]) > 0 {
+                            let pte_fl = if vma.shared() {
+                                pte_flags(vma.prot, true) & !D
+                            } else {
+                                pte_flags(vma.prot, false)
+                            };
+                            if self.install_file_pages_shared(win_start, &pfns[..win_pages], fault_slot, pte_fl) {
+                                return Some(Ok(()));
+                            }
+                        }
+                    } else if vma.shared() {
+                        // Single-page warm cache hit for shared writable mappings (no neighbor dirtying).
+                        let mut one = [0usize; 1];
+                        if f.get_cached_pages(idx, 0, &mut one) > 0 {
+                            let pte_fl = pte_flags(vma.prot, true) | D;
+                            if self.install_file_pages_shared(page, &one, 0, pte_fl) {
+                                return Some(Ok(()));
+                            }
                         }
                     }
+                    if f.mmio_page(idx).is_some() {
+                        None
+                    } else {
+                        Some(Prep::File { file: f.clone(), idx, priv_copy: write && !vma.shared() })
+                    }
+                } else if is_smp && (write || vma.shared()) {
+                    // Single-acquire SMP fast path: allocate + install 4 KiB anonymous page
+                    // under the ALREADY-HELD `self.inner.read()` (halves Mm::inner atomic RMWs
+                    // and installs missing L3/L2/L1 tables lock-freely with zero write lock!).
+                    let Some(np) = frame::alloc_zeroed() else { return Some(Err(ENOMEM)) };
+                    let new = ((np as u64) << 12) | pte_flags(vma.prot, true);
+                    if self.try_install_pte_shared(page, new) {
+                        return Some(Ok(()));
+                    }
+                    frame::put(np);
                     None
-                } else if vma.file.is_none() && (write || vma.shared()) {
-                    Some(Prep::Anon4k)
                 } else {
                     None
                 }
-            })
+            }
         }?;
 
         match prep {
+            Prep::File { file, idx, priv_copy } => {
+                let fp = match file.get_page(idx) {
+                    Ok(p) => p,
+                    Err(e) => return Some(Err(e)),
+                };
+                let prepared = if priv_copy {
+                    match frame::alloc_page() {
+                        Some(np) => {
+                            unsafe { core::ptr::copy_nonoverlapping(page_ptr(fp), page_ptr(np), PAGE_SIZE) };
+                            frame::put(fp);
+                            (np, true)
+                        }
+                        None => { frame::put(fp); return Some(Err(ENOMEM)) }
+                    }
+                } else {
+                    (fp, false)
+                };
+                // Fast SMP path: install leaf PTE atomically under shared `inner.read()` when
+                // the L1 page table already exists (zero write-lock contention across threads).
+                {
+                    let r = self.inner.read();
+                    if let Some(vma) = find_vma(&r.vmas, addr) {
+                        let same_file = vma.file.as_ref().map(|vf| Arc::ptr_eq(vf, &file)).unwrap_or(false);
+                        let same_idx = same_file && (vma.pgoff + (page - vma.start) / 4096) == idx;
+                        let same_priv = write && !vma.shared();
+                        if same_idx && same_priv == prepared.1 && vma.prot != 0
+                            && (!write || vma.prot & PROT_WRITE != 0)
+                            && (!exec || vma.prot & PROT_EXEC != 0)
+                        {
+                            let cache = file.page_cache(idx);
+                            let new = if vma.shared() {
+                                let mut fl = (pte_flags(vma.prot, true) & !D) | cache;
+                                if write { fl |= D; }
+                                ((prepared.0 as u64) << 12) | fl
+                            } else if prepared.1 {
+                                ((prepared.0 as u64) << 12) | pte_flags(vma.prot, true) | cache
+                            } else {
+                                ((prepared.0 as u64) << 12) | pte_flags(vma.prot, false) | cache
+                            };
+                            if self.try_install_pte_shared(page, new) {
+                                // Cold read/exec fault just ran ext4 256 KiB readahead into page cache:
+                                // opportunistically map cached neighbors in the same 64 KiB window.
+                                if !write && cache == 0 {
+                                    const FAULT_AROUND_PAGES: usize = 16;
+                                    const FAULT_AROUND_BYTES: u64 = (FAULT_AROUND_PAGES as u64) * 4096;
+                                    let aligned = page & !(FAULT_AROUND_BYTES - 1);
+                                    let win_start = aligned.max(vma.start);
+                                    let win_end = (aligned + FAULT_AROUND_BYTES).min(vma.end);
+                                    let win_pages = ((win_end - win_start) / 4096) as usize;
+                                    if win_pages > 1 {
+                                        let fault_slot = ((page - win_start) / 4096) as usize;
+                                        let win_idx = vma.pgoff + (win_start - vma.start) / 4096;
+                                        let mut pfns = [0usize; FAULT_AROUND_PAGES];
+                                        if file.get_cached_pages(win_idx, fault_slot, &mut pfns[..win_pages]) > 1 {
+                                            if pfns[fault_slot] != 0 {
+                                                frame::put(pfns[fault_slot]);
+                                                pfns[fault_slot] = 0;
+                                            }
+                                            let pte_fl = if vma.shared() {
+                                                pte_flags(vma.prot, true) & !D
+                                            } else {
+                                                pte_flags(vma.prot, false)
+                                            };
+                                            let _ = self.install_file_pages_shared(win_start, &pfns[..win_pages], fault_slot, pte_fl);
+                                        } else {
+                                            for &p in &pfns[..win_pages] {
+                                                if p != 0 { frame::put(p); }
+                                            }
+                                        }
+                                    }
+                                }
+                                return Some(Ok(()));
+                            }
+                        }
+                    }
+                }
+                let w = self.inner.write();
+                if let Some(vma) = find_vma(&w.vmas, addr) {
+                    let same_file = vma.file.as_ref().map(|vf| Arc::ptr_eq(vf, &file)).unwrap_or(false);
+                    let same_idx = same_file && (vma.pgoff + (page - vma.start) / 4096) == idx;
+                    let same_priv = write && !vma.shared();
+                    if same_idx && same_priv == prepared.1 && vma.prot != 0
+                        && (!write || vma.prot & PROT_WRITE != 0)
+                        && (!exec || vma.prot & PROT_EXEC != 0)
+                    {
+                        if let Some(pte) = paging::walk(self.pml4, page, true) {
+                            if *pte & P == 0 {
+                                let cache = file.page_cache(idx);
+                                let new = if vma.shared() {
+                                    let mut fl = (pte_flags(vma.prot, true) & !D) | cache;
+                                    if write { fl |= D; }
+                                    ((prepared.0 as u64) << 12) | fl
+                                } else if prepared.1 {
+                                    ((prepared.0 as u64) << 12) | pte_flags(vma.prot, true) | cache
+                                } else {
+                                    ((prepared.0 as u64) << 12) | pte_flags(vma.prot, false) | cache
+                                };
+                                *pte = new;
+                                return Some(Ok(()));
+                            }
+                        }
+                    }
+                }
+                drop(w);
+                frame::put(prepared.0);
+                None
+            }
             Prep::Huge(h) => {
-                let pfn = frame::alloc_huge()?;
+                let pfn = frame::alloc_huge_at((addr - h) as usize)?;
                 let w = self.inner.write();
                 if let Some(vma) = find_vma(&w.vmas, addr) {
                     if write && vma.prot & PROT_WRITE != 0 && vma.file.is_none() && !vma.shared()
@@ -565,25 +917,6 @@ impl Mm {
                 }
                 drop(w);
                 frame::put_huge(pfn);
-                None
-            }
-            Prep::Anon4k => {
-                let np = frame::alloc_zeroed()?;
-                let w = self.inner.write();
-                if let Some(vma) = find_vma(&w.vmas, addr) {
-                    if vma.file.is_none() && (write || vma.shared())
-                        && (!write || vma.prot & PROT_WRITE != 0) && vma.prot != 0
-                    {
-                        if let Some(pte) = paging::walk(self.pml4, page, true) {
-                            if *pte & P == 0 {
-                                *pte = ((np as u64) << 12) | pte_flags(vma.prot, true);
-                                return Some(Ok(()));
-                            }
-                        }
-                    }
-                }
-                drop(w);
-                frame::put(np);
                 None
             }
             Prep::Cow(expected_e, old_pfn) => {
@@ -639,12 +972,12 @@ impl Mm {
         if vma.prot == 0 { return Err(EACCES) }
         // transparent huge page: a write to untouched private anonymous
         // memory whose aligned 2 MiB block lies inside the VMA
-        if write && vma.file.is_none() && !vma.shared() && vma.flags & MAP_GROWSDOWN == 0 {
+        if write && vma.file.is_none() && !vma.shared() && vma.flags & (MAP_GROWSDOWN | VMA_NOHUGEPAGE) == 0 {
             let h = page & !(HUGE - 1);
             if h >= vma.start && h + HUGE <= vma.end {
                 let pde = paging::pde(self.pml4, h, true).ok_or(ENOMEM)?;
                 if *pde == 0 {
-                    if let Some(pfn) = frame::alloc_huge() {
+                    if let Some(pfn) = frame::alloc_huge_at((addr - h) as usize) {
                         *pde = ((pfn as u64) << 12) | pte_flags(vma.prot, true) | PS;
                         return Ok(());
                     }
@@ -661,7 +994,7 @@ impl Mm {
             }
             // write to a read-only present page in a writable VMA: COW or shared upgrade
             let pfn = ((e & ADDR_MASK) >> 12) as usize;
-            if vma.shared() || (frame::refcount(pfn) == 1 && pfn != zero_pfn()) {
+            if vma.shared() || (e & SW_MMIO) != 0 || (frame::refcount(pfn) == 1 && pfn != zero_pfn()) {
                 *pte = e | W | D;
                 unsafe { cpu::invlpg(page) };
             } else {
@@ -686,15 +1019,18 @@ impl Mm {
                 (pa & ADDR_MASK) | pte_flags(vma.prot, true) | SW_MMIO | cache
             } else {
                 let fp = f.get_page(idx)?; // takes a reference
+                let cache = f.page_cache(idx);
                 if vma.shared() {
-                    ((fp as u64) << 12) | pte_flags(vma.prot, true)
+                    let mut fl = (pte_flags(vma.prot, true) & !D) | cache;
+                    if write { fl |= D; }
+                    ((fp as u64) << 12) | fl
                 } else if write {
                     let np = frame::alloc_page().ok_or(ENOMEM)?;
                     unsafe { core::ptr::copy_nonoverlapping(page_ptr(fp), page_ptr(np), PAGE_SIZE) };
                     frame::put(fp);
-                    ((np as u64) << 12) | pte_flags(vma.prot, true)
+                    ((np as u64) << 12) | pte_flags(vma.prot, true) | cache
                 } else {
-                    ((fp as u64) << 12) | pte_flags(vma.prot, false)
+                    ((fp as u64) << 12) | pte_flags(vma.prot, false) | cache
                 }
             }
         } else if write || vma.shared() {
@@ -706,6 +1042,53 @@ impl Mm {
         };
         *pte = new;
         Ok(())
+    }
+
+    /// Pin `npages` 4 KiB user pages starting at page-aligned `va` for DMA.
+    /// Faults pages in (breaking COW / zero-page when `write`), splits 2 MiB THPs,
+    /// takes a frame reference on each page, and returns their PFNs.
+    pub fn pin_user_pages(&self, va: u64, npages: usize, write: bool) -> KResult<Vec<usize>> {
+        let base = va & !0xfff;
+        let mut pfns = Vec::with_capacity(npages);
+        let mut inner = self.inner.write();
+        for i in 0..npages {
+            let page = base.checked_add((i as u64) << 12).ok_or(EFAULT)?;
+            if let Err(e) = self.fault_locked(&mut inner, page, write, false) {
+                for p in pfns { frame::put(p); }
+                return Err(e);
+            }
+            let Some(pte) = paging::walk(self.pml4, page, false) else {
+                for p in pfns { frame::put(p); }
+                return Err(EFAULT);
+            };
+            let entry = *pte;
+            if entry & P == 0 || (entry & SW_MMIO) != 0 {
+                for p in pfns { frame::put(p); }
+                return Err(EFAULT);
+            }
+            let pfn = ((entry & ADDR_MASK) >> 12) as usize;
+            frame::get(pfn);
+            pfns.push(pfn);
+        }
+        Ok(pfns)
+    }
+
+    /// Look up an MMIO/IO user mapping at `va` and return `(phys_addr, size_bytes)` if backed by `SW_MMIO`.
+    pub fn lookup_user_io_memory(&self, va: u64) -> Option<(u64, u64)> {
+        let page = va & !0xfff;
+        let inner = self.inner.read();
+        let vma = find_vma(&inner.vmas, page)?;
+        let pte = paging::walk(self.pml4, page, false)?;
+        let entry = *pte;
+        if entry & P == 0 || (entry & SW_MMIO) == 0 { return None }
+        let pa = (entry & ADDR_MASK) | (va & 0xfff);
+        let rem = vma.end.saturating_sub(va);
+        Some((pa, rem))
+    }
+
+    /// Release frame references acquired by `pin_user_pages`.
+    pub fn unpin_user_pages(pfns: &[usize]) {
+        for &p in pfns { frame::put(p); }
     }
 
     /// Write bytes into this (not necessarily active) address space, faulting pages in.
@@ -733,32 +1116,134 @@ impl Mm {
         Ok(())
     }
 
+    /// Set or clear `VMA_NOHUGEPAGE` on VMAs overlapping `[start, start + len)`.
+    pub fn set_nohuge(&self, start: u64, len: u64, nohuge: bool) {
+        let end = start.saturating_add((len + 4095) & !4095).min(USER_END);
+        if start >= end { return }
+        let mut inner = self.inner.write();
+        let first = inner.vmas.range(..=start).next_back().map(|(&s, _)| s).unwrap_or(start);
+        for (_, v) in inner.vmas.range_mut(first..end) {
+            if v.end > start && v.start < end {
+                if nohuge { v.flags |= VMA_NOHUGEPAGE; } else { v.flags &= !VMA_NOHUGEPAGE; }
+            }
+        }
+    }
+
     /// Drop private anonymous pages in `[start, start + len)` (for `MADV_DONTNEED`)
     /// with SMP gather-then-free + remote TLB shootdown.
+    ///
+    /// Fast path runs under shared `self.inner.read()` using atomic leaf-PTE swaps
+    /// and releases `self.inner` BEFORE remote TLB shootdown & frame freeing, so
+    /// concurrent multi-threaded page faults never stall behind `MADV_DONTNEED`.
     pub fn dontneed(&self, start: u64, len: u64) {
         let end = start.saturating_add((len + 4095) & !4095).min(USER_END);
-        let inner = self.inner.write();
-        let mut a = start;
+        if start >= end { return }
+        let sub_huge = (start & (HUGE - 1)) != 0 || (end - start) < HUGE;
         let mut flushed = 0usize;
+        let mut huge_zapped = false;
         let mut gather = GatherFree::new();
-        while a < end {
-            if let Some(v) = find_vma(&inner.vmas, a) {
-                if v.file.is_none() && v.flags & MAP_SHARED == 0 {
-                    if let Some(pte) = paging::walk(self.pml4, a, false) {
-                        let e = *pte;
-                        if e & P != 0 {
-                            *pte = 0;
-                            gather.push(((e & ADDR_MASK) >> 12) as usize);
-                            if flushed < 4 { unsafe { cpu::invlpg(a) }; }
-                            flushed += 1;
+
+        // Fast path: shared read lock when no VMA needs VMA_NOHUGEPAGE stamped and no 2 MiB THP is hit.
+        let mut need_write = false;
+        {
+            let r = self.inner.read();
+            let first = r.vmas.range(..=start).next_back().map(|(&s, _)| s).unwrap_or(start);
+            'vma_read: for (_, v) in r.vmas.range(first..end) {
+                if v.end <= start { continue }
+                if v.start >= end { break }
+                if v.file.is_some() || v.flags & MAP_SHARED != 0 { continue }
+                if sub_huge && (v.flags & VMA_NOHUGEPAGE) == 0 {
+                    need_write = true;
+                    break 'vma_read;
+                }
+                let lo = start.max(v.start);
+                let hi = end.min(v.end);
+                let mut a = lo;
+                while a < hi {
+                    let l4 = table(self.pml4)[((a >> 39) & 511) as usize];
+                    if l4 & P == 0 { a = ((a >> 39) + 1) << 39; continue }
+                    let l3 = table(l4 & ADDR_MASK)[((a >> 30) & 511) as usize];
+                    if l3 & P == 0 { a = ((a >> 30) + 1) << 30; continue }
+                    let pd = table(l3 & ADDR_MASK)[((a >> 21) & 511) as usize];
+                    if pd & P == 0 { a = ((a >> 21) + 1) << 21; continue }
+                    if pd & PS != 0 {
+                        need_write = true;
+                        break 'vma_read;
+                    }
+                    let pt = table(pd & ADDR_MASK);
+                    let next_2m = (((a >> 21) + 1) << 21).min(hi);
+                    while a < next_2m {
+                        let i = ((a >> 12) & 511) as usize;
+                        let atom = unsafe { &*(pt.as_ptr().add(i) as *const AtomicU64) };
+                        if atom.load(Ordering::Relaxed) & (P | SW_PROTNONE) != 0 {
+                            let old = atom.swap(0, Ordering::AcqRel);
+                            if old & (P | SW_PROTNONE) != 0 {
+                                if old & SW_MMIO == 0 {
+                                    gather.push(((old & ADDR_MASK) >> 12) as usize);
+                                }
+                                if old & P != 0 && flushed < TLB_SINGLE_PAGE_CEILING { unsafe { cpu::invlpg(a) }; }
+                                flushed += 1;
+                            }
                         }
+                        a += 4096;
                     }
                 }
             }
-            a += 4096;
         }
-        if flushed >= 4 { flush_all(); }
-        if flushed > 0 {
+
+        // Fallback under exclusive write lock: stamps VMA_NOHUGEPAGE once on sub-2M arenas
+        // and handles 2 MiB THP unmap (whole-page free without splitting) or split.
+        if need_write {
+            let mut w = self.inner.write();
+            let first = w.vmas.range(..=start).next_back().map(|(&s, _)| s).unwrap_or(start);
+            for (_, v) in w.vmas.range_mut(first..end) {
+                if v.end <= start { continue }
+                if v.start >= end { break }
+                if v.file.is_some() || v.flags & MAP_SHARED != 0 { continue }
+                if sub_huge { v.flags |= VMA_NOHUGEPAGE; }
+                let lo = start.max(v.start);
+                let hi = end.min(v.end);
+                let mut a = lo;
+                while a < hi {
+                    let l4 = table(self.pml4)[((a >> 39) & 511) as usize];
+                    if l4 & P == 0 { a = ((a >> 39) + 1) << 39; continue }
+                    let l3 = table(l4 & ADDR_MASK)[((a >> 30) & 511) as usize];
+                    if l3 & P == 0 { a = ((a >> 30) + 1) << 30; continue }
+                    let pd = &mut table(l3 & ADDR_MASK)[((a >> 21) & 511) as usize];
+                    if *pd & P == 0 { a = ((a >> 21) + 1) << 21; continue }
+                    if *pd & PS != 0 {
+                        if a & (HUGE - 1) == 0 && a + HUGE <= hi {
+                            let e = *pd;
+                            *pd = 0;
+                            unsafe { cpu::invlpg(a) };
+                            gather.push_huge(e);
+                            huge_zapped = true;
+                            a += HUGE;
+                            continue;
+                        }
+                        if paging::split_huge(pd).is_none() { a += 4096; continue }
+                    }
+                    let pt = table(*pd & ADDR_MASK);
+                    let next_2m = (((a >> 21) + 1) << 21).min(hi);
+                    while a < next_2m {
+                        let i = ((a >> 12) & 511) as usize;
+                        let e = pt[i];
+                        if e & (P | SW_PROTNONE) != 0 {
+                            pt[i] = 0;
+                            if e & SW_MMIO == 0 {
+                                gather.push(((e & ADDR_MASK) >> 12) as usize);
+                            }
+                            if e & P != 0 && flushed < TLB_SINGLE_PAGE_CEILING { unsafe { cpu::invlpg(a) }; }
+                            flushed += 1;
+                        }
+                        a += 4096;
+                    }
+                }
+            }
+        }
+
+        if flushed >= TLB_SINGLE_PAGE_CEILING { flush_all(); }
+        if flushed > 0 || huge_zapped {
             self.shootdown_others(start, end);
             gather.free_all();
         }
@@ -806,10 +1291,103 @@ impl Mm {
         }
         out
     }
+
+    /// Read or write bytes in another (or current) address space, demand-faulting
+    /// valid pages and honoring `force` (`FOLL_FORCE`: allows COW writes to private
+    /// read-only pages such as `.text` for `PTRACE_POKETEXT` breakpoints).
+    /// Returns the number of bytes transferred (short transfer if an unmapped/inaccessible
+    /// address is reached after transferring >= 1 byte, or `Err(EFAULT)` if 0 bytes).
+    pub fn access_remote(&self, mut addr: u64, buf: &mut [u8], write: bool, force: bool) -> KResult<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut done = 0usize;
+        let mut need_flush: Option<(u64, u64)> = None;
+        while done < buf.len() {
+            if addr >= USER_END {
+                break;
+            }
+            let page = addr & !4095;
+            let off = (addr & 4095) as usize;
+            let n = (buf.len() - done).min(4096 - off);
+            let mut inner = self.inner.write();
+            let Some(vma) = find_vma(&inner.vmas, page).cloned() else {
+                break;
+            };
+            if vma.prot == 0 && !force {
+                break;
+            }
+            if write && !force && (vma.prot & PROT_WRITE == 0) {
+                break;
+            }
+            // Demand-fault the page in (only pass write=true if VMA permits writes;
+            // forced writes to RO private pages perform COW explicitly below).
+            let fault_w = write && (vma.prot & PROT_WRITE != 0);
+            if self.fault_locked(&mut inner, page, fault_w, false).is_err() {
+                break;
+            }
+            let Some(pte) = paging::walk(self.pml4, page, false) else {
+                break;
+            };
+            if *pte & P == 0 {
+                break;
+            }
+            let mut pfn = ((*pte & ADDR_MASK) >> 12) as usize;
+            if write && !vma.shared() && (*pte & W == 0) {
+                // Forced COW on a read-only private page (e.g. PTRACE_POKETEXT on .text).
+                if pfn == zero_pfn() || frame::refcount(pfn) > 1 {
+                    let np = frame::alloc_page().ok_or(ENOMEM)?;
+                    unsafe { core::ptr::copy_nonoverlapping(page_ptr(pfn), page_ptr(np), PAGE_SIZE) };
+                    let flags = *pte & !ADDR_MASK;
+                    *pte = ((np as u64) << 12) | flags;
+                    frame::put(pfn);
+                    pfn = np;
+                    need_flush = Some(match need_flush {
+                        Some((s, e)) => (s.min(page), e.max(page + 4096)),
+                        None => (page, page + 4096),
+                    });
+                }
+            }
+            unsafe {
+                let dst_ptr = page_ptr(pfn).add(off);
+                if write {
+                    core::ptr::copy_nonoverlapping(buf.as_ptr().add(done), dst_ptr, n);
+                } else {
+                    core::ptr::copy_nonoverlapping(dst_ptr, buf.as_mut_ptr().add(done), n);
+                }
+            }
+            drop(inner);
+            done += n;
+            addr = match addr.checked_add(n as u64) {
+                Some(a) => a,
+                None => break,
+            };
+        }
+        if let Some((start, end)) = need_flush {
+            // Bump tlb_gen unconditionally so PCID reloads stale RO mappings when
+            // switching back to this Mm (even on UP), and shoot down active CPUs.
+            self.tlb_gen.fetch_add(1, Ordering::SeqCst);
+            if gdt::percpu().active_mm == (self as *const Mm as u64) {
+                let mut a = start;
+                while a < end {
+                    unsafe { cpu::invlpg(a) };
+                    a += 4096;
+                }
+            }
+            self.shootdown_others(start, end);
+        }
+        if done == 0 { Err(EFAULT) } else { Ok(done) }
+    }
 }
 
 impl Drop for Mm {
     fn drop(&mut self) {
+        let _p = crate::prof::span(crate::prof::P::MmDrop);
+        let pml4 = self.pml4;
+        let dirty = Self::collect_dirty_in_range(pml4, self.inner.get_mut(), 0, USER_END);
+        if !dirty.is_empty() {
+            let _ = Self::flush_dirty(dirty);
+        }
         if gdt::percpu().active_mm == (self as *const Mm as u64) {
             switch_to_kernel_mm();
         }
@@ -926,12 +1504,12 @@ impl Mm {
                 if e & SW_MMIO == 0 {
                     gather.push(((e & ADDR_MASK) >> 12) as usize);
                 }
-                if flushed < 4 { unsafe { cpu::invlpg(a) }; }
+                if flushed < TLB_SINGLE_PAGE_CEILING { unsafe { cpu::invlpg(a) }; }
                 flushed += 1;
             }
             a += 4096;
         }
-        if flushed >= 4 { flush_all(); }
+        if flushed >= TLB_SINGLE_PAGE_CEILING { flush_all(); }
         if flushed > 0 || huge_zapped {
             self.shootdown_others(start, end);
             gather.free_all();

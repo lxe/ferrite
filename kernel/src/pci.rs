@@ -32,6 +32,22 @@ impl Dev {
     pub fn map_bar(&self, bar: usize, off: u64, len: u64) -> u64 {
         crate::mm::paging::ioremap(self.bars[bar].addr + off, len, false)
     }
+    /// Map `len` bytes at `off` inside memory BAR `bar` (write-combining).
+    pub fn map_bar_wc(&self, bar: usize, off: u64, len: u64) -> u64 {
+        crate::mm::paging::ioremap(self.bars[bar].addr + off, len, true)
+    }
+    /// Number of entries in the MSI-X table, or 0 if MSI-X is unsupported.
+    pub fn msix_table_size(&self) -> usize {
+        let Some(c) = self.cap(0x11) else { return 0 };
+        ((self.r16(c + 2) & 0x7ff) as usize) + 1
+    }
+    /// Disable MSI-X (mask function and clear enable bit).
+    pub fn disable_msix(&self) {
+        if let Some(c) = self.cap(0x11) {
+            let ctl = self.r16(c + 2);
+            self.w16(c + 2, (ctl & !0x8000) | 0x4000);
+        }
+    }
     /// Turn on MSI (PCI cap 0x05) delivering a single vector `vec`; INTx off.
     pub fn enable_msi(&self, vec: u8) -> bool {
         let Some(c) = self.cap(0x05) else { return false };
@@ -58,22 +74,32 @@ impl Dev {
     }
     /// Turn on MSI-X with `vectors[i]` delivered for table entry i; INTx off.
     pub fn enable_msix(&self, vectors: &[u8]) -> bool {
+        let entries: Vec<(u8, usize)> = vectors.iter().map(|&v| (v, crate::arch::gdt::cpu_id() as usize)).collect();
+        self.enable_msix_affinity(&entries)
+    }
+    /// Turn on MSI-X with `(vec, cpu_id)` delivered for each table entry i; unused entries masked.
+    pub fn enable_msix_affinity(&self, entries: &[(u8, usize)]) -> bool {
         let Some(c) = self.cap(0x11) else { return false };
         let ctl = self.r16(c + 2);
         let n = (ctl & 0x7ff) as usize + 1;
-        if vectors.len() > n { return false }
+        if entries.len() > n { return false }
         let t = self.r32(c + 4);
         let table = self.map_bar((t & 7) as usize, (t & !7) as u64, n as u64 * 16);
         // mask the function while programming, then enable
         self.w16(c + 2, ctl | 0xC000);
-        for (i, &v) in vectors.iter().enumerate() {
-            let (addr, data) = crate::irq::msi_message(v);
+        for i in 0..n {
             let e = (table + i as u64 * 16) as *mut u32;
-            unsafe {
-                core::ptr::write_volatile(e, addr as u32);
-                core::ptr::write_volatile(e.add(1), (addr >> 32) as u32);
-                core::ptr::write_volatile(e.add(2), data);
-                core::ptr::write_volatile(e.add(3), 0);
+            if i < entries.len() {
+                let (v, cpu) = entries[i];
+                let (addr, data) = crate::irq::msi_message_cpu(v, cpu);
+                unsafe {
+                    core::ptr::write_volatile(e, addr as u32);
+                    core::ptr::write_volatile(e.add(1), (addr >> 32) as u32);
+                    core::ptr::write_volatile(e.add(2), data);
+                    core::ptr::write_volatile(e.add(3), 0);
+                }
+            } else {
+                unsafe { core::ptr::write_volatile(e.add(3), 1); }
             }
         }
         self.w16(c + 2, (ctl | 0x8000) & !0x4000);
@@ -86,6 +112,9 @@ impl Dev {
 
 static DEVS: Once<Vec<Arc<Dev>>> = Once::new();
 pub fn devices() -> &'static [Arc<Dev>] { DEVS.try_get().map(|v| v.as_slice()).unwrap_or(&[]) }
+pub fn find_bdf(bus: u8, dev: u8, func: u8) -> Option<Arc<Dev>> {
+    devices().iter().find(|d| d.bus == bus && d.dev == dev && d.func == func).cloned()
+}
 
 struct Ecam { base: u64, start: u8, end: u8, map: [u64; 256] }
 
@@ -99,7 +128,7 @@ impl Ecam {
     }
 }
 
-pub fn init(rsdp: u64) {
+pub fn init(rsdp: u64, mem: &[(u64, u64)]) {
     let Some(mcfg) = crate::bootinfo::acpi_table(rsdp, b"MCFG") else { crate::println!("pci: no MCFG"); DEVS.set(Vec::new()); return };
     let (base, start, end) = unsafe {
         let e = mcfg.add(44);
@@ -110,23 +139,66 @@ pub fn init(rsdp: u64) {
     let _ = start;
     let mut devs = Vec::new();
     scan_bus(&mut ecam, start, &mut devs);
+    assign_roms(&mut devs, mem, base);
     for d in &devs {
         crate::println!("pci: {} {:04x}:{:04x} class {:06x}", d.name(), d.vendor, d.device, d.class);
     }
+    crate::println!("pci: {} devices enumerated (ECAM {:#x})", devs.len(), base);
     DEVS.set(devs);
 }
 
-/// Hard PCI blocklist (bare-metal MSI Z690 safety): NEVER size BARs, enable
-/// decoding, or bind drivers to the host NVMe drives, SPI flash, or host NIC.
-const PCI_BLOCKLIST: &[(u8, u8, u8)] = &[
-    (0x72, 0x00, 0), // Arch root LUKS NVMe (SN8000S)
-    (0x02, 0x00, 0), // Windows NVMe (Samsung)
-    (0x00, 0x1f, 5), // Z690 SPI flash controller
-    (0x05, 0x00, 0), // Host NIC
+/// Give each ROM BAR the firmware left unassigned (OVMF leaves the e1000e's
+/// at 0xfffc0000, inside the flash) the lowest size-aligned address in the
+/// 32-bit host bridge window that no memory-map range or BAR uses, as Linux's
+/// pci_assign_unassigned_resources does; ROM decode stays off. With no AML
+/// for _CRS, the window runs from the end of the memory map below the lowest
+/// 32-bit BAR up to ECAM, or to the IOAPIC when ECAM lies below the BARs.
+fn assign_roms(devs: &mut [Arc<Dev>], mem: &[(u64, u64)], ecam: u64) {
+    let bars = || devs.iter().flat_map(|d| d.bars.iter().chain([&d.rom])).filter(|b| b.mmio && b.size != 0 && b.addr != 0);
+    let mut used: Vec<(u64, u64)> = mem.to_vec();
+    used.extend(bars().map(|b| (b.addr, b.addr + b.size)));
+    let lowest = bars().map(|b| b.addr).filter(|&a| a < 1 << 32).min().unwrap_or(ecam);
+    let start = mem.iter().map(|r| r.1).filter(|&e| e <= lowest).max().unwrap_or(0);
+    let end = if ecam > start && ecam < 0xfec0_0000 { ecam } else { 0xfec0_0000 };
+    let overlaps = |used: &[(u64, u64)], a: u64, e: u64, skip: (u64, u64)| used.iter().find(|r| **r != skip && r.0 < e && a < r.1).copied();
+    // the boot VGA device's ROM is the shadow copy at 0xc0000 (see sysfs)
+    let vga = devs.iter().position(|d| d.class >> 8 == 0x0300);
+    for (i, d) in devs.iter_mut().enumerate() {
+        let (addr, size) = (d.rom.addr, d.rom.size);
+        if Some(i) == vga { continue }
+        if size == 0 || (addr != 0 && addr + size <= 0xfec0_0000 && overlaps(&used, addr, addr + size, (addr, addr + size)).is_none()) { continue }
+        let mut a = (start + size - 1) & !(size - 1);
+        while a + size <= end {
+            match overlaps(&used, a, a + size, (addr, addr + size)) { Some(r) => a = (r.1 + size - 1) & !(size - 1), None => break }
+        }
+        if a + size > end { continue }
+        let Some(d) = Arc::get_mut(d) else { continue };
+        d.w32(0x30, a as u32);
+        d.rom.addr = a;
+        used.push((a, a + size));
+        crate::println!("pci: {} ROM {:#x} unassigned; assigned [{:#x}-{:#x}]", d.name(), addr, a, a + size - 1);
+    }
+}
+
+/// Devices on the owner's MSI MEG Z690 ACE that ferrite never touches beyond
+/// reading their IDs: no BAR sizing, no decode enable, no driver. Matched by
+/// model (vendor, device, subsystem vendor, subsystem device from config
+/// space), not by bus position, which shifts when cards are added. NVMe drives
+/// expose no serial number in config space, so a drive is blocked by model;
+/// drives ferrite may use are protected by the NVMe write grant instead
+/// (nvme/policy.rs).
+const PCI_BLOCKLIST: &[(u16, u16, u16, u16, &str)] = &[
+    (0x15b7, 0x5049, 0x15b7, 0x5049, "WD SN850X / SanDisk SN8000S NVMe (the Linux LUKS drive)"),
+    (0x8086, 0x7aa4, 0x1462, 0x7d27, "Z690 SPI flash controller (the board firmware)"),
 ];
 
-fn is_blocklisted(bus: u8, dev: u8, func: u8) -> bool {
-    PCI_BLOCKLIST.iter().any(|&(b, d, f)| b == bus && d == dev && f == func)
+/// Config space header at `cfg`: the blocklist entry it matches.
+fn blocklisted(cfg: u64) -> Option<&'static str> {
+    let id = unsafe { core::ptr::read_volatile(cfg as *const u32) };
+    let sub = unsafe { core::ptr::read_volatile((cfg + 0x2c) as *const u32) };
+    PCI_BLOCKLIST.iter()
+        .find(|e| (e.0, e.1, e.2, e.3) == (id as u16, (id >> 16) as u16, sub as u16, (sub >> 16) as u16))
+        .map(|e| e.4)
 }
 
 fn scan_bus(ecam: &mut Ecam, bus: u8, out: &mut Vec<Arc<Dev>>) {
@@ -137,10 +209,10 @@ fn scan_bus(ecam: &mut Ecam, bus: u8, out: &mut Vec<Arc<Dev>>) {
             let cfg = b + ((dev as u64) << 15) + ((func as u64) << 12);
             let id = unsafe { core::ptr::read_volatile(cfg as *const u32) };
             if id & 0xffff == 0xffff { if func == 0 { break } continue }
-            if is_blocklisted(bus, dev, func) {
-                let hdr = unsafe { core::ptr::read_volatile((cfg + 0x0e) as *const u8) };
-                crate::println!("pci: 0000:{:02x}:{:02x}.{} {:04x}:{:04x} BLOCKLISTED (untouched)",
-                    bus, dev, func, id as u16, (id >> 16) as u16);
+            let hdr = unsafe { core::ptr::read_volatile((cfg + 0x0e) as *const u8) };
+            if let Some(why) = (hdr & 0x7f == 0).then(|| blocklisted(cfg)).flatten() {
+                crate::println!("pci: 0000:{:02x}:{:02x}.{} {:04x}:{:04x} BLOCKLISTED (untouched): {}",
+                    bus, dev, func, id as u16, (id >> 16) as u16, why);
                 if func == 0 && (hdr & 0x80) == 0 { break }
                 continue;
             }
@@ -269,6 +341,29 @@ pub fn sysfs(root: &Arc<dyn crate::fs::Inode>) {
             s.into_bytes()
         }));
         file("config", alloc::boxed::Box::new(|d| d.config()));
+        let is_boot_vga = Some(d.name()) == boot_vga();
+        file("boot_vga", alloc::boxed::Box::new(move |_| if is_boot_vga { b"1\n".to_vec() } else { b"0\n".to_vec() }));
+        let is_nv_gpu = d.vendor == 0x10de && ((d.class >> 16) & 0xff) == 0x03;
+        file("uevent", alloc::boxed::Box::new(move |d| {
+            let mut s = alloc::string::String::new();
+            if is_nv_gpu { s += "DRIVER=nvidia\n"; }
+            s += &format!("PCI_CLASS={:X}\n", d.class);
+            s += &format!("PCI_ID={:04X}:{:04X}\n", d.vendor, d.device);
+            s += &format!("PCI_SUBSYS_ID={:04X}:{:04X}\n", d.sub_vendor, d.sub_device);
+            s += &format!("PCI_SLOT_NAME={}\n", d.name());
+            s.into_bytes()
+        }));
+        if let Some(t) = dir.as_any().downcast_ref::<crate::fs::tmpfs::TmpDir>() {
+            t.insert(b"subsystem", Symlink::new(b"../../../bus/pci"));
+            if is_nv_gpu {
+                let drv = mk(&mk(&mk(root, "bus"), "pci"), "drivers");
+                let nv_drv = mk(&drv, "nvidia");
+                if let Some(dt) = nv_drv.as_any().downcast_ref::<crate::fs::tmpfs::TmpDir>() {
+                    dt.insert(n.as_bytes(), Symlink::new(format!("../../../../devices/pci0000:00/{n}").as_bytes()));
+                }
+                t.insert(b"driver", Symlink::new(b"../../../bus/pci/drivers/nvidia"));
+            }
+        }
         if let Some(t) = bus.as_any().downcast_ref::<crate::fs::tmpfs::TmpDir>() {
             t.insert(n.as_bytes(), Symlink::new(format!("../../../devices/pci0000:00/{n}").as_bytes()));
         }
@@ -278,4 +373,23 @@ pub fn sysfs(root: &Arc<dyn crate::fs::Inode>) {
 /// The first display controller, which firmware set up as the console.
 pub fn boot_vga() -> Option<alloc::string::String> {
     devices().iter().find(|d| d.class >> 8 == 0x0300).map(|d| d.name())
+}
+
+/// Silence DMA and interrupts on every enumerated (non-blocklisted) PCI device
+/// right before `kexec` relocates and enters a new kernel image.
+pub fn quiesce_all() {
+    for d in devices() {
+        // Leave the display controller's memory decode untouched so GOP efifb stays visible,
+        // while clearing Bus Master (bit 2) and setting INTx Disable (bit 10) everywhere.
+        let cmd = d.r16(4);
+        d.w16(4, (cmd & !0x0004) | 0x0400);
+        if let Some(c) = d.cap(0x11) {
+            let ctl = d.r16(c + 2);
+            d.w16(c + 2, (ctl & !0x8000) | 0x4000);
+        }
+        if let Some(c) = d.cap(0x05) {
+            let ctl = d.r16(c + 2);
+            d.w16(c + 2, ctl & !0x0001);
+        }
+    }
 }

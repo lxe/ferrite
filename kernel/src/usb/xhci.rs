@@ -18,10 +18,12 @@ const TRB_STATUS: u32 = 4;
 const TRB_ISOCH: u32 = 5;
 const TRB_LINK: u32 = 6;
 const TRB_ENABLE_SLOT: u32 = 9;
+const TRB_DISABLE_SLOT: u32 = 10;
 const TRB_ADDRESS_DEV: u32 = 11;
 const TRB_CONFIG_EP: u32 = 12;
 const TRB_EVAL_CTX: u32 = 13;
 const TRB_RESET_EP: u32 = 14;
+const TRB_STOP_EP: u32 = 15;
 const TRB_SET_TR_DEQ: u32 = 16;
 
 const EV_TRANSFER: u32 = 32;
@@ -107,8 +109,9 @@ impl Ring {
 }
 
 pub type IntrCallback = fn(slot: u8, ep_dci: u8, data: &[u8]);
-/// Generic completion callback for async (e.g. Isochronous audio) endpoints: (slot, dci, cc, residual).
-pub type XferCallback = fn(slot: u8, ep_dci: u8, cc: u8, residual: u32);
+/// Generic completion callback for async (e.g. Isochronous audio/video) endpoints:
+/// `(slot, dci, trb_pa, cc, residual)`. `trb_pa == 0` for ring underrun/overrun advisory events.
+pub type XferCallback = fn(slot: u8, ep_dci: u8, trb_pa: u64, cc: u8, residual: u32);
 
 struct IntrEndpoint {
     slot: u8,
@@ -171,11 +174,46 @@ struct XhciInner {
 }
 unsafe impl Send for XhciInner {}
 
+/// Sleeping mutex for serializing USB commands/control transfers WITHOUT
+/// disabling CPU interrupts during 50-500 ms USB hardware waits.
+struct UsbMutex {
+    held: SpinLock<bool>,
+    wq: WaitQueue,
+}
+struct UsbMutexGuard<'a>(&'a UsbMutex);
+impl UsbMutex {
+    const fn new() -> Self { Self { held: SpinLock::new(false), wq: WaitQueue::new() } }
+    fn lock(&self) -> UsbMutexGuard<'_> {
+        loop {
+            {
+                let mut h = self.held.lock();
+                if !*h { *h = true; return UsbMutexGuard(self); }
+            }
+            if cpu::irqs_enabled() && crate::task::kthread::ready() && crate::task::current().tid != 0 {
+                let _ = crate::task::wait::wait_until(&[&self.wq], None, || {
+                    let mut h = self.held.lock();
+                    if !*h { *h = true; Some(()) } else { None }
+                });
+                return UsbMutexGuard(self);
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+impl Drop for UsbMutexGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.held.lock() = false;
+        self.0.wq.wake_one();
+    }
+}
+
 pub struct Xhci {
     pub pci: Arc<Dev>,
     pub max_ports: u8,
+    pub started_ns: AtomicU64,
     inner: SpinLock<XhciInner>,
-    cmd_lock: SpinLock<()>,
+    cmd_lock: UsbMutex,
+    pending_ports: SpinLock<Vec<u8>>,
     wq: WaitQueue,
     irq_count: AtomicU64,
     use_irqs: AtomicBool,
@@ -223,9 +261,10 @@ impl XhciInner {
         }
     }
 
-    fn poll_events_locked(&mut self) -> (Vec<(IntrCallback, u8, u8, Vec<u8>)>, Vec<(XferCallback, u8, u8, u8, u32)>) {
+    fn poll_events_locked(&mut self) -> (Vec<(IntrCallback, u8, u8, Vec<u8>)>, Vec<(XferCallback, u8, u8, u64, u8, u32)>, Vec<u8>) {
         let mut callbacks = Vec::new();
         let mut async_cbs = Vec::new();
+        let mut port_events = Vec::new();
         let mut processed = false;
         loop {
             let trb = unsafe { core::ptr::read_volatile(self.ev_va.add(self.ev_deq)) };
@@ -262,10 +301,15 @@ impl XhciInner {
                         // Re-arm immediately for continuous HID reports
                         self.arm_intr_trb(slot, dci, dma_pa, max_pkt);
                     } else if let Some(ae) = self.async_eps.iter().find(|e| e.slot == slot && e.dci == dci) {
-                        async_cbs.push((ae.cb, slot, dci, cc, residual));
+                        async_cbs.push((ae.cb, slot, dci, trb.param, cc, residual));
                     }
                 }
-                EV_PORT_STATUS => {}
+                EV_PORT_STATUS => {
+                    let port = ((trb.param >> 24) & 0xff) as u8;
+                    if port > 0 && !port_events.contains(&port) {
+                        port_events.push(port);
+                    }
+                }
                 _ => {}
             }
             self.ev_deq += 1;
@@ -286,14 +330,31 @@ impl XhciInner {
                 w32(self.rt + 0x20, iman | 1); // W1C IP, preserve IE
             }
         }
-        (callbacks, async_cbs)
+        (callbacks, async_cbs, port_events)
     }
 }
 
 impl Xhci {
-    fn dispatch_cbs(cbs: (Vec<(IntrCallback, u8, u8, Vec<u8>)>, Vec<(XferCallback, u8, u8, u8, u32)>)) {
+    fn dispatch_cbs(&self, cbs: (Vec<(IntrCallback, u8, u8, Vec<u8>)>, Vec<(XferCallback, u8, u8, u64, u8, u32)>, Vec<u8>)) {
         for (cb, slot, dci, data) in cbs.0 { cb(slot, dci, &data); }
-        for (cb, slot, dci, cc, res) in cbs.1 { cb(slot, dci, cc, res); }
+        for (cb, slot, dci, trb_pa, cc, res) in cbs.1 { cb(slot, dci, trb_pa, cc, res); }
+        if !cbs.2.is_empty() {
+            // Route to USB's own dedicated usb_worker (never shared kworker!).
+            if crate::usb::worker_ready() {
+                for port in cbs.2 {
+                    crate::usb::enqueue_port_change(port);
+                }
+            } else {
+                let mut pp = self.pending_ports.lock();
+                for port in cbs.2 {
+                    if !pp.contains(&port) { pp.push(port); }
+                }
+            }
+        }
+    }
+
+    pub fn take_pending_ports(&self) -> Vec<u8> {
+        core::mem::take(&mut *self.pending_ports.lock())
     }
 
     fn drain_events(&self) {
@@ -301,7 +362,7 @@ impl Xhci {
             let mut g = self.inner.lock();
             g.poll_events_locked()
         };
-        Self::dispatch_cbs(cbs);
+        self.dispatch_cbs(cbs);
         self.wq.wake_all();
     }
 
@@ -317,12 +378,12 @@ impl Xhci {
                     let r = (g.cmd_res.cc, g.cmd_res.slot);
                     g.cmd_res.done = false;
                     drop(g);
-                    Self::dispatch_cbs(cbs);
+                    self.dispatch_cbs(cbs);
                     return Some(r);
                 }
                 cbs
             };
-            Self::dispatch_cbs(cbs);
+            self.dispatch_cbs(cbs);
             if time::now() >= deadline { return None }
             core::hint::spin_loop();
         }
@@ -340,12 +401,12 @@ impl Xhci {
                     g.sync_res.done = false;
                     g.sync_wait = None;
                     drop(g);
-                    Self::dispatch_cbs(cbs);
+                    self.dispatch_cbs(cbs);
                     return Some(r);
                 }
                 cbs
             };
-            Self::dispatch_cbs(cbs);
+            self.dispatch_cbs(cbs);
             let now = time::now();
             if now >= deadline {
                 let mut g = self.inner.lock();
@@ -413,6 +474,42 @@ impl Xhci {
         if cc == CC_SUCCESS && slot > 0 { Some(slot) } else { None }
     }
 
+    pub fn port_status(&self, port: u8) -> u32 {
+        let g = self.inner.lock();
+        if port == 0 || port > g.max_ports { return 0; }
+        r32(g.op + 0x400 + ((port as u64 - 1) * 0x10))
+    }
+
+    pub fn clear_port_change_bits(&self, port: u8) {
+        let addr = {
+            let g = self.inner.lock();
+            if port == 0 || port > g.max_ports { return; }
+            g.op + 0x400 + ((port as u64 - 1) * 0x10)
+        };
+        let cur = r32(addr);
+        // Preserve PP (bit 9), write 1 to RW1CS status change bits 17..23
+        let w1c = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21) | (1 << 22) | (1 << 23);
+        w32(addr, (cur & (1 << 9)) | (cur & w1c));
+    }
+
+    /// Tear down active endpoints and issue `DISABLE_SLOT` for a hot-unplugged USB device.
+    pub fn disable_slot(&self, slot: u8) {
+        if slot == 0 { return; }
+        let _cl = self.cmd_lock.lock();
+        {
+            let mut g = self.inner.lock();
+            g.intr_eps.retain(|e| e.slot != slot);
+            g.async_eps.retain(|e| e.slot != slot);
+            if (slot as usize) < g.slots.len() {
+                g.slots[slot as usize] = None;
+            }
+            g.cmd_res.done = false;
+            g.cmd_ring.push(0, 0, ((slot as u32) << 24) | (TRB_DISABLE_SLOT << 10));
+            g.ring_db(0, 0);
+        }
+        let _ = self.wait_cmd(500);
+    }
+
     /// Address a root or hub-downstream USB device (with xHCI Route String + TT Hub Slot/Port).
     pub fn address_device_ex(
         &self,
@@ -432,9 +529,12 @@ impl Xhci {
         let out_va = p2v(out_pa) as *mut u8;
         let in_va = p2v(in_pa) as *mut u8;
         let ep0_pa = ep0_ring.pa;
+        // xHCI 1.2 §4.3.2 Table 4-1: initial EP0 Max Packet Size is 8 (LS), 64 (FS/HS), 512 (SS).
+        // Using 64 for Full-Speed avoids Babble errors on devices with bMaxPacketSize0=64 (e.g. Keychron K3);
+        // enumerate_device shrinks via EVAL_CTX if bMaxPacketSize0 < 64.
         let mps: u32 = match speed {
             2 => 8,    // Low-Speed
-            1 => 8,    // Full-Speed (updated via EVAL_CTX if bMaxPacketSize0 != 8)
+            1 => 64,   // Full-Speed (shrunk via EVAL_CTX if bMaxPacketSize0 < 64)
             3 => 64,   // High-Speed
             _ => 512,  // SuperSpeed / SuperSpeed+
         };
@@ -592,8 +692,9 @@ impl Xhci {
         out
     }
 
-    /// Configure a non-EP0 endpoint (`dci` = ep_num*2 + dir_in) and allocate its transfer ring.
-    pub fn configure_endpoint(&self, slot: u8, dci: u8, ep_type: u8, max_pkt: u16, interval: u8, speed: u8) -> bool {
+    /// Configure (or reconfigure) a non-EP0 endpoint (`dci` = ep_num*2 + dir_in) and allocate its transfer ring.
+    /// `raw_max_pkt` may be the raw USB `wMaxPacketSize` descriptor field (including HS bits 12:11 additional transactions).
+    pub fn configure_endpoint(&self, slot: u8, dci: u8, ep_type: u8, raw_max_pkt: u16, interval: u8, speed: u8) -> bool {
         if dci < 2 || dci >= 32 { return false }
         let _cl = self.cmd_lock.lock();
         let Some(ring) = Ring::new() else { return false };
@@ -612,17 +713,25 @@ impl Xhci {
         };
         let is_isoch = ep_type == EP_ISOCH_IN || ep_type == EP_ISOCH_OUT;
         let is_periodic = is_isoch || ep_type == EP_INTR_IN || ep_type == EP_INTR_OUT;
+        let pkt_size = (raw_max_pkt & 0x7ff) as u32;
+        let max_burst: u32 = if speed == 3 && is_periodic { ((raw_max_pkt >> 11) & 0x3) as u32 } else { 0 };
         let cerr: u32 = if is_isoch { 0 } else { 3 }; // xHCI 4.8.2: Isoch endpoints MUST use CErr=0
-        let avg_trb = if is_periodic { max_pkt as u32 } else { 1024 };
-        let max_esit = if is_periodic { max_pkt as u32 } else { 0 };
+        let max_esit = if is_periodic { pkt_size * (max_burst + 1) } else { 0 };
+        let avg_trb = if is_periodic { max_esit } else { 1024 };
+        let old_ring_pa: Option<u64>;
         {
             let mut g = self.inner.lock();
             let csz = g.ctx_size;
-            let Some(Some(st)) = g.slots.get_mut(slot as usize) else { return false };
+            let Some(Some(st)) = g.slots.get_mut(slot as usize) else {
+                frame::put((ring_pa >> 12) as usize);
+                return false;
+            };
+            let drop_flag: u32 = if st.rings[dci as usize].is_some() { 1u32 << dci } else { 0 };
             let in_pa = st.in_ctx_pa;
             unsafe {
                 core::ptr::write_bytes(st.in_ctx_va, 0, 4096);
                 let icc = st.in_ctx_va as *mut u32;
+                icc.add(0).write_volatile(drop_flag);
                 icc.add(1).write_volatile(1 | (1u32 << dci)); // A0 | A<dci>
                 // Copy Slot Context from output context and bump Context Entries
                 core::ptr::copy_nonoverlapping(st.out_ctx_va, st.in_ctx_va.add(csz), csz);
@@ -634,20 +743,42 @@ impl Xhci {
                 // Populate Endpoint Context at offset (1 + dci) * csz
                 let ep = st.in_ctx_va.add((1 + dci as usize) * csz) as *mut u32;
                 ep.add(0).write_volatile(xhci_interval << 16);
-                ep.add(1).write_volatile((cerr << 1) | ((ep_type as u32) << 3) | ((max_pkt as u32) << 16));
+                ep.add(1).write_volatile(
+                    (cerr << 1)
+                        | ((ep_type as u32) << 3)
+                        | (max_burst << 8)
+                        | (pkt_size << 16),
+                );
                 ep.add(2).write_volatile((ring_pa as u32) | 1);
                 ep.add(3).write_volatile((ring_pa >> 32) as u32);
                 ep.add(4).write_volatile(avg_trb | (max_esit << 16));
             }
-            st.rings[dci as usize] = Some(ring);
+            old_ring_pa = st.rings[dci as usize].replace(ring).map(|r| r.pa);
             g.cmd_res.done = false;
             g.cmd_ring.push(in_pa, 0, (TRB_CONFIG_EP << 10) | ((slot as u32) << 24));
             g.ring_db(0, 0);
         }
-        matches!(self.wait_cmd(500), Some((CC_SUCCESS, _)))
+        let ok = matches!(self.wait_cmd(500), Some((CC_SUCCESS, _)));
+        if let Some(pa) = old_ring_pa {
+            frame::put((pa >> 12) as usize);
+        }
+        ok
     }
 
-    /// Register an interrupt-driven completion callback for an async endpoint (e.g. USB Audio Isoch OUT).
+    /// Stop an active endpoint (`TRB_STOP_EP`) so its DMA halts cleanly before teardown/reconfigure.
+    pub fn stop_endpoint(&self, slot: u8, dci: u8) -> bool {
+        if dci < 2 || dci >= 32 { return false }
+        let _cl = self.cmd_lock.lock();
+        {
+            let mut g = self.inner.lock();
+            g.cmd_res.done = false;
+            g.cmd_ring.push(0, 0, (TRB_STOP_EP << 10) | ((dci as u32) << 16) | ((slot as u32) << 24));
+            g.ring_db(0, 0);
+        }
+        matches!(self.wait_cmd(250), Some((CC_SUCCESS | 19, _))) // 19 = Context State Error (already stopped)
+    }
+
+    /// Register an interrupt-driven completion callback for an async endpoint (USB Audio / UVC Isoch).
     pub fn register_async_cb(&self, slot: u8, dci: u8, cb: XferCallback) {
         let mut g = self.inner.lock();
         if let Some(e) = g.async_eps.iter_mut().find(|x| x.slot == slot && x.dci == dci) {
@@ -657,16 +788,49 @@ impl Xhci {
         }
     }
 
-    /// Submit a single Isochronous TRB (Start Isoch ASAP, `SIA = 1`) for a DMA buffer at `phys_addr`
-    /// and ring doorbell `(slot, dci)`. Suitable for UAC1/UAC2 adaptive Isoch OUT audio streams.
-    pub fn submit_isoch(&self, slot: u8, dci: u8, phys_addr: u64, len: u32, ioc: bool) -> bool {
+    /// Unregister an async endpoint callback.
+    pub fn unregister_async_cb(&self, slot: u8, dci: u8) {
         let mut g = self.inner.lock();
-        let Some(Some(st)) = g.slots.get_mut(slot as usize) else { return false };
-        let Some(ring) = st.rings[dci as usize].as_mut() else { return false };
-        let flags = (TRB_ISOCH << 10) | (1u32 << 31) | if ioc { 1 << 5 } else { 0 }; // SIA=1, optional IOC
-        ring.push(phys_addr, len & 0x1ffff, flags);
+        g.async_eps.retain(|e| !(e.slot == slot && e.dci == dci));
+    }
+
+    /// Submit a single Isochronous TRB (`SIA = 1`) for a DMA buffer at `phys_addr`.
+    /// Returns the TRB's physical address (`trb_pa`) so completions can be matched 1:1.
+    pub fn submit_isoch(
+        &self,
+        slot: u8,
+        dci: u8,
+        phys_addr: u64,
+        len: u32,
+        pkt_size: u16,
+        ioc: bool,
+        isp: bool,
+        ring_db: bool,
+    ) -> Option<u64> {
+        let mut g = self.inner.lock();
+        let Some(Some(st)) = g.slots.get_mut(slot as usize) else { return None };
+        let Some(ring) = st.rings[dci as usize].as_mut() else { return None };
+        let tlbpc: u32 = if pkt_size > 0 && len > 0 {
+            (len.div_ceil(pkt_size as u32).saturating_sub(1)).min(15)
+        } else {
+            0
+        };
+        let flags = (TRB_ISOCH << 10)
+            | (1u32 << 31) // SIA=1 (Start Isoch ASAP)
+            | (tlbpc << 16)
+            | if ioc { 1 << 5 } else { 0 }
+            | if isp { 1 << 2 } else { 0 };
+        let trb_pa = ring.push(phys_addr, len & 0x1ffff, flags);
+        if ring_db {
+            g.ring_db(slot, dci as u32);
+        }
+        Some(trb_pa)
+    }
+
+    /// Ring the xHCI doorbell for `(slot, dci)` after enqueuing a batch of TRBs.
+    pub fn ring_doorbell(&self, slot: u8, dci: u8) {
+        let g = self.inner.lock();
         g.ring_db(slot, dci as u32);
-        true
     }
 
     /// Arm a continuous auto-rearming Interrupt IN endpoint (used by USB HID kbd/mouse).
@@ -895,9 +1059,12 @@ pub fn init() -> Option<Arc<Xhci>> {
         }
     }
 
+    // Register global XHCI handle BEFORE starting RUN|INTE so the very first MSI
+    // interrupt is always serviced and clears IMAN.IP / USBSTS.EINT!
     let ctrl = Arc::new(Xhci {
         pci: pci.clone(),
         max_ports,
+        started_ns: AtomicU64::new(0),
         inner: SpinLock::new(XhciInner {
             cap, op, rt, db, max_slots, max_ports, ctx_size,
             cmd_ring, ev_pa, ev_va, ev_deq: 0, ev_cycle: 1,
@@ -909,7 +1076,8 @@ pub fn init() -> Option<Arc<Xhci>> {
             intr_eps: Vec::new(),
             async_eps: Vec::new(),
         }),
-        cmd_lock: SpinLock::new(()),
+        cmd_lock: UsbMutex::new(),
+        pending_ports: SpinLock::new(Vec::new()),
         wq: WaitQueue::new(),
         irq_count: AtomicU64::new(0),
         use_irqs: AtomicBool::new(false),
@@ -920,6 +1088,7 @@ pub fn init() -> Option<Arc<Xhci>> {
     w32(op, (1 << 0) | (1 << 2));
     let dl = time::now() + 100_000_000;
     while r32(op + 0x04) & 1 != 0 && time::now() < dl { delay_us(100); }
+    ctrl.started_ns.store(time::now(), Ordering::Release);
 
     crate::println!(
         "xhci: {} {:04x}:{:04x} v{}.{:02x} ({} ports, {} slots, csz={}, {} vec {})",

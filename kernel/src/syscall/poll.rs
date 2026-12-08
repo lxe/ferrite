@@ -214,12 +214,34 @@ impl Inode for Epoll {
     fn stat(&self) -> Stat { Stat { dev: 11, ino: self.ino, mode: 0o600, nlink: 1, ..Default::default() } }
     fn seekable(&self) -> bool { false }
     fn poll(&self, _f: &File) -> u32 {
-        let st = self.inner.lock();
-        for &fd in st.ready.iter().chain(st.always_poll.iter()) {
-            if let Some(it) = st.items.get(&fd) {
-                if it.disabled { continue }
-                if let Some(f) = it.file.upgrade() { if f.inode.poll(&f) & it.events != 0 { return POLLIN } }
+        // Snapshot candidate files under `inner`, then drop the lock before calling
+        // `inode.poll()` to avoid AB-BA deadlocks with `WaitQueue::wake_all -> Epoll::notify_ready`.
+        let mut stack: [Option<(Arc<File>, u32)>; 32] = [const { None }; 32];
+        let mut nstack = 0usize;
+        let mut heap: Vec<(Arc<File>, u32)> = Vec::new();
+        {
+            let st = self.inner.lock();
+            for &fd in st.ready.iter().chain(st.always_poll.iter()) {
+                if let Some(it) = st.items.get(&fd) {
+                    if it.disabled { continue }
+                    if let Some(f) = it.file.upgrade() {
+                        if nstack < stack.len() {
+                            stack[nstack] = Some((f, it.events));
+                            nstack += 1;
+                        } else {
+                            heap.push((f, it.events));
+                        }
+                    }
+                }
             }
+        }
+        for slot in &mut stack[..nstack] {
+            if let Some((f, ev)) = slot.take() {
+                if f.inode.poll(&f) & ev != 0 { return POLLIN }
+            }
+        }
+        for (f, ev) in heap {
+            if f.inode.poll(&f) & ev != 0 { return POLLIN }
         }
         0
     }
@@ -290,7 +312,7 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, ev: u64) -> R {
                     seen,
                     in_ready: true,
                 });
-                if !was_ready { st.ready.push_back(fd); }
+                if !was_ready && !st.ready.contains(&fd) { st.ready.push_back(fd); }
                 if target.inode.wait_queue().is_none() && !st.always_poll.contains(&fd) {
                     st.always_poll.push(fd);
                 }
@@ -305,6 +327,7 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, ev: u64) -> R {
             let removed = {
                 let mut st = ep.inner.lock();
                 st.always_poll.retain(|&x| x != fd);
+                st.ready.retain(|&x| x != fd);
                 st.items.remove(&fd)
             };
             let old = removed.ok_or(ENOENT)?;
@@ -329,57 +352,156 @@ pub fn sys_epoll_pwait2(epfd: i32, evs: u64, max: i32, tmo: u64, mask: u64) -> R
 fn epoll_collect_into(ep: &Epoll, max: usize, out: &mut [(u32, u64)]) -> usize {
     const EPOLLONESHOT: u32 = 1 << 30;
     let limit = max.min(out.len());
-    let mut n = 0usize;
+    // Phase 1: pop ready candidates under `ep.inner.lock()` and clear `in_ready`.
+    // Any concurrent `notify_ready(fd)` while we poll without the lock will see
+    // `!in_ready` and re-queue `fd`, so no wakeup can be lost and we never hold
+    // `ep.inner` across `f.inode.poll(&f)` (preventing AB-BA deadlocks with
+    // `NET.lock()`, pipe/socket locks, etc.).
+    type Cand = (i32, Arc<File>, u32, u64, u64);
+    let mut cand_stack: [Option<Cand>; 64] = [const { None }; 64];
+    let mut ncand = 0usize;
+    let mut cand_heap: Vec<Cand> = Vec::new();
+    {
+        let mut st = ep.inner.lock();
+        if !st.always_poll.is_empty() {
+            let mut i = 0;
+            while i < st.always_poll.len() {
+                let fd = st.always_poll[i];
+                let keep = if let Some(it) = st.items.get_mut(&fd) {
+                    if it.file.strong_count() == 0 {
+                        false
+                    } else {
+                        if !it.in_ready { it.in_ready = true; st.ready.push_back(fd); }
+                        true
+                    }
+                } else { false };
+                if keep { i += 1; } else { st.always_poll.swap_remove(i); st.items.remove(&fd); }
+            }
+        }
+        let to_scan = st.ready.len();
+        for _ in 0..to_scan {
+            let Some(fd) = st.ready.pop_front() else { break };
+            let Some(it) = st.items.get_mut(&fd) else { continue };
+            it.in_ready = false;
+            let Some(f) = it.file.upgrade() else {
+                st.items.remove(&fd);
+                continue;
+            };
+            if it.disabled { continue }
+            let item = (fd, f, it.events, it.data, it.seen);
+            if ncand < cand_stack.len() {
+                cand_stack[ncand] = Some(item);
+                ncand += 1;
+            } else {
+                cand_heap.push(item);
+            }
+        }
+    }
+    if ncand == 0 && cand_heap.is_empty() {
+        return 0;
+    }
+
+    // Phase 2: poll each candidate WITHOUT holding `ep.inner.lock()`.
+    // Store poll results without writing to `out` yet; Phase 3 commits to `out`
+    // only for items that are still live (not deleted/modified concurrently) and
+    // deduplicates per-fd so `epoll_wait` never returns the same fd twice in one batch.
+    type Polled = (i32, Arc<File>, u32, u64, u32, u64); // (fd, file, events, data, ready_mask, new_seen)
+    let mut polled_stack: [Option<Polled>; 64] = [const { None }; 64];
+    let mut npolled = 0usize;
+    let mut polled_heap: Vec<Polled> = Vec::new();
     let mut requeue_stack = [0i32; 64];
     let mut nreq = 0usize;
     let mut requeue_heap: Vec<i32> = Vec::new();
-    let mut st = ep.inner.lock();
-    // Ensure any waitqueue-less items are checked (normally empty)
-    if !st.always_poll.is_empty() {
-        let mut i = 0;
-        while i < st.always_poll.len() {
-            let fd = st.always_poll[i];
-            let keep = if let Some(it) = st.items.get_mut(&fd) {
-                if it.file.strong_count() == 0 {
-                    false
-                } else {
-                    if !it.in_ready { it.in_ready = true; st.ready.push_back(fd); }
-                    true
+    let mut push_requeue = |fd: i32| {
+        if nreq < requeue_stack.len() { requeue_stack[nreq] = fd; nreq += 1; } else { requeue_heap.push(fd); }
+    };
+
+    let mut ready_count = 0usize;
+    let mut process = |cand: Cand| {
+        let (fd, f, events, data, seen) = cand;
+        if ready_count >= limit {
+            push_requeue(fd);
+            return;
+        }
+        let r = f.inode.poll(&f) & events;
+        if r == 0 { return }
+        let mut new_seen = seen;
+        if events & EPOLLET != 0 {
+            let g = f.inode.wait_queue().map(|w| w.generation()).unwrap_or(seen.wrapping_add(1));
+            if g == seen { return }
+            new_seen = g;
+        }
+        ready_count += 1;
+        let item = (fd, f, events, data, r, new_seen);
+        if npolled < polled_stack.len() {
+            polled_stack[npolled] = Some(item);
+            npolled += 1;
+        } else {
+            polled_heap.push(item);
+        }
+    };
+    for slot in &mut cand_stack[..ncand] {
+        if let Some(c) = slot.take() { process(c); }
+    }
+    for c in cand_heap {
+        process(c);
+    }
+
+    // Phase 3: under `ep.inner.lock()`, commit only still-live entries to `out`
+    // and re-arm level-triggered / overflow items without duplicates.
+    let mut n = 0usize;
+    if npolled > 0 || !polled_heap.is_empty() || nreq > 0 || !requeue_heap.is_empty() {
+        let mut st = ep.inner.lock();
+        let mut commit = |(fd, f, events, data, r, new_seen): Polled| {
+            if n >= limit {
+                if let Some(it) = st.items.get_mut(&fd) {
+                    if !it.disabled && !it.in_ready {
+                        it.in_ready = true;
+                        st.ready.push_back(fd);
+                    }
                 }
-            } else { false };
-            if keep { i += 1; } else { st.always_poll.swap_remove(i); st.items.remove(&fd); }
-        }
-    }
-    let to_scan = st.ready.len();
-    for _ in 0..to_scan {
-        if n >= limit { break }
-        let Some(fd) = st.ready.pop_front() else { break };
-        let Some(it) = st.items.get_mut(&fd) else { continue };
-        it.in_ready = false;
-        let Some(f) = it.file.upgrade() else {
-            st.items.remove(&fd);
-            continue;
+                return;
+            }
+            let Some(it) = st.items.get_mut(&fd) else { return };
+            if it.disabled || it.data != data { return }
+            let Some(cur_f) = it.file.upgrade() else {
+                st.items.remove(&fd);
+                return;
+            };
+            if !Arc::ptr_eq(&cur_f, &f) { return }
+            if events & EPOLLET != 0 {
+                it.seen = new_seen;
+            }
+            out[n] = (r, it.data);
+            n += 1;
+            if it.events & EPOLLONESHOT != 0 {
+                it.disabled = true;
+            } else if it.events & EPOLLET == 0 && !it.in_ready {
+                it.in_ready = true;
+                st.ready.push_back(fd);
+            }
         };
-        if it.disabled { continue }
-        let r = f.inode.poll(&f) & it.events;
-        if r == 0 { continue }
-        if it.events & EPOLLET != 0 {
-            let g = f.inode.wait_queue().map(|w| w.generation()).unwrap_or(it.seen.wrapping_add(1));
-            if g == it.seen { continue }
-            it.seen = g;
+        for slot in &mut polled_stack[..npolled] {
+            if let Some(p) = slot.take() { commit(p); }
         }
-        out[n] = (r, it.data);
-        n += 1;
-        if it.events & EPOLLONESHOT != 0 {
-            it.disabled = true;
-        } else if it.events & EPOLLET == 0 {
-            // Level-triggered and still ready: re-arm in ready queue for next epoll_wait.
-            it.in_ready = true;
-            if nreq < requeue_stack.len() { requeue_stack[nreq] = fd; nreq += 1; } else { requeue_heap.push(fd); }
+        for p in polled_heap { commit(p); }
+        for &fd in &requeue_stack[..nreq] {
+            if let Some(it) = st.items.get_mut(&fd) {
+                if !it.disabled && !it.in_ready {
+                    it.in_ready = true;
+                    st.ready.push_back(fd);
+                }
+            }
+        }
+        for fd in requeue_heap {
+            if let Some(it) = st.items.get_mut(&fd) {
+                if !it.disabled && !it.in_ready {
+                    it.in_ready = true;
+                    st.ready.push_back(fd);
+                }
+            }
         }
     }
-    for &fd in &requeue_stack[..nreq] { st.ready.push_back(fd); }
-    for fd in requeue_heap { st.ready.push_back(fd); }
     n
 }
 
@@ -486,8 +608,36 @@ pub fn sys_eventfd2(init: u32, flags: u32) -> R {
 
 // ---------------- timerfd ----------------
 
-pub struct TimerFd { st: SpinLock<TfState>, wq: Arc<WaitQueue>, ino: u64, epoch: AtomicU64 }
-struct TfState { expirations: u64, deadline: u64, interval: u64, key: Option<crate::time::TimerKey> }
+const TFD_TIMER_ABSTIME: u32 = 1;
+const TFD_TIMER_CANCEL_ON_SET: u32 = 2;
+
+pub struct TimerFd {
+    clockid: i32,
+    st: SpinLock<TfState>,
+    wq: Arc<WaitQueue>,
+    ino: u64,
+    epoch: AtomicU64,
+}
+
+struct TfState {
+    expirations: u64,
+    deadline: u64,        // monotonic ns deadline (0 = disarmed)
+    abs_realtime_ns: u64, // absolute CLOCK_REALTIME target when armed with TFD_TIMER_ABSTIME
+    interval: u64,
+    cancel_on_set: bool,
+    canceled: bool,
+    key: Option<crate::time::TimerKey>,
+}
+
+impl Drop for TimerFd {
+    fn drop(&mut self) {
+        if let Some(k) = self.st.lock().key.take() {
+            crate::time::cancel_timer(k);
+        }
+        TIMERFDS.lock().remove(&self.ino);
+    }
+}
+
 impl TimerFd {
     fn arm(self: &Arc<Self>, deadline: u64) {
         let me = Arc::downgrade(self);
@@ -498,7 +648,17 @@ impl TimerFd {
             let rearm = {
                 let mut s = t.st.lock();
                 s.expirations += 1;
-                if s.interval > 0 { s.deadline += s.interval; Some(s.deadline) } else { s.deadline = 0; None }
+                if s.interval > 0 {
+                    s.deadline = s.deadline.saturating_add(s.interval);
+                    if s.abs_realtime_ns != 0 {
+                        s.abs_realtime_ns = s.abs_realtime_ns.saturating_add(s.interval);
+                    }
+                    Some(s.deadline)
+                } else {
+                    s.deadline = 0;
+                    s.abs_realtime_ns = 0;
+                    None
+                }
             };
             t.wq.wake_all();
             if let Some(d) = rearm { t.arm(d); }
@@ -506,6 +666,7 @@ impl TimerFd {
         self.st.lock().key = Some(k);
     }
 }
+
 impl Inode for TimerFd {
     fn stat(&self) -> Stat { Stat { dev: 11, ino: self.ino, mode: 0o600, nlink: 1, ..Default::default() } }
     fn seekable(&self) -> bool { false }
@@ -514,31 +675,112 @@ impl Inode for TimerFd {
         let nb = f.map(|f| f.nonblock()).unwrap_or(false);
         let v = wait_until(&[&*self.wq], None, || {
             let mut s = self.st.lock();
-            if s.expirations > 0 { let v = s.expirations; s.expirations = 0; Some(Ok(v)) } else if nb { Some(Err(EAGAIN)) } else { None }
+            if s.canceled {
+                s.canceled = false;
+                Some(Err(ECANCELED))
+            } else if s.expirations > 0 {
+                let v = s.expirations;
+                s.expirations = 0;
+                Some(Ok(v))
+            } else if nb {
+                Some(Err(EAGAIN))
+            } else {
+                None
+            }
         })??;
         buf.put(0, &v.to_ne_bytes())?;
         Ok(8)
     }
-    fn poll(&self, _f: &File) -> u32 { if self.st.lock().expirations > 0 { POLLIN | POLLRDNORM } else { 0 } }
+    fn poll(&self, _f: &File) -> u32 {
+        let s = self.st.lock();
+        if s.expirations > 0 || s.canceled { POLLIN | POLLRDNORM } else { 0 }
+    }
     fn wait_queue(&self) -> Option<&WaitQueue> { Some(&self.wq) }
     fn as_any(&self) -> &dyn Any { self }
 }
-static TIMERFDS: SpinLock<BTreeMap<u64, Arc<TimerFd>>> = SpinLock::new(BTreeMap::new());
+
+static TIMERFDS: SpinLock<BTreeMap<u64, alloc::sync::Weak<TimerFd>>> = SpinLock::new(BTreeMap::new());
+
+/// Called from `sys_clock_settime(CLOCK_REALTIME, ...)` to cancel or reschedule
+/// armed absolute `CLOCK_REALTIME` timerfds cleanly.
+pub fn on_realtime_change() {
+    let fds: Vec<Arc<TimerFd>> = {
+        let g = TIMERFDS.lock();
+        g.values().filter_map(|w| w.upgrade()).collect()
+    };
+    let now_mono = crate::time::now();
+    let now_rt = crate::time::realtime();
+    for t in fds {
+        if t.clockid != 0 { continue }
+        let mut wake = false;
+        let mut rearm_at: Option<u64> = None;
+        {
+            let mut s = t.st.lock();
+            if s.abs_realtime_ns == 0 { continue }
+            t.epoch.fetch_add(1, Ordering::Relaxed);
+            if let Some(k) = s.key.take() { crate::time::cancel_timer(k); }
+            if s.cancel_on_set {
+                s.deadline = 0;
+                s.abs_realtime_ns = 0;
+                s.canceled = true;
+                wake = true;
+            } else if s.abs_realtime_ns <= now_rt {
+                let past = now_rt - s.abs_realtime_ns;
+                if s.interval > 0 {
+                    let hits = 1 + past / s.interval;
+                    s.expirations = s.expirations.saturating_add(hits);
+                    let rem = s.interval - (past % s.interval);
+                    s.deadline = now_mono.saturating_add(rem);
+                    s.abs_realtime_ns = now_rt.saturating_add(rem);
+                    rearm_at = Some(s.deadline);
+                } else {
+                    s.expirations = s.expirations.saturating_add(1);
+                    s.deadline = 0;
+                    s.abs_realtime_ns = 0;
+                }
+                wake = true;
+            } else {
+                let delta = s.abs_realtime_ns - now_rt;
+                s.deadline = now_mono.saturating_add(delta);
+                rearm_at = Some(s.deadline);
+            }
+        }
+        if let Some(d) = rearm_at { t.arm(d); }
+        if wake { t.wq.wake_all(); }
+    }
+}
+
 pub fn sys_timerfd_create(clk: i32, flags: u32) -> R {
     if clk != 0 && clk != 1 && clk != 7 { return Err(EINVAL) }
     if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 { return Err(EINVAL) }
-    let t = Arc::new(TimerFd { st: SpinLock::new(TfState { expirations: 0, deadline: 0, interval: 0, key: None }), wq: Arc::new(WaitQueue::new()), ino: alloc_ino(), epoch: AtomicU64::new(0) });
-    TIMERFDS.lock().insert(t.ino, t.clone());
+    let t = Arc::new(TimerFd {
+        clockid: clk,
+        st: SpinLock::new(TfState {
+            expirations: 0,
+            deadline: 0,
+            abs_realtime_ns: 0,
+            interval: 0,
+            cancel_on_set: false,
+            canceled: false,
+            key: None,
+        }),
+        wq: Arc::new(WaitQueue::new()),
+        ino: alloc_ino(),
+        epoch: AtomicU64::new(0),
+    });
+    TIMERFDS.lock().insert(t.ino, Arc::downgrade(&t));
     let f = File::new(t, O_RDWR | (flags & O_NONBLOCK), b"anon_inode:[timerfd]".to_vec())?;
     Ok(current().fdt().lock().alloc(f, flags & O_CLOEXEC != 0)? as i64)
 }
+
 fn timerfd_of(fd: i32) -> KResult<Arc<TimerFd>> {
     let f = file(fd)?;
     let ino = f.inode.as_any().downcast_ref::<TimerFd>().ok_or(EINVAL)?.ino;
-    TIMERFDS.lock().get(&ino).cloned().ok_or(EINVAL)
+    TIMERFDS.lock().get(&ino).and_then(|w| w.upgrade()).ok_or(EINVAL)
 }
+
 pub fn sys_timerfd_settime(fd: i32, flags: u32, new: u64, old: u64) -> R {
-    if flags & !3 != 0 { return Err(EINVAL) }
+    if flags & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 { return Err(EINVAL) }
     let t = timerfd_of(fd)?;
     let v: [i64; 4] = uaccess::read(new)?;
     if v[0] < 0 || v[1] < 0 || v[1] >= 1_000_000_000 || v[2] < 0 || v[3] < 0 || v[3] >= 1_000_000_000 {
@@ -547,19 +789,53 @@ pub fn sys_timerfd_settime(fd: i32, flags: u32, new: u64, old: u64) -> R {
     if old != 0 { sys_timerfd_gettime(fd, old)?; }
     let interval = (v[0] as u64).saturating_mul(1_000_000_000).saturating_add(v[1] as u64);
     let value = (v[2] as u64).saturating_mul(1_000_000_000).saturating_add(v[3] as u64);
+    let abstime = (flags & TFD_TIMER_ABSTIME) != 0;
+    let cancel_on_set = abstime && (flags & TFD_TIMER_CANCEL_ON_SET) != 0 && t.clockid == 0;
+
     t.epoch.fetch_add(1, Ordering::Relaxed);
+    let mut wake = false;
+    let mut arm_deadline: Option<u64> = None;
     {
         let mut s = t.st.lock();
         if let Some(k) = s.key.take() { crate::time::cancel_timer(k); }
         s.expirations = 0;
         s.interval = interval;
         s.deadline = 0;
+        s.abs_realtime_ns = 0;
+        s.cancel_on_set = cancel_on_set;
+        s.canceled = false;
+
+        if value != 0 {
+            let now_mono = crate::time::now();
+            if abstime {
+                let now_clk = if t.clockid == 0 { crate::time::realtime() } else { now_mono };
+                if value <= now_clk {
+                    // Already-elapsed absolute deadline expires immediately (matching Linux).
+                    let past = now_clk - value;
+                    if interval > 0 {
+                        s.expirations = 1 + past / interval;
+                        let rem = interval - (past % interval);
+                        s.deadline = now_mono.saturating_add(rem);
+                        if t.clockid == 0 { s.abs_realtime_ns = now_clk.saturating_add(rem); }
+                        arm_deadline = Some(s.deadline);
+                    } else {
+                        s.expirations = 1;
+                    }
+                    wake = true;
+                } else {
+                    let delta = value - now_clk;
+                    s.deadline = now_mono.saturating_add(delta);
+                    if t.clockid == 0 { s.abs_realtime_ns = value; }
+                    arm_deadline = Some(s.deadline);
+                }
+            } else {
+                s.deadline = now_mono.saturating_add(value);
+                arm_deadline = Some(s.deadline);
+            }
+        }
     }
-    if value != 0 {
-        let d = if flags & 1 != 0 { value.saturating_sub(crate::time::realtime() * 0) } else { crate::time::now() + value };
-        t.st.lock().deadline = d;
-        t.arm(d);
-    }
+    if let Some(d) = arm_deadline { t.arm(d); }
+    if wake { t.wq.wake_all(); }
     Ok(0)
 }
 pub fn sys_timerfd_gettime(fd: i32, cur: u64) -> R {

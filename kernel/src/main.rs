@@ -7,6 +7,8 @@ extern crate alloc;
 #[macro_use]
 mod console;
 mod arch;
+mod drm;
+mod drm_sync;
 mod blk;
 mod bootinfo;
 mod errno;
@@ -15,19 +17,30 @@ mod fb_font;
 mod fs;
 mod input;
 mod irq;
+mod kexec;
+mod klog;
 mod mm;
 mod net;
+pub use net::{igc, inet, nic, virtio_net};
 mod pci;
 mod virtio;
-mod virtio_net;
-mod nic;
+mod nv_rs;
+mod nvme;
+mod pgo;
 mod prof;
-mod igc;
-mod inet;
 #[cfg(feature = "nvidia")]
 mod nvidia;
+// nvdriver's nv-rs-abi + nv-rs-core, compiled into OUT_DIR by build.rs (see nv_rs/mod.rs)
+#[cfg(feature = "nvdriver")]
+extern crate nv_rs_abi;
+#[cfg(feature = "nvdriver")]
+extern crate nv_rs_core;
+#[cfg(all(feature = "nvidia", feature = "nvdriver"))]
+compile_error!("features `nvidia` (NVIDIA's RM blob) and `nvdriver` (nv-rs-core) both own /dev/nvidia*: pick one");
 mod power;
 mod random;
+mod ns;
+mod seccomp;
 mod sound;
 mod sync;
 mod syscall;
@@ -45,12 +58,65 @@ use fs::Inode;
 static CMDLINE: sync::Once<&'static str> = sync::Once::new();
 pub fn cmdline() -> &'static str { CMDLINE.try_get().copied().unwrap_or("") }
 
+static ROOT_MOUNTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static DEFERRED_INIT_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static DEFERRED_INIT_PATH: sync::SpinLock<Option<alloc::vec::Vec<u8>>> = sync::SpinLock::new(None);
+static PANIC_DEPTH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Best-effort write of the kernel log ring (+ optional trailing message) to
+/// `/var/log/<basename>` on the mounted root filesystem and flush ext4/NVMe.
+pub fn persist_log(path: &[u8], extra: &str) {
+    if !ROOT_MOUNTED.load(core::sync::atomic::Ordering::Acquire) { return }
+    let mut data = console::kmsg_snapshot();
+    if !extra.is_empty() {
+        data.extend_from_slice(extra.as_bytes());
+    }
+    if data.is_empty() { return }
+    let root = fs::root();
+    let Ok(var) = root.lookup(b"var").or_else(|_| root.create(b"var", fs::S_IFDIR | 0o755, 0)) else { return };
+    let Ok(log) = var.lookup(b"log").or_else(|_| var.create(b"log", fs::S_IFDIR | 0o755, 0)) else { return };
+    let name = path.rsplit(|&b| b == b'/').next().unwrap_or(b"ferrite-panic.log");
+    let file = match log.lookup(name) {
+        Ok(f) => { let _ = f.truncate(0); f }
+        Err(_) => match log.create(name, fs::S_IFREG | 0o644, 0) {
+            Ok(f) => f,
+            Err(_) => return,
+        }
+    };
+    let mut off = 0usize;
+    while off < data.len() {
+        let Ok(n) = file.write_at(off as u64, &fs::IoSrc::K(&data[off..]), None) else { break };
+        if n == 0 { break }
+        off += n;
+    }
+    let _ = fs::ext4::sync_all(true);
+}
+
+#[cfg(feature = "nvidia")]
+pub fn trigger_deferred_init() {
+    DEFERRED_INIT_READY.store(true, core::sync::atomic::Ordering::Release);
+    unsafe { (*arch::smp::percpu_of(0)).need_resched.store(true, core::sync::atomic::Ordering::SeqCst); }
+    if arch::gdt::cpu_id() != 0 {
+        irq::send_ipi(arch::smp::apic_id_of(0), irq::RESCHED_VEC);
+    }
+}
+
+/// Called from CPU 0's `idle_loop`: launches PID 1 once deferred kthread init (NVIDIA RM/NVKMS) completes.
+pub fn poll_deferred_init() {
+    if !DEFERRED_INIT_READY.swap(false, core::sync::atomic::Ordering::AcqRel) { return }
+    let Some(path) = DEFERRED_INIT_PATH.lock().take() else { return };
+    cpu::irq_disable();
+    start_init(&path);
+    cpu::irq_enable();
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn kmain(start_info: u64) -> ! {
     console::init();
     console::port80(0x10);
     let bi = bootinfo::parse_pvh(start_info);
     CMDLINE.set(bi.cmdline);
+    klog::init_from_cmdline(bi.cmdline);
     let ram = &bi.ram[..bi.nram];
     let acpi = &bi.acpi[..bi.nacpi];
     for r in ram { println!("ram: {:#x}-{:#x}", r.0, r.1); }
@@ -69,10 +135,12 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     mm::vm::init();
     vdso::init();
     let (ioapic, cpus) = bootinfo::madt(bi.rsdp);
+    power::init(bi.rsdp);
+    bootinfo::disable_vtd_pmr(bi.rsdp);
     irq::init(ioapic);
     arch::smp::init(&cpus);
     console::port80(0x30);
-    pci::init(bi.rsdp);
+    pci::init(bi.rsdp, &bi.low[..bi.nlow]);
     let (np, nf) = mm::frame::stats();
     println!("ferrite: {} MiB RAM ({} MiB free), TSC {} MHz, {} CPU(s), cmdline '{}'",
         np * 4 / 1024, nf * 4 / 1024, time::tsc_khz() / 1000, cpus.len().max(1), bi.cmdline);
@@ -87,12 +155,21 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     syscall::fs::set_devtmpfs(devdir.clone());
     sysfs::init();
     pci::sysfs(&sysfs::root());
+    fb::sysfs();
+    klog::stage(1, 5, "DISPLAY & HARDWARE PROBE");
+    drm::init(bi.cmdline);
     console::port80(0x50);
+    nv_rs::probe();
+    klog::stage(2, 5, "STORAGE, USB, NETWORK & AUDIO");
+    nvme::init();
     usb::init();
     inet::init(bi.cmdline);
     sound::init();
     if bi.cmdline.split(' ').any(|a| a == "strace") { syscall::STRACE.store(true, core::sync::atomic::Ordering::Relaxed); }
-    if bi.initrd.1 > 0 {
+    klog::stage(3, 5, "ROOT FILESYSTEM");
+    let root_arg = bi.cmdline.split(' ').find_map(|a| a.strip_prefix("root="));
+    let root_fstype = bi.cmdline.split(' ').find_map(|a| a.strip_prefix("rootfstype=")).unwrap_or("ext4");
+    if root_arg.is_none() && bi.initrd.1 > 0 {
         let data = unsafe { core::slice::from_raw_parts(mm::p2v(bi.initrd.0) as *const u8, bi.initrd.1 as usize) };
         match fs::cpio::unpack(data) {
             Ok(n) => println!("ferrite: initramfs: {} entries", n),
@@ -100,7 +177,27 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         }
     }
     for d in [&b"dev"[..], b"proc", b"sys", b"tmp", b"run"] { let _ = root.create(d, fs::S_IFDIR | 0o755, 0); }
-    let _ = fs::mount(b"/dev", devdir, "devtmpfs", b"devtmpfs");
+    let _ = fs::mount(b"/dev", devdir.clone(), "devtmpfs", b"devtmpfs");
+    if let Some(root_dev_path) = root_arg {
+        let dev = blk::lookup_by_path(root_dev_path.as_bytes())
+            .unwrap_or_else(|e| panic!("root={} lookup failed: {:?}", root_dev_path, e));
+        let (disk_root, fstype_name) = match root_fstype {
+            "ext4" => (fs::ext4::mount(dev), "ext4"),
+            "vfat" | "fat32" => (fs::fat32::mount(dev), "vfat"),
+            other => panic!("unsupported rootfstype={}", other),
+        };
+        let disk_root = disk_root
+            .unwrap_or_else(|e| panic!("mount root={} ({}) failed: {:?}", root_dev_path, fstype_name, e));
+        let _ = fs::umount(b"/dev");
+        fs::set_root(disk_root.clone());
+        fs::set_root_mount_info(root_dev_path.as_bytes(), fstype_name);
+        if disk_root.lookup(b"dev").is_err() {
+            let _ = disk_root.create(b"dev", fs::S_IFDIR | 0o755, 0);
+        }
+        let _ = fs::mount(b"/dev", devdir, "devtmpfs", b"devtmpfs");
+        ROOT_MOUNTED.store(true, core::sync::atomic::Ordering::Release);
+        println!("ferrite: mounted root {} ({})", root_dev_path, fstype_name);
+    }
     tty::init();
     if let Some((rows, cols)) = fb::fbcon_winsize() {
         tty::set_console_winsize(rows, cols);
@@ -108,19 +205,48 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     console::port80(0x60);
 
     // tasks: the boot context becomes the idle task (and APs get their own idle tasks)
+    ns::init();
     let kmm = mm::vm::Mm::new().expect("kernel mm");
     task::process::KERNEL_MM.set(kmm.clone());
     let idle_proc = task::process::Process::new(0, alloc::sync::Weak::new(), 0, 0);
-    let idle_fs = Arc::new(sync::SpinLock::new(task::FsCtx { cwd: fs::root(), cwd_path: b"/".to_vec(), umask: 0o022 }));
+    let idle_fs = Arc::new(sync::SpinLock::new(task::FsCtx::new_root(fs::root())));
     let idle = task::Task::new(0, idle_proc.clone(), kmm.clone(), Arc::new(sync::LazyBrRwLock::new(fs::FdTable::new())), idle_fs.clone());
     idle.set_state(task::State::Running);
     task::sched::init_idle(idle);
     task::sched::start_aps(idle_proc, idle_fs, kmm);
+    task::kthread::init();
+    usb::start_async_probe();
 
+    let init_path: &[u8] = if let Some(p) = bi.cmdline.split(' ').find_map(|a| a.strip_prefix("init=")) {
+        p.as_bytes()
+    } else if fs::resolve_inode(None, b"/init", true).is_ok() {
+        b"/init"
+    } else {
+        b"/sbin/init"
+    };
     #[cfg(feature = "nvidia")]
-    if bi.cmdline.split(' ').any(|a| a == "nvidia") { nvidia::init(); }
-    let init_path: &[u8] = bi.cmdline.split(' ').find_map(|a| a.strip_prefix("init=")).map(|s| s.as_bytes()).unwrap_or(b"/init");
-    start_init(init_path);
+    let defer_nvidia = bi.cmdline.split(' ').any(|a| a == "nvidia");
+    #[cfg(not(feature = "nvidia"))]
+    let defer_nvidia = false;
+    #[cfg(feature = "nvdriver")]
+    nv_rs::init();
+    if defer_nvidia {
+        #[cfg(feature = "nvidia")]
+        {
+            // Run NVIDIA RM/NVKMS bring-up in a real kernel thread (IRQs enabled,
+            // tid != 0, may_sleep() == true, 64 KiB kstack, MSI-X IRQs active) and
+            // start PID 1 on CPU 0 immediately upon completion.
+            *DEFERRED_INIT_PATH.lock() = Some(init_path.to_vec());
+            task::kthread::spawn("nvidia_init", || {
+                nvidia::init();
+                klog::stage(5, 5, "USERSPACE");
+                trigger_deferred_init();
+            });
+        }
+    } else {
+        klog::stage(5, 5, "USERSPACE");
+        start_init(init_path);
+    }
     task::sched::idle_loop();
 }
 
@@ -153,16 +279,36 @@ fn start_init(path: &[u8]) {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    cpu::irq_disable();
+    let depth = PANIC_DEPTH.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     console::port80(0xEE);
-    arch::smp::stop_other_cpus();
-    console::mark_ram_ring_panic();
     unsafe {
         console::force_unlock();
         fb::force_unlock_panic();
     }
-    println!("\n================ KERNEL PANIC (CPU {}) ================", arch::gdt::cpu_id_safe());
+    let cpu = arch::gdt::cpu_id_safe();
+    println!("\n================ KERNEL PANIC (CPU {}) ================", cpu);
     println!("{}", info);
     println!("=======================================================");
-    power::poweroff(0x7f);
+    if depth == 0 { inet::panic_netconsole(); }
+    if depth == 0 && ROOT_MOUNTED.load(core::sync::atomic::Ordering::Acquire) {
+        let extra = alloc::format!("\n[KERNEL PANIC CPU {}] {}\n", cpu, info);
+        persist_log(b"/var/log/ferrite-panic.log", &extra);
+    }
+    cpu::irq_disable();
+    arch::smp::stop_other_cpus();
+    console::mark_ram_ring_panic();
+    power::mark_panic();
+    // Instant exit under QEMU (`isa-debug-exit` is a no-op on bare metal).
+    unsafe { cpu::outl(0xf4, 0x7f) };
+    // On bare metal, keep the panic visible instead of powering off immediately:
+    // diagnostic boots (`ferrite.poweroff`) wait 10 s then power off; interactive
+    // boots halt cleanly after parking NVMe so the screen stays readable.
+    if cmdline().split(' ').any(|a| a == "ferrite.poweroff") {
+        let deadline = time::now().saturating_add(10_000_000_000);
+        while time::now() < deadline { cpu::pause(); }
+        power::poweroff(0x7f);
+    }
+    nvme::shutdown(true);
+    println!("ferrite: HALTED after panic (log saved to /var/log/ferrite-panic.log; press power/reset to reboot)");
+    loop { cpu::halt() }
 }

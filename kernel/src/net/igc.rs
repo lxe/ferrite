@@ -519,6 +519,7 @@ impl Igc {
             if tx { c |= CTRL_TFCE } if rx { c |= CTRL_RFCE }
             r.w(CTRL, c);
             crate::println!("igc: link up {} Mb/s {} duplex, pause tx {} rx {}", speed, if fd { "full" } else { "half" }, tx, rx);
+            crate::inet::on_link_up();
         } else {
             crate::println!("igc: link down");
         }
@@ -723,9 +724,44 @@ impl Nic for Igc {
 }
 
 pub fn probe(cmdline: &str) {
-    let Some(pci) = crate::pci::devices().iter().find(|d| d.vendor == 0x8086 && d.device == 0x15f3).cloned() else { return };
-    pci.enable();
-    let r = Regs(pci.map_bar(0, 0, 128 * 1024));
+    let devs: alloc::vec::Vec<_> = crate::pci::devices()
+        .iter()
+        .filter(|d| d.vendor == 0x8086 && d.device == 0x15f3)
+        .cloned()
+        .collect();
+    if devs.is_empty() { return }
+
+    // Selection order: explicit `igc.bdf=05:00.0`, else first port whose link
+    // is already up (STATUS.LU bit 1), else first I225-V port.
+    let want_bdf = cmdline.split(' ').find_map(|a| a.strip_prefix("igc.bdf="));
+    let (pci, r) = if let Some(bdf) = want_bdf {
+        let Some(d) = devs.iter().find(|d| d.name().ends_with(bdf)).cloned() else { return };
+        d.enable();
+        let r = Regs(d.map_bar(0, 0, 128 * 1024));
+        (d, r)
+    } else if devs.len() > 1 {
+        let mut first_pair = None;
+        let mut up_pair = None;
+        for d in &devs {
+            d.enable();
+            let r = Regs(d.map_bar(0, 0, 128 * 1024));
+            let lu = (r.r(STATUS) & STATUS_LU) != 0;
+            crate::println!("igc: candidate {} link={}", d.name(), if lu { "up" } else { "down" });
+            if first_pair.is_none() {
+                first_pair = Some((d.clone(), r));
+            }
+            if lu && up_pair.is_none() {
+                up_pair = Some((d.clone(), r));
+            }
+        }
+        let Some(p) = up_pair.or(first_pair) else { return };
+        p
+    } else {
+        let d = devs[0].clone();
+        d.enable();
+        let r = Regs(d.map_bar(0, 0, 128 * 1024));
+        (d, r)
+    };
     let mac = match reset(r) { Ok(m) => m, Err(e) => { crate::println!("igc: {}: {}", pci.name(), e); return } };
     // queue interrupt throttle in microseconds (igc.itr=N); the vector also stays
     // masked while the poller is busy, which coalesces under load

@@ -1,45 +1,32 @@
-//! The device layer: /dev/nvidiactl, /dev/nvidiaN and a refusing
-//! /dev/nvidia-uvm. This is what kernel-open/nvidia/nv.c (open, close,
-//! ioctl, poll), nv-mmap.c (the per-file mmap context) and the event queue
-//! do on Linux. The ioctls the OS layer owns (NV_ESC_CARD_INFO and friends)
-//! are handled here; every other code is passed to the RM core's rm_ioctl.
+//! The device layer: `/dev/nvidiactl`, `/dev/nvidiaN`, `/dev/nvidia-uvm`,
+//! per-file mmap contexts (BAR0/BAR1 UC/WC + sysmem `NvAlloc` RAM pages),
+//! event queues, and the GPU registry shared with `nv-modeset-kernel.o`.
 #![allow(non_upper_case_globals)]
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use crate::errno::*;
-use crate::fs::{File, Inode, Stat, S_IFCHR, POLLIN, POLLPRI, POLLERR, alloc_ino};
-use crate::mm::uaccess;
+use crate::fs::{alloc_ino, File, Inode, Stat, POLLERR, POLLIN, POLLPRI, S_IFCHR};
+use crate::mm::{frame, paging::{PCD, PWT}, uaccess};
 use crate::sync::SpinLock;
 use crate::task::wait::WaitQueue;
+use crate::time::TimerKey;
 use super::layout::*;
 use super::os::*;
+use super::mem::{NvAlloc, NvDmaDevice};
 
 pub const NV_MAJOR: u64 = 195;
 pub const NV_CTL_MINOR: u64 = 255;
+pub const NV_MODESET_MINOR: u64 = 254;
 /// nvidia-uvm gets a dynamic major on Linux; 237 is what this host's Linux picked.
 pub const UVM_MAJOR: u64 = 237;
 
-pub const NV_FLAG_INITIALIZED: i32 = 0x1;
-pub const NV_FLAG_CONTROL: i32 = 0x4;
-
-const NV_IOCTL_BASE: u32 = 200;
-const NV_ESC_CARD_INFO: u32 = NV_IOCTL_BASE;
-const NV_ESC_CHECK_VERSION_STR: u32 = NV_IOCTL_BASE + 10;
-const NV_ESC_IOCTL_XFER_CMD: u32 = NV_IOCTL_BASE + 11;
-const NV_ESC_ATTACH_GPUS_TO_FD: u32 = NV_IOCTL_BASE + 12;
-const NV_ESC_QUERY_DEVICE_INTR: u32 = NV_IOCTL_BASE + 13;
-const NV_ESC_SYS_PARAMS: u32 = NV_IOCTL_BASE + 14;
-const NV_ESC_NUMA_INFO: u32 = NV_IOCTL_BASE + 15;
-const NV_ESC_SET_NUMA_STATUS: u32 = NV_IOCTL_BASE + 16;
-const NV_ESC_EXPORT_TO_DMABUF_FD: u32 = NV_IOCTL_BASE + 17;
-const NV_ESC_WAIT_OPEN_COMPLETE: u32 = NV_IOCTL_BASE + 18;
-const NV_ERR_INVALID_COMMAND: NvStatus = 0x24;
 
 unsafe extern "C" {
     fn rm_ioctl(sp: *mut c_void, nv: *mut c_void, nvfp: *mut c_void, cmd: u32, data: *mut c_void, size: u32) -> NvStatus;
@@ -49,50 +36,221 @@ unsafe extern "C" {
     fn rm_init_event_locks(sp: *mut c_void, nv: *mut c_void) -> u8;
 }
 
-/// nv_linux_state_t: one per device (the control device and each GPU).
-/// nv_state_t comes first and its os_state points back here, which is how
-/// NV_GET_NVL_FROM_NV_STATE works on Linux.
+/// `nv_linux_state_t`: one per device (the control device and each GPU).
+/// `nv_state_t` MUST come first and its `os_state` points back here.
 #[repr(C, align(16))]
 pub struct NvDevice {
     nv: [u8; NV_STATE_SIZE],
     pub minor: u32,
+    pub pci_bus: u8,
+    pub pci_dev: u8,
+    pub pci_func: u8,
     usage_count: AtomicU64,
     numa_memblock_size: AtomicU64,
-    /// nvl->mmap_lock (nv_acquire_mmap_lock): an os.rs mutex.
+    /// `nvl->mmap_lock` (`nv_acquire_mmap_lock`): an os.rs mutex.
     mmap_lock: *mut c_void,
+    dma_dev: NvDmaDevice,
+    pub bh_pending: AtomicBool,
+    pub bh_unlocked_pending: AtomicBool,
+    pub bh_wq: WaitQueue,
+    /// Serializes concurrent MSI-X top-half ISRs across CPU cores (matching Linux `nvl->msix_isr_lock`).
+    pub msix_isr_lock: SpinLock<()>,
+    pub rc_timer_running: AtomicBool,
+    pub rc_timer_key: SpinLock<Option<TimerKey>>,
+    pub safe_to_mmap: AtomicBool,
+    pub all_mappings_revoked: AtomicBool,
+    pub removed: AtomicBool,
 }
 unsafe impl Send for NvDevice {}
 unsafe impl Sync for NvDevice {}
 
 impl NvDevice {
-    fn new(minor: u32) -> &'static NvDevice {
+    fn new(minor: u32, pci_bus: u8, pci_dev: u8, pci_func: u8) -> &'static NvDevice {
         let mut lock = core::ptr::null_mut();
         unsafe { os_alloc_mutex(&mut lock) };
-        let d = Box::leak(Box::new(NvDevice { nv: [0; NV_STATE_SIZE], minor, usage_count: AtomicU64::new(0), numa_memblock_size: AtomicU64::new(0), mmap_lock: lock }));
-        unsafe { *(d.nv_ptr().add(NV_STATE_OS_STATE) as *mut *const NvDevice) = d };
+        let d = Box::leak(Box::new(NvDevice {
+            nv: [0; NV_STATE_SIZE],
+            minor,
+            pci_bus,
+            pci_dev,
+            pci_func,
+            usage_count: AtomicU64::new(0),
+            numa_memblock_size: AtomicU64::new(0),
+            mmap_lock: lock,
+            dma_dev: NvDmaDevice { addr_start: 0, addr_limit: 0xffff_ffff, dev: core::ptr::null_mut() },
+            bh_pending: AtomicBool::new(false),
+            bh_unlocked_pending: AtomicBool::new(false),
+            bh_wq: WaitQueue::new(),
+            msix_isr_lock: SpinLock::new(()),
+            rc_timer_running: AtomicBool::new(false),
+            rc_timer_key: SpinLock::new(None),
+            safe_to_mmap: AtomicBool::new(true),
+            all_mappings_revoked: AtomicBool::new(true),
+            removed: AtomicBool::new(false),
+        }));
+        unsafe { NV_STATE_OS_STATE.write_ptr(d.nv_ptr(), d) };
         d
     }
+    pub fn new_gpu(minor: u32, bus: u8, dev: u8, func: u8) -> &'static NvDevice {
+        Self::new(minor, bus, dev, func)
+    }
     pub fn nv_ptr(&self) -> *mut u8 { self.nv.as_ptr() as *mut u8 }
-    fn flags(&self) -> &AtomicI32 { unsafe { &*(self.nv_ptr().add(NV_STATE_FLAGS) as *const AtomicI32) } }
-    fn is_ctl(&self) -> bool { self.flags().load(Ordering::Relaxed) & NV_FLAG_CONTROL != 0 }
-    /// NV_GET_NVL_FROM_NV_STATE.
-    pub unsafe fn from_nv<'a>(nv: *const c_void) -> &'a NvDevice { unsafe { &**((nv as *const u8).add(NV_STATE_OS_STATE) as *const *const NvDevice) } }
+    pub fn dma_dev_ptr(&self) -> *mut NvDmaDevice { &self.dma_dev as *const NvDmaDevice as *mut NvDmaDevice }
+    pub fn flags(&self) -> &AtomicU32 { unsafe { AtomicU32::from_ptr(NV_STATE_FLAGS.ptr(self.nv_ptr())) } }
+    pub fn is_ctl(&self) -> bool { self.flags().load(Ordering::Relaxed) & NV_FLAG_CONTROL != 0 }
+    /// `NV_GET_NVL_FROM_NV_STATE`.
+    pub unsafe fn from_nv<'a>(nv: *const c_void) -> &'a NvDevice {
+        unsafe { &*NV_STATE_OS_STATE.read_ptr::<NvDevice>(nv as *const u8) }
+    }
 }
 
 static CTL: AtomicPtr<NvDevice> = AtomicPtr::new(core::ptr::null_mut());
 fn ctl() -> &'static NvDevice { unsafe { &*CTL.load(Ordering::Acquire) } }
 
-/// GPUs probed so far (none until stage 3 adds PCI probe and rm_init_adapter).
+/// Probed & initialized GPUs (`minor = 0, 1, ...`).
 static GPUS: SpinLock<Vec<&'static NvDevice>> = SpinLock::new(Vec::new());
 
-/// nv_linux_file_private_t: one per open file. nv_file_private_t (opaque to
-/// the OS layer, owned by RM) must be first: nv_get_nvlfp_from_nvfp is a
-/// container_of.
+pub fn gpu_id(d: &NvDevice) -> u32 { unsafe { NV_STATE_GPU_ID.read(d.nv_ptr()) } }
+pub fn gpu_count() -> usize { GPUS.lock().len() }
+pub fn gpu_by_index(idx: usize) -> Option<&'static NvDevice> { GPUS.lock().get(idx).copied() }
+
+/// Add GPU to the kernel-side `GPUS` table before `rm_init_adapter` (matching Linux's
+/// `nv_linux_devices` list) so `nv_get_adapter_state` resolves it during RM init.
+pub fn add_gpu_early(d: &'static NvDevice) {
+    GPUS.lock().push(d);
+}
+
+pub fn remove_gpu(d: &'static NvDevice) {
+    GPUS.lock().retain(|g| !core::ptr::eq(*g, d));
+}
+
+pub fn publish_gpu(d: &'static NvDevice) {
+    let name = format!("nvidia{}", d.minor);
+    let _ = crate::fs::dev::mknod(name.as_bytes(), S_IFCHR | 0o666, crate::fs::dev::mkdev(NV_MAJOR, d.minor as u64));
+    super::register_gpu_proc(d);
+}
+
+pub fn find_gpu_by_bdf(bus: u8, slot: u8) -> *mut c_void {
+    let gpus = GPUS.lock();
+    for g in gpus.iter() {
+        if g.pci_bus == bus && g.pci_dev == slot {
+            return g.nv_ptr() as *mut c_void;
+        }
+    }
+    core::ptr::null_mut()
+}
+
+pub fn match_gpu_os_info(nv: *mut c_void, os_info: *mut c_void) -> bool {
+    if nv.is_null() || os_info.is_null() { return false }
+    let target = unsafe { NvDevice::from_nv(nv) } as *const NvDevice;
+    let file = unsafe { &*(os_info as *const Arc<File>) };
+    let Some(nf) = file.inode.as_any().downcast_ref::<NvFile>() else { return false };
+    nf.dev.map(|d| core::ptr::eq(d, target)).unwrap_or(false)
+}
+
+/// Used by `nvkms_enumerate_gpus`: writes `nv_gpu_info_t` array and returns count.
+pub unsafe fn enumerate_gpus_for_nvkms(out: *mut u8) -> u32 {
+    if out.is_null() { return 0 }
+    let gpus = GPUS.lock();
+    let n = gpus.len().min(32);
+    for (i, g) in gpus.iter().take(n).enumerate() {
+        let slot = unsafe { out.add(i * NV_GPU_INFO_SIZE) };
+        unsafe {
+            core::ptr::write_bytes(slot, 0, NV_GPU_INFO_SIZE);
+            NV_GPU_INFO_GPU_ID.write(slot, gpu_id(g));
+            NV_GPU_INFO_PCI_DOMAIN.write(slot, 0);
+            NV_GPU_INFO_PCI_BUS.write(slot, g.pci_bus);
+            NV_GPU_INFO_PCI_SLOT.write(slot, g.pci_dev);
+            NV_GPU_INFO_PCI_FUNC.write(slot, g.pci_func);
+            NV_GPU_INFO_OS_DEV_PTR.write_ptr(slot, *g);
+        }
+    }
+    n as u32
+}
+
+pub fn open_gpu_by_id(id: u32) -> bool {
+    let gpus = GPUS.lock();
+    let Some(g) = gpus.iter().find(|g| gpu_id(g) == id) else { return false };
+    g.usage_count.fetch_add(1, Ordering::AcqRel);
+    true
+}
+
+pub fn close_gpu_by_id(id: u32) {
+    let gpus = GPUS.lock();
+    if let Some(g) = gpus.iter().find(|g| gpu_id(g) == id) {
+        let _ = g.usage_count.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Per-VMA mmap backing object created from RM's `nv_alloc_mapping_list_node_t`.
+struct NvMmapObj {
+    ino: u64,
+    /// Base page offset (`off >> 12`) passed to `mmap()`, subtracted from VMA fault `idx`.
+    base_pgoff: u64,
+    /// Backing RAM allocation (refcounted `NvAlloc`), if sysmem.
+    alloc: *mut NvAlloc,
+    page_index: usize,
+    /// Physical ranges `(start_pa, size_bytes)` for MMIO/BAR mappings.
+    ranges: Vec<(u64, u64)>,
+    /// `NV_MEMORY_CACHED`, `NV_MEMORY_UNCACHED` or `NV_MEMORY_WRITECOMBINED`.
+    caching: u32,
+}
+unsafe impl Send for NvMmapObj {}
+unsafe impl Sync for NvMmapObj {}
+
+impl Drop for NvMmapObj {
+    fn drop(&mut self) {
+        if !self.alloc.is_null() {
+            unsafe { super::mem::nv_dec_alloc_refcount(core::ptr::null_mut(), self.alloc as *mut c_void) };
+        }
+    }
+}
+
+impl Inode for NvMmapObj {
+    fn stat(&self) -> Stat {
+        Stat { dev: 5, ino: self.ino, mode: S_IFCHR | 0o666, nlink: 1, blksize: 4096, ..Default::default() }
+    }
+    fn kind(&self) -> u32 { S_IFCHR }
+    fn seekable(&self) -> bool { false }
+    fn mmio_page(&self, idx: u64) -> Option<(u64, bool)> {
+        if !self.alloc.is_null() { return None }
+        let rel = idx.checked_sub(self.base_pgoff)?;
+        let mut byte_off = rel * 4096;
+        for &(start, len) in &self.ranges {
+            if byte_off < len {
+                let wc = self.caching == NV_MEMORY_WRITECOMBINED;
+                return Some(((start & !0xfff) + byte_off, wc));
+            }
+            byte_off -= len;
+        }
+        None
+    }
+    fn get_page(&self, idx: u64) -> KResult<usize> {
+        if self.alloc.is_null() { return Err(EFAULT) }
+        let rel = idx.checked_sub(self.base_pgoff).ok_or(EFAULT)?;
+        let at = unsafe { &*self.alloc };
+        let pi = self.page_index.saturating_add(rel as usize);
+        let Some(&pa) = at.phys.get(pi) else { return Err(EFAULT) };
+        let pfn = (pa >> 12) as usize;
+        frame::get(pfn);
+        Ok(pfn)
+    }
+    fn page_cache(&self, _idx: u64) -> u64 {
+        match self.caching {
+            NV_MEMORY_WRITECOMBINED => PWT,
+            NV_MEMORY_UNCACHED => PCD | PWT,
+            _ => 0,
+        }
+    }
+    fn as_any(&self) -> &dyn Any { self }
+}
+
+/// `nv_linux_file_private_t`: one per open file. `nv_file_private_t` MUST be first.
 #[repr(C)]
 pub struct NvFile {
     nvfp: [u64; NVFP_SIZE / 8],
     dev: Option<&'static NvDevice>,
-    /// nvlfp->file_mapping_list, guarded by file_va_lock (an os.rs rwlock).
+    /// `nvlfp->file_mapping_list`, guarded by `file_va_lock`.
     file_mapping_list: *mut c_void,
     file_va_lock: *mut c_void,
     events: SpinLock<Events>,
@@ -106,21 +264,25 @@ unsafe impl Sync for NvFile {}
 
 struct Events { queue: VecDeque<[u8; NV_EVENT_SIZE]>, dataless_pending: bool }
 
-const _: () = assert!(NVFP_SIZE % 8 == 0);
+const _: () = assert!(NVFP_SIZE % 8 == 0 && core::mem::offset_of!(NvFile, nvfp) == 0);
 
 impl NvFile {
     fn new(dev: Option<&'static NvDevice>, rdev: u64) -> Arc<NvFile> {
         Arc::new(NvFile {
-            nvfp: [0; NVFP_SIZE / 8], dev, file_mapping_list: core::ptr::null_mut(), file_va_lock: os_alloc_rwlock(),
-            events: SpinLock::new(Events { queue: VecDeque::new(), dataless_pending: false }), wq: WaitQueue::new(),
-            attached_gpus: SpinLock::new(Vec::new()), ino: alloc_ino(), rdev,
+            nvfp: [0; NVFP_SIZE / 8],
+            dev,
+            file_mapping_list: core::ptr::null_mut(),
+            file_va_lock: os_alloc_rwlock(),
+            events: SpinLock::new(Events { queue: VecDeque::new(), dataless_pending: false }),
+            wq: WaitQueue::new(),
+            attached_gpus: SpinLock::new(Vec::new()),
+            ino: alloc_ino(),
+            rdev,
         })
     }
     fn nvfp_ptr(&self) -> *mut c_void { self.nvfp.as_ptr() as *mut c_void }
     unsafe fn from_nvfp<'a>(nvfp: *const c_void) -> &'a NvFile { unsafe { &*(nvfp as *const NvFile) } }
-    fn is_ctl_file(&self) -> bool { self.rdev & 0xff == NV_CTL_MINOR }
 
-    /// nvidia_ioctl.
     fn do_ioctl(&self, cmd: u32, arg: u64) -> KResult<i64> {
         let (mut nr, mut size) = (cmd & 0xff, ((cmd >> 16) & 0x3fff) as usize);
         if validate(nr, size) != NV_OK { return Err(EINVAL) }
@@ -128,27 +290,23 @@ impl NvFile {
         if nr == NV_ESC_IOCTL_XFER_CMD {
             let mut x = [0u8; XFER_SIZE];
             uaccess::copy_from_user(&mut x, arg)?;
-            nr = u32::from_ne_bytes(x[0..4].try_into().unwrap());
-            size = u32::from_ne_bytes(x[4..8].try_into().unwrap()) as usize;
-            ptr = u64::from_ne_bytes(x[8..16].try_into().unwrap());
-            if size > ABSOLUTE_MAX_IOCTL_SIZE { return Err(EINVAL) }
+            nr = XFER_CMD.get(&x);
+            size = XFER_LEN.get(&x) as usize;
+            ptr = XFER_PTR.get(&x);
+            if size > NV_ABSOLUTE_MAX_IOCTL_SIZE { return Err(EINVAL) }
             if validate(nr, size) != NV_OK { return Err(EINVAL) }
         }
-        // u64 words: RM casts this to structs with 8-byte fields.
         let mut buf = vec![0u64; size.div_ceil(8).max(1)];
         let bytes = unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, size) };
         uaccess::copy_from_user(bytes, ptr)?;
         let r = self.dispatch(nr, bytes);
         if TRACE.load(Ordering::Relaxed) { trace(nr, bytes, &r); }
-        // Linux copies the argument back unless the copy-in faulted, even when
-        // the ioctl itself failed: status codes travel inside it.
         uaccess::copy_to_user(ptr, bytes)?;
         r.map(|_| 0)
     }
 
     fn dispatch(&self, nr: u32, a: &mut [u8]) -> KResult<()> {
         if nr == NV_ESC_WAIT_OPEN_COMPLETE {
-            // Opens finish synchronously here: rc 0, adapter status NV_OK.
             a.fill(0);
             return Ok(());
         }
@@ -161,8 +319,26 @@ impl NvFile {
                 a.fill(0);
                 let gpus = GPUS.lock();
                 if a.len() / CARD_INFO_SIZE < gpus.len() { return Err(EINVAL) }
-                // Filling entries for real GPUs arrives with stage 3's probe.
-                assert!(gpus.is_empty(), "nvidia: card info for probed GPUs is stage 3");
+                for (i, g) in gpus.iter().enumerate() {
+                    let slot = &mut a[i * CARD_INFO_SIZE..(i + 1) * CARD_INFO_SIZE];
+                    let nv = g.nv_ptr();
+                    CARD_INFO_VALID.set(slot, 1);
+                    // nv_pci_info_t, verbatim
+                    slot[CARD_INFO_PCI_INFO..CARD_INFO_PCI_INFO + NV_PCI_INFO_SIZE].copy_from_slice(unsafe {
+                        core::slice::from_raw_parts(nv.add(NV_STATE_PCI_INFO), NV_PCI_INFO_SIZE)
+                    });
+                    CARD_INFO_GPU_ID.set(slot, gpu_id(g));
+                    CARD_INFO_INTERRUPT_LINE.set(slot, unsafe { NV_STATE_INTERRUPT_LINE.read(nv) } as u16);
+                    let regs_ap = nv.wrapping_add(NV_STATE_BARS + NV_GPU_BAR_INDEX_REGS * NV_APERTURE_SIZE);
+                    let fb_ap = nv.wrapping_add(NV_STATE_BARS + NV_GPU_BAR_INDEX_FB * NV_APERTURE_SIZE);
+                    unsafe {
+                        CARD_INFO_REG_ADDRESS.set(slot, NV_APERTURE_CPU_ADDRESS.read(regs_ap));
+                        CARD_INFO_REG_SIZE.set(slot, NV_APERTURE_LEN.read(regs_ap));
+                        CARD_INFO_FB_ADDRESS.set(slot, NV_APERTURE_CPU_ADDRESS.read(fb_ap));
+                        CARD_INFO_FB_SIZE.set(slot, NV_APERTURE_LEN.read(fb_ap));
+                    }
+                    CARD_INFO_MINOR_NUMBER.set(slot, g.minor);
+                }
                 Ok(())
             }
             NV_ESC_ATTACH_GPUS_TO_FD => {
@@ -171,9 +347,15 @@ impl NvFile {
                 if ids.is_empty() { return Err(EINVAL) }
                 let mut att = self.attached_gpus.lock();
                 if !att.is_empty() { return Err(EINVAL) }
-                // nvidia_dev_get fails for an id no probed GPU has.
                 let gpus = GPUS.lock();
                 if ids.iter().any(|&id| id != 0 && !gpus.iter().any(|g| gpu_id(g) == id)) { return Err(EINVAL) }
+                for &id in &ids {
+                    if id != 0 {
+                        if let Some(g) = gpus.iter().find(|g| gpu_id(g) == id) {
+                            g.usage_count.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                }
                 *att = ids;
                 Ok(())
             }
@@ -190,10 +372,25 @@ impl NvFile {
                     Err(cur) => if cur == m { Ok(()) } else { Err(EBUSY) },
                 }
             }
-            NV_ESC_QUERY_DEVICE_INTR | NV_ESC_NUMA_INFO | NV_ESC_SET_NUMA_STATUS | NV_ESC_EXPORT_TO_DMABUF_FD => {
+            NV_ESC_QUERY_DEVICE_INTR => {
                 device_only()?;
-                crate::println!("nvidia: ioctl {:#x} on a GPU device is stage 3", nr);
-                Err(EINVAL)
+                a.fill(0);
+                Ok(())
+            }
+            NV_ESC_NUMA_INFO => {
+                device_only()?;
+                a.fill(0);
+                // nid = -1 (no NUMA node for GPU memory)
+                if a.len() >= 4 { a[0..4].copy_from_slice(&(-1i32).to_ne_bytes()); }
+                Ok(())
+            }
+            NV_ESC_SET_NUMA_STATUS => {
+                device_only()?;
+                Ok(())
+            }
+            NV_ESC_EXPORT_TO_DMABUF_FD => {
+                device_only()?;
+                Err(EOPNOTSUPP)
             }
             _ => {
                 let st = unsafe { rm_ioctl(core::ptr::null_mut(), dev.nv_ptr() as *mut c_void, self.nvfp_ptr(), nr, a.as_mut_ptr() as *mut c_void, a.len() as u32) };
@@ -204,14 +401,9 @@ impl NvFile {
     }
 }
 
-/// Boot with 'nvtrace' to log every ioctl: escape code, size, result, and
-/// for RM_ALLOC/RM_CONTROL the class or command with its status.
 pub static TRACE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 fn trace(nr: u32, a: &[u8], r: &KResult<()>) {
     let w = |o: usize| a.get(o..o + 4).map(|b| u32::from_ne_bytes(b.try_into().unwrap())).unwrap_or(0);
-    // NVOS21/NVOS64 (RM_ALLOC): hRoot, hObjectParent, hObjectNew, hClass, ..., status;
-    // NVOS54 (RM_CONTROL): hClient, hObject, cmd, flags, params, paramsSize, status;
-    // NVOS00 (RM_FREE): hRoot, hObjectParent, hObjectOld, status.
     match nr {
         0x2b => crate::println!("nvidia: ioctl RM_ALLOC class {:#x} -> status {:#x}", w(12), w(if a.len() == 0x30 { 0x28 } else { 0x1c })),
         0x2a => crate::println!("nvidia: ioctl RM_CONTROL cmd {:#x} -> status {:#x}", w(8), w(0x1c)),
@@ -220,40 +412,24 @@ fn trace(nr: u32, a: &[u8], r: &KResult<()>) {
     }
 }
 
-const NV_ESC_RM_CONTROL: u32 = 0x2a;
-const NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_CAPABILITIES: u32 = 0xcb33_0101;
-const NV_ERR_INVALID_LOCK_STATE: u32 = 0x2f;
 
-/// With zero GPUs the RM core cannot answer the Confidential Computing
-/// capabilities query libcuda makes in cuInit: the control asserts that the
-/// caller holds every GPU lock (rmGpuLockIsOwner), which is false when no GPU
-/// is lockable, and fails with NV_ERR_INVALID_LOCK_STATE. Linux never meets
-/// this because nvidia.ko refuses to load without a GPU. ferrite keeps the
-/// control device up for QEMU, so after RM has resolved the client and object
-/// and failed only on that lock check, answer what the control computes for
-/// a GPU-less system: every field NONE/DISABLED/UNAVAILABLE (all zero).
-/// Once a GPU is probed (stage 3) this never fires.
 fn zero_gpu_cc_caps(a: &mut [u8]) -> KResult<()> {
-    let w = |o: usize| u32::from_ne_bytes(a[o..o + 4].try_into().unwrap());
-    // NVOS54_PARAMETERS: hClient, hObject, cmd, flags, params (u64), paramsSize, status
-    if a.len() < 32 || w(8) != NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_CAPABILITIES || w(28) != NV_ERR_INVALID_LOCK_STATE
-        || w(24) != 6 || !GPUS.lock().is_empty() { return Ok(()) }
-    let params = u64::from_ne_bytes(a[16..24].try_into().unwrap());
-    uaccess::copy_to_user(params, &[0u8; 6])?;
-    a[28..32].copy_from_slice(&NV_OK.to_ne_bytes());
+    const N: usize = NV_CONF_COMPUTE_GET_CAPABILITIES_PARAMS_SIZE;
+    if a.len() < NVOS54_SIZE || NVOS54_CMD.get(a) != NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_CAPABILITIES
+        || NVOS54_STATUS.get(a) != NV_ERR_INVALID_LOCK_STATE
+        || NVOS54_PARAMS_SIZE.get(a) as usize != N || !GPUS.lock().is_empty() { return Ok(()) }
+    uaccess::copy_to_user(NVOS54_PARAMS.get(a), &[0u8; N])?;
+    NVOS54_STATUS.set(a, NV_OK);
     Ok(())
 }
 
-fn gpu_id(d: &NvDevice) -> u32 { unsafe { *(d.nv_ptr().add(NV_STATE_GPU_ID) as *const u32) } }
-
-/// nv_validate_ioctl_data: RM's table first, then the OS layer's.
 fn validate(nr: u32, size: usize) -> NvStatus {
     let st = unsafe { rm_validate_ioctls(core::ptr::null_mut(), nr, size as u32) };
     if st != NV_ERR_INVALID_COMMAND { return st }
     let (want, array) = match nr {
         NV_ESC_CHECK_VERSION_STR => (RM_API_VERSION_SIZE, false),
         NV_ESC_IOCTL_XFER_CMD => (XFER_SIZE, false),
-        NV_ESC_ATTACH_GPUS_TO_FD => (4, true),
+        NV_ESC_ATTACH_GPUS_TO_FD => (ATTACH_GPUS_ENTRY_SIZE, true),
         NV_ESC_CARD_INFO => (CARD_INFO_SIZE, true),
         NV_ESC_QUERY_DEVICE_INTR => (QUERY_DEVICE_INTR_SIZE, false),
         NV_ESC_SYS_PARAMS => (SYS_PARAMS_SIZE, false),
@@ -275,25 +451,79 @@ impl Inode for NvFile {
     fn kind(&self) -> u32 { S_IFCHR }
     fn seekable(&self) -> bool { false }
     fn ioctl(&self, _f: &File, cmd: u32, arg: u64) -> KResult<i64> { self.do_ioctl(cmd, arg) }
-    /// nvidia_poll: readable with POLLPRI once RM posted an event.
     fn poll(&self, _f: &File) -> u32 {
         if self.dev.is_none() { return POLLERR }
         let mut e = self.events.lock();
         if !e.queue.is_empty() || e.dataless_pending { e.dataless_pending = false; POLLPRI | POLLIN } else { 0 }
     }
     fn wait_queue(&self) -> Option<&WaitQueue> { Some(&self.wq) }
-    /// mmap: nvidia_mmap_helper maps what the last NV_ESC_RM_MAP_MEMORY on
-    /// this fd recorded in the mmap context; with none it is EINVAL ("invalid
-    /// mmap context"). Mapping system memory and BARs (PFN maps with UC/WC
-    /// attributes) needs the stage 3/4 memory work.
-    fn get_page(&self, _idx: u64) -> KResult<usize> {
-        let has_context = with_file_va(self, false, |l| !l.is_null());
-        if !has_context {
-            crate::println!("NVRM: VM: invalid mmap context");
-            return Err(EINVAL);
-        }
-        crate::println!("nvidia: mmap of an RM mapping is not implemented yet (stage 3/4)");
-        Err(ENOSYS)
+    fn get_page(&self, _idx: u64) -> KResult<usize> { Err(EINVAL) }
+
+    /// Real `nvidia_mmap_helper`: consumes/reads the `nv_alloc_mapping_list_node_t`
+    /// populated by `NV_ESC_RM_MAP_MEMORY` / `RM_ALLOC` on this fd, supporting both
+    /// sysmem `NvAlloc` RAM pages (WB/WC/UC) and GPU BAR0/BAR1 MMIO ranges (UC/WC).
+    fn mmap_object(&self, off: u64, _len: u64, _prot: u32) -> Option<KResult<Arc<dyn Inode>>> {
+        let res = with_file_va(self, false, |mut node| -> KResult<Arc<dyn Inode>> {
+            if node.is_null() {
+                crate::println!("NVRM: VM: invalid mmap context");
+                return Err(EINVAL);
+            }
+            let target_addr = off;
+            let mut chosen: *mut c_void = core::ptr::null_mut();
+            let mut first_valid: *mut c_void = core::ptr::null_mut();
+            while !node.is_null() {
+                unsafe {
+                    let nb = node as *const u8;
+                    if MAPPING_NODE_VALID.read(nb) != 0 {
+                        if first_valid.is_null() { first_valid = node; }
+                        let num_ranges = MAPPING_NODE_NUM_RANGES.read(nb);
+                        let p_ranges = MAPPING_NODE_PRANGES.read_ptr::<u8>(nb);
+                        if num_ranges > 0 && !p_ranges.is_null() {
+                            let start = MEMORY_RANGE_START.read(p_ranges);
+                            if (start & !0xfff) == (target_addr & !0xfff) {
+                                chosen = node;
+                                break;
+                            }
+                        }
+                    }
+                    node = MAPPING_NODE_NEXT.read(nb);
+                }
+            }
+            let n = if !chosen.is_null() { chosen } else if !first_valid.is_null() { first_valid } else { return Err(EINVAL) };
+            unsafe {
+                let nb = n as *const u8;
+                let alloc = MAPPING_NODE_ALLOC.read_ptr::<NvAlloc>(nb);
+                let page_index = MAPPING_NODE_PAGE_INDEX.read(nb) as usize;
+                let mut caching = MAPPING_NODE_CACHING.read(nb);
+                let mut ranges = Vec::new();
+                if alloc.is_null() {
+                    let num_ranges = MAPPING_NODE_NUM_RANGES.read(nb) as usize;
+                    let p_ranges = MAPPING_NODE_PRANGES.read_ptr::<u8>(nb);
+                    for i in 0..num_ranges {
+                        let r = p_ranges.add(i * MEMORY_RANGE_SIZE);
+                        ranges.push((MEMORY_RANGE_START.read(r), MEMORY_RANGE_LEN.read(r)));
+                    }
+                    if let Some(d) = self.dev {
+                        if !d.is_ctl() { d.all_mappings_revoked.store(false, Ordering::Release); }
+                    }
+                } else {
+                    // Per Linux nv-mmap.c:617-618: osMapSystemMemory leaves context.caching == 0,
+                    // so sysmem mappings MUST inherit NvAlloc::cache_type (WC/UC/WB) to avoid
+                    // x86 PAT aliasing on GPU pushbuffers, notifiers, and command rings.
+                    caching = (*alloc).cache_type;
+                    super::mem::nv_inc_alloc_refcount(alloc as *mut c_void);
+                }
+                Ok(Arc::new(NvMmapObj {
+                    ino: alloc_ino(),
+                    base_pgoff: off >> 12,
+                    alloc,
+                    page_index,
+                    ranges,
+                    caching,
+                }))
+            }
+        });
+        Some(res)
     }
     fn as_any(&self) -> &dyn Any { self }
 }
@@ -306,23 +536,23 @@ fn with_file_va<R>(f: &NvFile, write: bool, g: impl FnOnce(*mut c_void) -> R) ->
 }
 
 impl Drop for NvFile {
-    /// nvidia_close / nvidia_ctl_close, then nv_free_file_private.
     fn drop(&mut self) {
         if let Some(dev) = self.dev {
             if TRACE.load(Ordering::Relaxed) { crate::println!("nvidia: close minor {}", dev.minor); }
-            if dev.usage_count.fetch_sub(1, Ordering::AcqRel) == 1 {
-                dev.flags().fetch_and(!NV_FLAG_INITIALIZED, Ordering::AcqRel);
-            }
+            let _ = dev.usage_count.fetch_sub(1, Ordering::AcqRel);
             unsafe { rm_cleanup_file_private(core::ptr::null_mut(), dev.nv_ptr() as *mut c_void, self.nvfp_ptr()) };
-            // nvidia_dev_put for attached GPUs: none can be attached before stage 3.
         }
-        let posting = unsafe { &*((self.nvfp.as_ptr() as *const u8).add(NVFP_EVENT_POSTING_REFCOUNT) as *const AtomicI32) };
+        let ids: Vec<u32> = core::mem::take(&mut *self.attached_gpus.lock());
+        for id in ids {
+            if id != 0 { close_gpu_by_id(id); }
+        }
+        let posting = unsafe { AtomicI32::from_ptr(NVFP_EVENT_POSTING_REFCOUNT.ptr(self.nvfp.as_ptr() as *const u8)) };
         while posting.load(Ordering::Acquire) != 0 { core::hint::spin_loop() }
         let mut n = self.file_mapping_list;
         while !n.is_null() {
             unsafe {
-                let next = *((n as *const u8).add(MAPPING_NODE_NEXT) as *const *mut c_void);
-                let ranges = *((n as *const u8).add(MAPPING_NODE_PRANGES) as *const *mut c_void);
+                let next = MAPPING_NODE_NEXT.read(n as *const u8);
+                let ranges = MAPPING_NODE_PRANGES.read(n as *const u8);
                 if !ranges.is_null() { os_free_mem(ranges) }
                 os_free_mem(n);
                 n = next;
@@ -332,20 +562,17 @@ impl Drop for NvFile {
     }
 }
 
-/// /dev/nvidia-uvm and /dev/nvidia-uvm-tools until UVM itself arrives
-/// (stage 5): UVM_INITIALIZE answers NV_ERR_NOT_SUPPORTED, which libcuda
-/// takes as "no managed memory" and carries on without it (PLAN.md).
 struct UvmRefusing { ino: u64, rdev: u64 }
-const UVM_INITIALIZE: u32 = 0x3000_0001;
-const UVM_DEINITIALIZE: u32 = 0x3000_0002;
 impl Inode for UvmRefusing {
     fn stat(&self) -> Stat { Stat { dev: 5, ino: self.ino, mode: S_IFCHR | 0o666, nlink: 1, rdev: self.rdev, blksize: 4096, ..Default::default() } }
     fn kind(&self) -> u32 { S_IFCHR }
     fn seekable(&self) -> bool { false }
     fn ioctl(&self, _f: &File, cmd: u32, arg: u64) -> KResult<i64> {
         match cmd {
-            // UVM_INITIALIZE_PARAMS { NvU64 flags; NV_STATUS rmStatus; }
-            UVM_INITIALIZE => { uaccess::copy_to_user(arg + 8, &NV_ERR_NOT_SUPPORTED.to_ne_bytes())?; Ok(0) }
+            UVM_INITIALIZE => {
+                uaccess::copy_to_user(arg + UVM_INITIALIZE_RM_STATUS.off as u64, &NV_ERR_NOT_SUPPORTED.to_ne_bytes())?;
+                Ok(0)
+            }
             UVM_DEINITIALIZE => Ok(0),
             _ => Err(ENOTTY),
         }
@@ -354,7 +581,7 @@ impl Inode for UvmRefusing {
     fn as_any(&self) -> &dyn Any { self }
 }
 
-/// open() of a 195:N node: nvidia_open / nvidia_ctl_open.
+/// `open()` of a `195:N` node: `/dev/nvidiactl`, `/dev/nvidia-modeset`, `/dev/nvidiaN`.
 fn open_nv(rdev: u64) -> KResult<Arc<dyn Inode>> {
     let minor = rdev & 0xff;
     if minor == NV_CTL_MINOR {
@@ -364,8 +591,14 @@ fn open_nv(rdev: u64) -> KResult<Arc<dyn Inode>> {
         }
         return Ok(NvFile::new(Some(d), rdev));
     }
-    // find_minor_locked: no GPU has this minor (GPU opens arrive with stage 3).
-    if GPUS.lock().iter().any(|g| g.minor as u64 == minor) { todo!("nvidia: open of a GPU device is stage 3") }
+    if minor == NV_MODESET_MINOR {
+        return super::modeset::open_modeset(rdev);
+    }
+    let gpu = GPUS.lock().iter().find(|g| g.minor as u64 == minor).copied();
+    if let Some(g) = gpu {
+        g.usage_count.fetch_add(1, Ordering::AcqRel);
+        return Ok(NvFile::new(Some(g), rdev));
+    }
     Err(ENODEV)
 }
 
@@ -374,27 +607,26 @@ fn open_uvm(rdev: u64) -> KResult<Arc<dyn Inode>> {
     Ok(Arc::new(UvmRefusing { ino: alloc_ino(), rdev }))
 }
 
-/// nv_module_state_init for the control device, then the device nodes.
 pub fn init() {
-    let d = NvDevice::new(NV_CTL_MINOR as u32);
+    let d = NvDevice::new(NV_CTL_MINOR as u32, 0, 0, 0);
+    d.flags().fetch_or(NV_FLAG_INITIALIZED | NV_FLAG_CONTROL, Ordering::AcqRel);
     if unsafe { rm_init_event_locks(core::ptr::null_mut(), d.nv_ptr() as *mut c_void) } == 0 { panic!("nvidia: rm_init_event_locks failed") }
     CTL.store(d as *const NvDevice as *mut NvDevice, Ordering::Release);
-    use crate::fs::dev::{register_chrdev, mknod, mkdev};
+    use crate::fs::dev::{mkdev, mknod, register_chrdev};
     register_chrdev(NV_MAJOR, "nvidia", open_nv);
     register_chrdev(NV_MAJOR, "nvidiactl", open_nv);
     register_chrdev(UVM_MAJOR, "nvidia-uvm", open_uvm);
     let _ = mknod(b"nvidiactl", S_IFCHR | 0o666, mkdev(NV_MAJOR, NV_CTL_MINOR));
+    let _ = mknod(b"nvidia-modeset", S_IFCHR | 0o666, mkdev(NV_MAJOR, NV_MODESET_MINOR));
     let _ = mknod(b"nvidia-uvm", S_IFCHR | 0o666, mkdev(UVM_MAJOR, 0));
     let _ = mknod(b"nvidia-uvm-tools", S_IFCHR | 0o666, mkdev(UVM_MAJOR, 1));
 }
 
-// ---- imports the RM core calls ----
+// ---- RM core imports ----
 
 #[unsafe(no_mangle)] pub extern "C" fn nv_get_ctl_state() -> *mut c_void { ctl().nv_ptr() as *mut c_void }
 #[unsafe(no_mangle)] pub unsafe extern "C" fn nv_get_dev_minor(nv: *mut c_void) -> u32 { unsafe { NvDevice::from_nv(nv) }.minor }
 
-/// fget(fd) and check it is an NVIDIA device file; the reference held in
-/// *os_private keeps the file open until nv_put_file_private.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_get_file_private(fd: i32, os_private: *mut *mut c_void) -> *mut c_void {
     let Ok(f) = crate::syscall::fs::file(fd) else { return core::ptr::null_mut() };
@@ -414,7 +646,6 @@ pub unsafe extern "C" fn nv_get_state_ptr_from_nvfp(nvfp: *mut c_void) -> *mut c
     match unsafe { NvFile::from_nvfp(nvfp) }.dev { Some(d) => d.nv_ptr() as *mut c_void, None => core::ptr::null_mut() }
 }
 
-/// The per-file mmap context list (nv-mmap.c).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_acquire_file_va(nvfp: *mut c_void, write: u8) -> *mut *mut c_void {
     let f = unsafe { NvFile::from_nvfp(nvfp) };
@@ -429,20 +660,19 @@ pub unsafe extern "C" fn nv_release_file_va(nvfp: *mut c_void, write: u8) {
 #[unsafe(no_mangle)] pub unsafe extern "C" fn nv_acquire_mmap_lock(nv: *mut c_void) { os_acquire_mutex(unsafe { NvDevice::from_nv(nv) }.mmap_lock); }
 #[unsafe(no_mangle)] pub unsafe extern "C" fn nv_release_mmap_lock(nv: *mut c_void) { os_release_mutex(unsafe { NvDevice::from_nv(nv) }.mmap_lock); }
 
-/// nv_post_event: queue a copy of the event on its file and wake pollers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_post_event(event: *const u8, handle: u32, index: u32, info32: u32, info16: u16, data_valid: u8) {
-    let nvfp = unsafe { *(event.add(NV_EVENT_NVFP) as *const *const c_void) };
+    let nvfp = unsafe { NV_EVENT_NVFP.read(event) };
     let f = unsafe { NvFile::from_nvfp(nvfp) };
     {
         let mut e = f.events.lock();
         if data_valid != 0 {
             let mut ev = [0u8; NV_EVENT_SIZE];
             unsafe { core::ptr::copy_nonoverlapping(event, ev.as_mut_ptr(), NV_EVENT_SIZE) };
-            ev[NV_EVENT_HOBJECT..NV_EVENT_HOBJECT + 4].copy_from_slice(&handle.to_ne_bytes());
-            ev[NV_EVENT_INDEX..NV_EVENT_INDEX + 4].copy_from_slice(&index.to_ne_bytes());
-            ev[NV_EVENT_INFO32..NV_EVENT_INFO32 + 4].copy_from_slice(&info32.to_ne_bytes());
-            ev[NV_EVENT_INFO16..NV_EVENT_INFO16 + 2].copy_from_slice(&info16.to_ne_bytes());
+            NV_EVENT_HOBJECT.set(&mut ev, handle);
+            NV_EVENT_INDEX.set(&mut ev, index);
+            NV_EVENT_INFO32.set(&mut ev, info32);
+            NV_EVENT_INFO16.set(&mut ev, info16);
             e.queue.push_back(ev);
         } else {
             e.dataless_pending = true;
