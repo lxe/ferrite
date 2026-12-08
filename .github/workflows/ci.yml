@@ -24,7 +24,10 @@ jobs:
             busybox-static cpio gcc lld musl-tools qemu-system-x86
 
       - name: Set up Rust toolchain (from rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@master
+        run: |
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
