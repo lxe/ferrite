@@ -8,10 +8,10 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Check out source
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Install system dependencies
         run: |
@@ -19,9 +19,9 @@ jobs:
           sudo apt-get install --yes busybox-static cpio lld
 
       - name: Set up pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: nightly-2026-10-11
+          toolchain: stable
           components: rust-src, llvm-tools
           targets: x86_64-unknown-none
 
@@ -39,21 +39,21 @@ jobs:
           mkdir -p dist
           kernel=target/x86_64-unknown-none/release/ferrite
           test -f "$kernel" && cp "$kernel" dist/ferrite
-          strip -Sds dist/ferrite ||:
-          test -x dist/ferrite
+          strip -s dist/ferrite ||:
+          chmod +x dist/ferrite
           file dist/ferrite
 
       - name: Create a bootable initramfs and release package
         run: |
           mkdir -p dist
           cat scripts/cpio/release.txt > dist/README.txt
-          bash scripts/cpio/mk-release-initramfs.sh dist/initramfs.cpio
+          bash scripts/cpio/mkcpio.sh dist/initramfs.cpio
           tarname="dist/ferrite-${GITHUB_SHA::12}-x86_64.tar.gz"
           tar -C dist -czf "$tarname" ferrite initramfs.cpio README.txt
           cd dist && sha1sum ferrite-*-x86_64.tar.gz > sha1sum.txt
 
       - name: Upload build package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ferrite-x86_64
           path: |
@@ -70,4 +70,4 @@ jobs:
           generate_release_notes: true
           files: |
             dist/ferrite-*-x86_64.tar.gz
-            dist/SHA256SUMS
+            dist/sha1sum.txt
