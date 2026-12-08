@@ -1,3 +1,8 @@
+#
+# (c) 2026, Roberto A. Foglietta <roberto.foglietta@gmail.com>, MIT license
+#
+# Build a small initramfs suitable for booting w/ Ferrite
+
 name: Build and package Ferrite
 
 on:
