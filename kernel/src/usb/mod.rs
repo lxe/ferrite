@@ -1,6 +1,7 @@
 //! USB Core: enumeration, descriptor parsing, `/sys/bus/usb/devices/*` & `/dev/bus/usb/*` (for `lsusb`).
 pub mod hid;
 pub mod msc;
+pub mod uvc;
 pub mod xhci;
 
 use alloc::format;
@@ -239,7 +240,7 @@ fn enumerate_device(
     let mut cfg_hdr = [0u8; 9];
     let get_cfg9 = [0x80, 0x06, 0x00, 0x02, 0x00, 0x00, 9, 0];
     if ctrl.control_xfer(slot, get_cfg9, true, &mut cfg_hdr).is_err() { ctrl.disable_slot(slot); return None }
-    let total_len = (u16::from_le_bytes([cfg_hdr[2], cfg_hdr[3]]) as usize).clamp(9, 2048);
+    let total_len = (u16::from_le_bytes([cfg_hdr[2], cfg_hdr[3]]) as usize).clamp(9, 4096);
     let mut cfg_buf = vec![0u8; total_len];
     let get_cfg_all = [0x80, 0x06, 0x00, 0x02, 0x00, 0x00, total_len as u8, (total_len >> 8) as u8];
     let Ok(cfg_got) = ctrl.control_xfer(slot, get_cfg_all, true, &mut cfg_buf) else { ctrl.disable_slot(slot); return None };
@@ -262,7 +263,7 @@ fn enumerate_device(
         sys_name, slot, devnum, speed_to_str(speed), vid, pid, display_name
     );
 
-    USB_DEVS.lock().push(UsbDeviceInfo {
+    let dev_info = UsbDeviceInfo {
         xhci: ctrl.clone(),
         slot,
         port: root_port,
@@ -272,7 +273,8 @@ fn enumerate_device(
         dev_class,
         name: display_name.clone(),
         config_desc: cfg_buf.clone(),
-    });
+    };
+    USB_DEVS.lock().push(dev_info.clone());
 
     let mut raw_desc = Vec::with_capacity(18 + cfg_buf.len());
     raw_desc.extend_from_slice(&dev_desc);
@@ -385,6 +387,9 @@ fn enumerate_device(
     if let (Some((_, 0x08, 0x06, 0x50)), Some((ei, em)), Some((eo, om))) = (cur_if, msc_in, msc_out) {
         msc::attach(ctrl, slot, speed, display_name, ei, em, eo, om);
     }
+    // Bind USB Audio (UAC1/UAC2) and USB Video (UVC/V4L2) class drivers dynamically
+    crate::sound::usb_audio::probe_device(&dev_info);
+    uvc::probe_device(&dev_info);
     Some(slot)
 }
 
@@ -428,6 +433,8 @@ pub fn handle_port_change(port: u8) {
     if !connected {
         let removed = USB_HOST.lock().as_mut().and_then(|st| st.root_slots.remove(&port));
         if let Some((slot, sys_name)) = removed {
+            crate::sound::usb_audio::disconnect(slot);
+            uvc::disconnect(slot);
             ctrl.disable_slot(slot);
             if let Some((rdir, bdir)) = &sysfs_pair {
                 let _ = bdir.unlink(sys_name.as_bytes(), false);
