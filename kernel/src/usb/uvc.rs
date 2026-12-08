@@ -219,11 +219,6 @@ impl IsochPool {
     }
     #[inline]
     fn pa(&self, idx: usize) -> u64 { (self.pfns[idx] as u64) << 12 }
-    #[inline]
-    fn slice(&self, idx: usize, len: usize) -> &[u8] {
-        let va = p2v(self.pa(idx)) as *const u8;
-        unsafe { core::slice::from_raw_parts(va, len.min(4096)) }
-    }
 }
 
 impl Drop for IsochPool {

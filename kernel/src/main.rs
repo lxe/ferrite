@@ -21,16 +21,13 @@ mod kexec;
 mod klog;
 mod mm;
 mod net;
+pub use net::{igc, inet, nic, virtio_net};
 mod pci;
 mod virtio;
-mod virtio_net;
-mod nic;
 mod nv_rs;
 mod nvme;
 mod pgo;
 mod prof;
-mod igc;
-mod inet;
 #[cfg(feature = "nvidia")]
 mod nvidia;
 // nvdriver's nv-rs-abi + nv-rs-core, compiled into OUT_DIR by build.rs (see nv_rs/mod.rs)

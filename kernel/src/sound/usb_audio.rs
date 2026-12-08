@@ -77,7 +77,6 @@ struct StreamConfig {
     feature_units: Vec<u8>,
     terminal_type: u16,
     alts: Vec<AudioAlt>,
-    supported_rates: Vec<u32>,
     hw: Hw,
 }
 
@@ -98,18 +97,6 @@ impl DmaPool {
         }
         let pa = (pfn as u64) << 12;
         Some(Self { pfn, pa, va: p2v(pa) as *mut u8 })
-    }
-    #[inline]
-    fn slot_pa(&self, idx: usize) -> u64 {
-        self.pa + (idx * DMA_SLOT_BYTES) as u64
-    }
-    #[inline]
-    fn slot_slice_mut(&self, idx: usize, len: usize) -> &mut [u8] {
-        unsafe { core::slice::from_raw_parts_mut(self.va.add(idx * DMA_SLOT_BYTES), len) }
-    }
-    #[inline]
-    fn slot_slice(&self, idx: usize, len: usize) -> &[u8] {
-        unsafe { core::slice::from_raw_parts(self.va.add(idx * DMA_SLOT_BYTES), len) }
     }
 }
 
@@ -1116,7 +1103,6 @@ pub fn probe_device(dev: &UsbDeviceInfo) {
             feature_units,
             terminal_type: term_type,
             alts: rif.alts,
-            supported_rates,
             hw,
         };
         if is_capture { captures.push(sc); } else { playbacks.push(sc); }

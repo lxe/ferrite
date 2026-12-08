@@ -1,8 +1,8 @@
 # Ferrite
 
-A from-scratch, `no_std` x86_64 Linux-ABI-compatible operating system kernel written in Rust (~25k lines of Rust including the UEFI bootloader).
+A from-scratch, `no_std` x86_64 Linux-ABI-compatible operating system kernel written in Rust (~51k lines of Rust including the UEFI bootloader and vDSO).
 
-Ferrite runs unmodified Linux x86_64 userspace binaries — `zsh`, `curl`, `rustc`/`cargo` (self-hosting its own release kernel), `Sway` + `kitty` + `btop` + `fastfetch` + `Mesa llvmpipe`, `aplay`, `lsusb`, and `evtest` — while stripping out decades of legacy x86 hardware and kernel baggage.
+Ferrite runs unmodified Linux x86_64 userspace binaries — `zsh`, `curl`, `rustc`/`cargo` (self-hosting its own release kernel), `Sway` + `foot`/`kitty` + `btop` + `fastfetch`, Chromium/Helium browser (hardware-accelerated on NVIDIA RTX 5090 or Mesa `llvmpipe`), `aplay`/`arecord`, `lsusb`, `ffmpeg`, and `evtest` — while stripping out decades of legacy x86 hardware and kernel baggage.
 
 ![Ferrite booting from framebuffer console into stock Sway 1.12, Kitty (fastfetch + live HTTPS curl), btop, and Mesa llvmpipe 3D gears](assets/ferrite-sway-desktop.gif)
 
@@ -24,25 +24,28 @@ Ferrite runs unmodified Linux x86_64 userspace binaries — `zsh`, `curl`, `rust
   - Demand-paged B-tree VMAs with lock-split SMP page-fault zeroing, copy-on-write `fork`, shared zero page, buddy frame allocator, Bonwick two-sheaf per-CPU + per-class barn slab allocator (`mm/heap.rs`), `mmap`/`munmap`/`mprotect`/`mremap`, `futex`, POSIX signals, `epoll`, `eventfd`, `timerfd`, `signalfd`, `memfd`, UNIX domain sockets, dynamic ELF loading (`glibc` & `musl`).
   - **Self-hosting:** boots `rustc` + `cargo` + `rust-lld` inside Ferrite to compile a verified Stage-2 release `ferrite` kernel (`scripts/selfhost.sh`).
 - **Graphics, Console & Wayland**
-  - Linear framebuffer (`/dev/fb0`) backed by Bochs VBE (QEMU) or UEFI GOP (`efifb=`), with PAT write-combining `mmap`.
+  - Linear framebuffer (`/dev/fb0`) backed by Bochs VBE (QEMU) or UEFI GOP (`efifb=`), with PAT write-combining `mmap`, plus `simpledrm` KMS (`/dev/dri/card0`) for CPU-rendered desktop fallback.
+  - Native **NVIDIA RTX 5090 (Blackwell) DRM/KMS/GEM** (`nvidia/drm_nv/`) with EGL/OpenGL ES 3.2, Vulkan, VA-API/NVDEC hardware video decode, DisplayID 2.0 ultrawide modes (`7680x2160@120Hz`), and automatic secondary iGPU PCI `D3hot` handoff so dual-input monitors switch cleanly to the discrete GPU.
   - Built-in VT102/`TERM=linux` framebuffer console (`fbcon`) with auto 2× HiDPI scaling and UNIX98 PTYs (`/dev/ptmx`, `/dev/pts/N`).
-  - Runs stock Wayland compositors (`Sway 1.12`), `kitty`, `btop`, `fastfetch`, and `Mesa llvmpipe` OpenGL ES 3D rendering.
-- **Networking**
-  - `virtio-net` (MSI-X, zero-copy RX loans) and Intel I225-V 2.5GbE (`igc`, PCIe VFIO tested).
-  - `smoltcp`-based IPv4/TCP/UDP stack + loopback fast path + DHCPv4 (`ip=dhcp` auto-configuring IP/gateway/DNS); runs unmodified `curl` over HTTPS/TLS.
-- **Audio**
-  - Native ALSA character device ABI (`/dev/snd/controlC0`, `/dev/snd/pcmC0D0p`, `/proc/asound/*`) with Linux's `hw_params` refinement engine, `MMAP_INTERLEAVED` & `RW_INTERLEAVED`, `poll`/`epoll`, xrun recovery, **`virtio-sound-pci`**, and native **Intel HD Audio 1.0a** (`sound/hda.rs`, CORB/RIRB, AFG widget graph discovery, BDL/LPIB DMA, 1.01 ms start latency).
-  - Byte-for-byte identical `aplay -l`, `--dump-hw-params`, and `aplay -v` output compared to Linux; verified pure 440 Hz tone playback on both `virtio-sound` and `ich9-intel-hda` (`scripts/sound-smoke.sh`).
+  - Runs stock Wayland compositors (`Sway`), `foot`/`kitty`, `btop`, `fastfetch`, Chromium/Helium, and `Mesa llvmpipe` OpenGL ES 3D rendering.
+- **Networking (`net/`)**
+  - `virtio-net` (MSI-X, zero-copy RX loans) and Intel I225-V 2.5GbE (`net/igc.rs`, PCIe VFIO & bare-metal tested).
+  - `smoltcp`-based IPv4/TCP/UDP stack + loopback fast path + DHCPv4 (`ip=dhcp` auto-configuring IP/gateway/DNS) + `AF_NETLINK` (`NETLINK_ROUTE` link/addr/route queries in `net/netlink.rs`); runs unmodified `curl` and Chromium over HTTPS/TLS.
+- **Audio & Camera**
+  - Native ALSA character device ABI (`/dev/snd/controlC*`, `/dev/snd/pcmC*D*[pc]`, `/proc/asound/*`) with Linux's `hw_params` refinement engine, `MMAP_INTERLEAVED` & `RW_INTERLEAVED`, `poll`/`epoll`, xrun recovery, **`virtio-sound-pci`**, native **Intel HD Audio 1.0a** (`sound/hda.rs`), and native **USB Audio Class 1.0 / 2.0** (`sound/usb_audio.rs`, full-duplex playback & capture verified on real USB DACs and microphones).
+  - Byte-for-byte identical `aplay -l`, `--dump-hw-params`, and `aplay -v` output compared to Linux; verified pure 440 Hz tone playback on `virtio-sound` and `ich9-intel-hda` (`scripts/sound-smoke.sh`).
+  - Native **USB Video Class (UVC 1.x)** webcam driver (`usb/uvc.rs`) exposing Linux V4L2 (`/dev/video0`, `VIDIOC_*` + `MMAP` streaming, MJPEG/YUYV) over xHCI high-speed multi-packet isochronous transfers.
 - **Storage, Filesystems, USB & Input**
   - Native PCIe **NVMe 1.4/2.0** driver (`nvme/`, `/dev/nvme0n1` major 259) with per-CPU SQ/CQ pairs and PRP scatter-gather lists (up to **3.6 GB/s** sequential read in QEMU), plus **GPT/MBR partition discovery** (`/dev/nvme0n1p1`, `/dev/sda1`, ...). Drives are **read-only unless granted**: `nvme.rw=PARTUUID=<guid>` (one GPT partition, after both GPT copies verify) or `nvme.rw=SERIAL=<serial>` (a whole disk), and every command passes an allowlist at the submission queue (`nvme/policy.rs`, `scripts/nvme-fence-smoke.sh`).
-  - Native on-disk filesystems: **read-write extent-only `ext4`** (`fs/ext4.rs`, `eh_depth 0 -> 1` extent tree promotion, `e2fsck -fn` clean, direct ELF `mmap`/`execve` off disk) and **read-write `FAT32`** (`fs/fat32.rs`, LFN + contiguous cluster coalescing), plus **direct persistent-disk rootfs boot** (`root=/dev/nvme0n1p2` with zero initramfs, `scripts/gpt-ext4-root-smoke.sh`).
-  - Native xHCI 1.1 host controller driver (MSI/MSI-X, Control, auto-rearming Interrupt IN, 64 KiB scatter-gather chained Bulk TRBs, Isochronous, USB Hub class `0x09`, and runtime hotplug attach/detach via `kworker`).
+  - Native on-disk filesystems: **read-write extent-only `ext4` with JBD2 crash recovery** (`fs/ext4/`, `fs/jbd2.rs`, `eh_depth 0 -> 1` extent tree promotion, `e2fsck -fn` clean, direct ELF `mmap`/`execve` off disk) and **read-write `FAT32`** (`fs/fat32.rs`, LFN + contiguous cluster coalescing), plus **direct persistent-disk rootfs boot** (`root=/dev/nvme0n1p2` with zero initramfs, `scripts/gpt-ext4-root-smoke.sh`).
+  - Native xHCI 1.1 host controller driver (MSI/MSI-X, Control, auto-rearming Interrupt IN, 64 KiB scatter-gather chained Bulk TRBs, HS multi-packet Isochronous, USB Hub class `0x09` with nested TT routing, and runtime hotplug attach/detach via `kworker`).
   - USB Core + `/sys/bus/usb/devices/*` (`lsusb`), Linux `evdev` (`/dev/input/eventN`, `evtest`), USB HID keyboard/mouse/tablet (wired to both `evdev` and interactive console TTY with `Ctrl-C`/`SIGINT`), and USB Mass Storage BOT+SCSI (`/dev/sda`).
 - **UEFI Bootloader & Bare-Metal Readiness**
   - Standalone `uefi-rs` loader (`loader/`) with `zstd` initramfs decompression, GOP framebuffer handoff, E820 conversion, and PVH trampoline (`scripts/ovmf-boot.sh`).
   - 128 GiB MMIO-hole-safe memory map, ACPI FADT `PM1a_CNT`/`_S5_` poweroff + `RESET_REG` reboot, Intel VT-d DMAR PMR teardown, xAPIC→x2APIC transition, CPUID-guarded `PCID`/`INVPCID`, warm-reset RAM panic log ring, port `0x80` POST codes, and a hard PCI safety blocklist.
-- **Pure-Rust NVIDIA / CUDA Bring-Up**
-  - Ferrite OS adapter for the MIT-licensed clean-room `#![no_std]` Rust driver [nvdriver](https://github.com/nvdriver/nvdriver) (`kernel/src/nv_rs/`): an always-on read-only BAR0 probe, and with `--features nvdriver` the Blackwell GB20x FSP → GSP-FMC → GSP-RM bring-up plus `/dev/nvidiactl`, `/dev/nvidia0`, `/dev/nvidia-uvm` over nv-rs-core, checked in QEMU against a software GB202 (`scripts/nvdriver-smoke.sh`); untested on silicon. See [docs/research/nvidia/nvdriver-architecture.md](docs/research/nvidia/nvdriver-architecture.md). Earlier `nv-kernel.o` scaffolding remains under `--features nvidia`.
+- **NVIDIA GPU & CUDA Stack**
+  - Direct Rust OS layer for NVIDIA RM (`--features nvidia`, `kernel/src/nvidia/`) linking `nv-kernel.o` with native DRM/KMS/GEM (`nvidia/drm_nv/`), `/dev/nvidiactl`, `/dev/nvidia0`, and `/dev/nvidia-uvm` — verified on bare-metal RTX 5090 for Wayland/Sway, OpenGL ES, Vulkan, NVDEC, and CUDA.
+  - Also includes a Ferrite OS adapter for the clean-room `#![no_std]` Rust driver [nvdriver](https://github.com/nvdriver/nvdriver) (`kernel/src/nv_rs/`, `--features nvdriver`, checked in QEMU against a software GB202 via `scripts/nvdriver-smoke.sh`). See [docs/research/nvidia/nvdriver-architecture.md](docs/research/nvidia/nvdriver-architecture.md).
 
 ---
 
@@ -60,12 +63,12 @@ Ferrite is a single monolithic kernel mapped into the upper half of every addres
 
 | Path | Description |
 |---|---|
-| [kernel/](kernel/) | `no_std` x86_64 Rust kernel (`arch`, `mm`, `task`, `fs`, `syscall`, `sound`, `usb`, `nvidia`, `net`/`inet`/`igc`/`virtio*`) |
+| [kernel/](kernel/) | `no_std` x86_64 Rust kernel (`arch`, `mm`, `task`, `fs`, `syscall`, `net`, `nvme`, `sound`, `usb`, `nvidia`, `nv_rs`) |
 | [loader/](loader/) | Standalone `x86_64-unknown-uefi` bootloader (`uefi-rs` + `ruzstd`) handing off to PVH |
 | [vdso/](vdso/) | Userspace vDSO (`clock_gettime`, `gettimeofday`, `time`, `getcpu`, `getrandom`) |
 | [third_party/smoltcp/](third_party/smoltcp/) | Thin `smoltcp` fork with per-address neighbor-discovery rate limiting |
 | [user/](user/) | Deterministic syscall tests, shell suites, microbenchmarks, and ALSA C regression tests |
-| [scripts/](scripts/) | Build, differential test (`compare.sh`), fuzzing, benchmark, OVMF, self-host, USB, and sound runners |
+| [scripts/](scripts/) | Build, unified test runner (`test-all.sh`), differential tests (`compare.sh`), fuzzing, benchmark, OVMF, self-host, USB, and sound runners |
 | [docs/](docs/) | [ARCHITECTURE.md](docs/ARCHITECTURE.md), benchmark raw logs, and subsystem design docs in [docs/research/](docs/research/) |
 
 ---
@@ -109,8 +112,11 @@ Measured in identical QEMU/KVM configurations (`-cpu host,+invtsc`, pinned P-cor
 cargo build
 cargo build --release
 
-# Differential test suite: runs 30 tests on both Ferrite and host Linux and diffs output
+# Differential test suite: runs 35 tests on both Ferrite and host Linux and diffs output
 ./scripts/compare.sh
+
+# Full local regression sweep (differential suite + audio, networking, ext4/JBD2, USB, CUDA)
+./scripts/test-all.sh
 
 # Syscall and SMP fuzzers
 ./scripts/fuzz.sh
@@ -144,3 +150,7 @@ STAGE2=1 ./scripts/selfhost.sh
 Ferrite is an experimental research OS under active development. It has no security mitigations (`KPTI`, Spectre/Meltdown), no user/permission isolation guarantees, and is not intended for production workloads.
 
 If you experiment with booting Ferrite on real hardware via `loader/`, review the PCI device safety blocklist in `kernel/src/pci.rs` (devices matched by vendor/device/subsystem ID) and the NVMe write grant in `kernel/src/nvme/policy.rs` first: without an `nvme.rw=` grant on the kernel command line every NVMe drive is read-only.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
