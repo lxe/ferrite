@@ -28,11 +28,10 @@ use super::{
     dev::{self, NV_MAJOR},
     layout::*,
     os::{self, may_sleep, snprintf_into, strlen},
-    pci_mem::rm_kernel_rmapi_op,
 };
 
-
 unsafe extern "C" {
+    fn rm_kernel_rmapi_op(sp: *mut c_void, ops_cmd: *mut c_void);
     fn nvKmsModuleLoad() -> u8;
     fn nvKmsOpen(pid: u32, client_type: u32, p_open_kernel: *mut c_void) -> *mut c_void;
     fn nvKmsClose(p_open_void: *mut c_void);

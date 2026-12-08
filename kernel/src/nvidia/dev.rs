@@ -19,7 +19,7 @@ use crate::task::wait::WaitQueue;
 use crate::time::TimerKey;
 use super::layout::*;
 use super::os::*;
-use super::pci_mem::{NvAlloc, NvDmaDevice};
+use super::mem::{NvAlloc, NvDmaDevice};
 
 pub const NV_MAJOR: u64 = 195;
 pub const NV_CTL_MINOR: u64 = 255;
@@ -201,7 +201,7 @@ unsafe impl Sync for NvMmapObj {}
 impl Drop for NvMmapObj {
     fn drop(&mut self) {
         if !self.alloc.is_null() {
-            unsafe { super::pci_mem::nv_dec_alloc_refcount(core::ptr::null_mut(), self.alloc as *mut c_void) };
+            unsafe { super::mem::nv_dec_alloc_refcount(core::ptr::null_mut(), self.alloc as *mut c_void) };
         }
     }
 }
@@ -511,7 +511,7 @@ impl Inode for NvFile {
                     // so sysmem mappings MUST inherit NvAlloc::cache_type (WC/UC/WB) to avoid
                     // x86 PAT aliasing on GPU pushbuffers, notifiers, and command rings.
                     caching = (*alloc).cache_type;
-                    super::pci_mem::nv_inc_alloc_refcount(alloc as *mut c_void);
+                    super::mem::nv_inc_alloc_refcount(alloc as *mut c_void);
                 }
                 Ok(Arc::new(NvMmapObj {
                     ino: alloc_ino(),

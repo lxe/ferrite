@@ -1,19 +1,18 @@
 //! NVIDIA DRM file descriptor (`NvDrmFile`): KMS, Atomic, GEM, PRIME, and SyncObj ioctls.
-use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, Ordering};
+use crate::drm::{self, BufMap, DmaBuf};
 use crate::drm_sync::{DrmFence, SyncFile};
 use crate::errno::*;
-use crate::fs::{self, File, Inode, IoBuf, Stat, POLLIN, POLLRDNORM, S_IFCHR};
+use crate::fs::{self, File, Inode, IoBuf, Stat, S_IFCHR};
 use crate::mm::uaccess;
-use crate::sync::SpinLock;
-use crate::task::wait::{wait_until, WaitQueue};
+use crate::task::wait::WaitQueue;
 use super::super::layout::*;
-use super::gem::{NvGem, NvGemMap, SemCbToken};
+use super::gem::{NvGem, SemCbToken};
 use super::*;
 
 pub(super) struct NvDrmFile {
@@ -24,37 +23,30 @@ pub(super) struct NvDrmFile {
     pub(super) stereo_cap: AtomicBool,
     pub(super) univ_planes_cap: AtomicBool,
     pub(super) atomic_cap: AtomicBool,
-    pub(super) handles: SpinLock<BTreeMap<u32, Arc<NvGem>>>,
-    pub(super) next_handle: AtomicU32,
+    pub(super) handles: Handles<NvGem>,
     pub(super) ev: Arc<EventQ>,
     pub(super) syncobjs: SyncObjTable,
 }
 
+/// `allocateMemory` with these `NvKmsKapiAllocateMemoryParams`; null on failure.
+/// NVKMS writes whether it made the buffer compressible into `compressible`.
+fn alloc_mem(d: &NvDrmDev, layout: u32, ty: u32, size: u64, no_cache: bool, vidmem: bool, compressible: &mut u8) -> *mut c_void {
+    let mut params = [0u8; NVKMS_ALLOC_MEM_SIZE];
+    NVKMS_ALLOC_MEM_LAYOUT.set(&mut params, layout);
+    NVKMS_ALLOC_MEM_TYPE.set(&mut params, ty);
+    NVKMS_ALLOC_MEM_BYTES.set(&mut params, size);
+    NVKMS_ALLOC_MEM_NO_CACHE.set(&mut params, no_cache as u8);
+    NVKMS_ALLOC_MEM_VIDMEM.set(&mut params, vidmem as u8);
+    NVKMS_ALLOC_MEM_COMPR.set_ptr(&mut params, compressible);
+    let alloc: FnAllocMem = d.kapi.fn_ptr(NVKMS_KAPI_FN_ALLOC_MEM);
+    alloc(d.p_dev, params.as_mut_ptr())
+}
+
 impl NvDrmFile {
     fn dev() -> &'static NvDrmDev { NV_DRM_DEV.get() }
-    fn is_master(&self) -> bool { !self.is_render && Self::dev().master.load(Ordering::Acquire) == self.ino }
-    fn gem(&self, h: u32) -> KResult<Arc<NvGem>> { self.handles.lock().get(&h).cloned().ok_or(ENOENT) }
-    fn add_gem(&self, g: Arc<NvGem>) -> u32 {
-        let mut hs = self.handles.lock();
-        if let Some((&h, _)) = hs.iter().find(|(_, x)| Arc::ptr_eq(x, &g)) { return h }
-        let h = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        hs.insert(h, g);
-        h
-    }
-
-    pub(super) fn ensure_ownership(&self) {
-        let d = Self::dev();
-        if !d.has_ownership.load(Ordering::Acquire) {
-            // Never call NVKMS KAPI while holding an IRQ-disabling SpinLock!
-            let grab: FnGrabOwn = d.kapi.fn_ptr(NVKMS_KAPI_FN_GRAB_OWNERSHIP);
-            let fb_dis: FnFbDisabled = d.kapi.fn_ptr(NVKMS_KAPI_FN_FB_DISABLED);
-            if grab(d.p_dev) != 0 {
-                if !d.has_ownership.swap(true, Ordering::AcqRel) {
-                    fb_dis(d.p_dev);
-                }
-            }
-        }
-    }
+    fn is_master(&self) -> bool { !self.is_render && Self::dev().auth.is_master(self.ino) }
+    fn gem(&self, h: u32) -> KResult<Arc<NvGem>> { self.handles.get(h) }
+    fn add_gem(&self, g: Arc<NvGem>) -> u32 { self.handles.add(g) }
 
     fn create_semsurf_fence(&self, ctx_gem: &NvGem, wait_value: u64) -> KResult<Arc<DrmFence>> {
         if ctx_gem.kind != GemKind::SemSurfFenceCtx || ctx_gem.semsurf.is_null() {
@@ -108,24 +100,9 @@ impl NvDrmFile {
                 let params_ptr = GEM_IMPORT_NVKMS_PARAMS_PTR.get(b);
                 let params_sz = GEM_IMPORT_NVKMS_PARAMS_SIZE.get(b);
                 let imp: FnImportMem = d.kapi.fn_ptr(NVKMS_KAPI_FN_IMPORT_MEM);
-                let is_vm: FnIsBoolMem = d.kapi.fn_ptr(NVKMS_KAPI_FN_IS_VIDMEM);
                 let mem = imp(d.p_dev, mem_size, params_ptr, params_sz);
                 if mem.is_null() { return Err(EINVAL) }
-                let g = Arc::new(NvGem {
-                    id: NvGem::next_id(),
-                    kind: GemKind::NvKms,
-                    size: mem_size as usize,
-                    kapi_mem: mem,
-                    is_vidmem: is_vm(mem) != 0,
-                    vidmem_pa: AtomicU64::new(0),
-                    sys_pages: SpinLock::new(Vec::new()),
-                    owns_user_pins: false,
-                    resv_fence: SpinLock::new(None),
-                    semsurf: core::ptr::null_mut(),
-                    semsurf_index: 0,
-                    semsurf_cbs: SpinLock::new(Vec::new()),
-                });
-                GEM_IMPORT_NVKMS_HANDLE.set(b, self.add_gem(g));
+                GEM_IMPORT_NVKMS_HANDLE.set(b, self.add_gem(NvGem::kapi(d, mem, mem_size as usize)));
             }
             DRM_NVIDIA_GEM_IMPORT_USERSPACE_MEMORY => {
                 let size = GEM_IMPORT_USER_SIZE.get(b);
@@ -134,21 +111,7 @@ impl NvDrmFile {
                 let npages = (size / 4096) as usize;
                 let pfns = crate::task::current().mm().pin_user_pages(addr, npages, true)?;
                 let phys: Vec<u64> = pfns.into_iter().map(|p| (p as u64) << 12).collect();
-                let g = Arc::new(NvGem {
-                    id: NvGem::next_id(),
-                    kind: GemKind::UserMemory,
-                    size: size as usize,
-                    kapi_mem: core::ptr::null_mut(),
-                    is_vidmem: false,
-                    vidmem_pa: AtomicU64::new(0),
-                    sys_pages: SpinLock::new(phys),
-                    owns_user_pins: true,
-                    resv_fence: SpinLock::new(None),
-                    semsurf: core::ptr::null_mut(),
-                    semsurf_index: 0,
-                    semsurf_cbs: SpinLock::new(Vec::new()),
-                });
-                GEM_IMPORT_USER_HANDLE.set(b, self.add_gem(g));
+                GEM_IMPORT_USER_HANDLE.set(b, self.add_gem(NvGem::user(phys, size as usize)));
             }
             DRM_NVIDIA_GET_DEV_INFO => {
                 DEV_INFO_GPU_ID.set(b, d.gpu_id);
@@ -190,7 +153,7 @@ impl NvDrmFile {
             DRM_NVIDIA_GEM_MAP_OFFSET => {
                 if GEM_MAP_OFFSET_PAD.get(b) != 0 { return Err(EINVAL) }
                 let gem = self.gem(GEM_MAP_OFFSET_HANDLE.get(b))?;
-                GEM_MAP_OFFSET_OFFSET.set(b, gem.id << 32);
+                GEM_MAP_OFFSET_OFFSET.set(b, drm::map_offset(gem.id));
             }
             DRM_NVIDIA_GEM_ALLOC_NVKMS_MEMORY => {
                 let block_linear = GEM_ALLOC_BLOCK_LINEAR.get(b);
@@ -199,47 +162,21 @@ impl NvDrmFile {
                 let flags = GEM_ALLOC_FLAGS.get(b);
                 if GEM_ALLOC_PAD0.get(b) != 0 || GEM_ALLOC_PAD1.get(b) != 0 || mem_size == 0 { return Err(EINVAL) }
                 let no_scanout = (flags & NV_GEM_ALLOC_NO_SCANOUT) != 0;
-                let mut params = [0u8; NVKMS_ALLOC_MEM_SIZE];
-                NVKMS_ALLOC_MEM_LAYOUT.set(&mut params, if block_linear != 0 { NVKMS_LAYOUT_BLOCK_LINEAR } else { NVKMS_LAYOUT_PITCH });
-                NVKMS_ALLOC_MEM_TYPE.set(
-                    &mut params,
-                    if no_scanout { NVKMS_KAPI_ALLOCATION_TYPE_OFFSCREEN } else { NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT },
-                );
-                NVKMS_ALLOC_MEM_BYTES.set(&mut params, mem_size);
-                NVKMS_ALLOC_MEM_NO_CACHE.set(&mut params, 0);
-                NVKMS_ALLOC_MEM_VIDMEM.set(&mut params, d.has_vidmem as u8);
-                NVKMS_ALLOC_MEM_COMPR.set_ptr(&mut params, &raw mut compressible);
-
-                let alloc_mem: FnAllocMem = d.kapi.fn_ptr(NVKMS_KAPI_FN_ALLOC_MEM);
-                let is_vm: FnIsBoolMem = d.kapi.fn_ptr(NVKMS_KAPI_FN_IS_VIDMEM);
-                let mut mem = alloc_mem(d.p_dev, params.as_mut_ptr());
+                let layout = if block_linear != 0 { NVKMS_LAYOUT_BLOCK_LINEAR } else { NVKMS_LAYOUT_PITCH };
+                let ty = if no_scanout { NVKMS_KAPI_ALLOCATION_TYPE_OFFSCREEN } else { NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT };
+                let mut mem = alloc_mem(d, layout, ty, mem_size, false, d.has_vidmem, &mut compressible);
                 if mem.is_null() && no_scanout && d.has_vidmem {
-                    NVKMS_ALLOC_MEM_VIDMEM.set(&mut params, 0);
-                    mem = alloc_mem(d.p_dev, params.as_mut_ptr());
+                    // offscreen buffers may fall back to system memory
+                    mem = alloc_mem(d, layout, ty, mem_size, false, false, &mut compressible);
                 }
                 if mem.is_null() { return Err(ENOMEM) }
-                let g = Arc::new(NvGem {
-                    id: NvGem::next_id(),
-                    kind: GemKind::NvKms,
-                    size: mem_size as usize,
-                    kapi_mem: mem,
-                    is_vidmem: is_vm(mem) != 0,
-                    vidmem_pa: AtomicU64::new(0),
-                    sys_pages: SpinLock::new(Vec::new()),
-                    owns_user_pins: false,
-                    resv_fence: SpinLock::new(None),
-                    semsurf: core::ptr::null_mut(),
-                    semsurf_index: 0,
-                    semsurf_cbs: SpinLock::new(Vec::new()),
-                });
-                GEM_ALLOC_HANDLE.set(b, self.add_gem(g));
+                GEM_ALLOC_HANDLE.set(b, self.add_gem(NvGem::kapi(d, mem, mem_size as usize)));
                 GEM_ALLOC_COMPRESSIBLE.set(b, compressible);
             }
             DRM_NVIDIA_GEM_IDENTIFY_OBJECT => {
                 let ty = match self.gem(GEM_IDENTIFY_HANDLE.get(b)) {
                     Ok(g) => match g.kind {
                         GemKind::NvKms => NV_GEM_OBJECT_NVKMS,
-                        GemKind::DmaBuf => NV_GEM_OBJECT_DMABUF,
                         GemKind::UserMemory => NV_GEM_OBJECT_USERMEMORY,
                         GemKind::SemSurfFenceCtx => NV_GEM_OBJECT_UNKNOWN,
                     },
@@ -300,21 +237,7 @@ impl NvDrmFile {
                 let mut max_map: *mut c_void = core::ptr::null_mut();
                 let ss = imp(d.p_dev, ptr, sz, &mut sem_map, &mut max_map);
                 if ss.is_null() { return Err(EINVAL) }
-                let g = Arc::new(NvGem {
-                    id: NvGem::next_id(),
-                    kind: GemKind::SemSurfFenceCtx,
-                    size: 4096,
-                    kapi_mem: core::ptr::null_mut(),
-                    is_vidmem: false,
-                    vidmem_pa: AtomicU64::new(0),
-                    sys_pages: SpinLock::new(Vec::new()),
-                    owns_user_pins: false,
-                    resv_fence: SpinLock::new(None),
-                    semsurf: ss,
-                    semsurf_index: index,
-                    semsurf_cbs: SpinLock::new(Vec::new()),
-                });
-                SEMSURF_CTX_HANDLE.set(b, self.add_gem(g));
+                SEMSURF_CTX_HANDLE.set(b, self.add_gem(NvGem::semsurf(ss, index)));
             }
             DRM_NVIDIA_SEMSURF_FENCE_CREATE => {
                 let ctx = self.gem(SEMSURF_CREATE_CTX_HANDLE.get(b))?;
@@ -413,7 +336,7 @@ impl NvDrmFile {
         let mut k = d.kms.lock();
         k.next_id += 1;
         let id = k.next_id;
-        k.fbs.insert(id, Arc::new(NvFb { id, owner: self.ino, gem, surface, w, h, pitch, format: fmt }));
+        k.fbs.insert(id, Arc::new(NvFb { id, owner: self.ino, gem, surface, w, h, pitch }));
         Ok(id)
     }
 
@@ -433,7 +356,7 @@ impl NvDrmFile {
         test_only: bool,
     ) -> KResult<()> {
         let d = Self::dev();
-        self.ensure_ownership();
+        d.grab_ownership();
         if active && !test_only {
             crate::fb::fbcon_set_text(false);
         }
@@ -685,18 +608,11 @@ impl NvDrmFile {
                 };
                 put_ids(b, 0, 40, &[enc])?;
                 if g32(b, 32) as usize >= modes.len() && !modes.is_empty() {
-                    let mut raw = Vec::with_capacity(modes.len() * 68);
-                    for m in &modes { raw.extend_from_slice(&m.drm_mode); }
+                    let raw: Vec<u8> = modes.iter().flat_map(|m| m.drm_mode).collect();
                     uaccess::copy_to_user(g64(b, 8), &raw)?;
                 }
                 p32(b, 32, modes.len() as u32);
-                if g32(b, 36) as usize >= props.len() {
-                    let ids: Vec<u8> = props.iter().flat_map(|p| p.0.to_ne_bytes()).collect();
-                    let vals: Vec<u8> = props.iter().flat_map(|p| p.1.to_ne_bytes()).collect();
-                    uaccess::copy_to_user(g64(b, 16), &ids)?;
-                    uaccess::copy_to_user(g64(b, 24), &vals)?;
-                }
-                p32(b, 36, props.len() as u32);
+                put_props(b, 16, 24, 36, &props)?;
                 p32(b, 44, active_enc);
                 p32(b, 52, conn_type);
                 p32(b, 56, conn_type_id);
@@ -704,35 +620,7 @@ impl NvDrmFile {
                 p32(b, 64, mm_w); p32(b, 68, mm_h);
                 p32(b, 72, 0); // DRM_MODE_SUBPIXEL_UNKNOWN (matches Linux nvidia-drm; avoids RGB LCD fringing under fractional scale)
             }
-            0xAA => { // GETPROPERTY
-                let p = PROPS.iter().find(|p| p.id == g32(b, 16)).ok_or(ENOENT)?;
-                p32(b, 20, p.flags);
-                b[24..56].fill(0);
-                b[24..24 + p.name.len()].copy_from_slice(p.name.as_bytes());
-                let values: Vec<u64> = if (p.flags & PF_OBJECT) != 0 {
-                    vec![p.obj_type as u64]
-                } else if (p.flags & (PF_RANGE | PF_SIGNED_RANGE)) != 0 {
-                    vec![p.range.0, p.range.1]
-                } else if (p.flags & PF_ENUM) != 0 {
-                    (0..p.enums.len() as u64).collect()
-                } else {
-                    Vec::new()
-                };
-                if g32(b, 56) as usize >= values.len() && !values.is_empty() {
-                    let v: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
-                    uaccess::copy_to_user(g64(b, 0), &v)?;
-                }
-                if (p.flags & PF_ENUM) != 0 && g32(b, 60) as usize >= p.enums.len() {
-                    let mut v = vec![0u8; 40 * p.enums.len()];
-                    for (i, e) in p.enums.iter().enumerate() {
-                        p64(&mut v, i * 40, i as u64);
-                        v[i * 40 + 8..i * 40 + 8 + e.len()].copy_from_slice(e.as_bytes());
-                    }
-                    uaccess::copy_to_user(g64(b, 8), &v)?;
-                }
-                p32(b, 56, values.len() as u32);
-                p32(b, 60, if (p.flags & PF_ENUM) != 0 { p.enums.len() as u32 } else { 0 });
-            }
+            0xAA => get_property(b, &PROPS)?, // GETPROPERTY
             0xAB | 0xBA => { // SETPROPERTY / OBJ_SETPROPERTY
                 if !self.is_master() { return Err(EACCES) }
                 let (val, prop, obj) = (g64(b, 0), g32(b, 8), g32(b, 12));
@@ -785,42 +673,16 @@ impl NvDrmFile {
                 if w == 0 || h == 0 || bpp == 0 || bpp > 32 { return Err(EINVAL) }
                 let pitch = (w * bpp.div_ceil(8)).next_multiple_of(d.pitch_align.max(64));
                 let size = (pitch as u64 * h as u64).next_multiple_of(4096);
-                let mut params = [0u8; NVKMS_ALLOC_MEM_SIZE];
                 let mut compressible: u8 = 0;
-                NVKMS_ALLOC_MEM_LAYOUT.set(&mut params, NVKMS_LAYOUT_PITCH);
-                NVKMS_ALLOC_MEM_TYPE.set(&mut params, NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT);
-                NVKMS_ALLOC_MEM_BYTES.set(&mut params, size);
-                NVKMS_ALLOC_MEM_NO_CACHE.set(&mut params, 1);
-                NVKMS_ALLOC_MEM_VIDMEM.set(&mut params, d.has_vidmem as u8);
-                NVKMS_ALLOC_MEM_COMPR.set_ptr(&mut params, &raw mut compressible);
-                let alloc_mem: FnAllocMem = d.kapi.fn_ptr(NVKMS_KAPI_FN_ALLOC_MEM);
-                let is_vm: FnIsBoolMem = d.kapi.fn_ptr(NVKMS_KAPI_FN_IS_VIDMEM);
-                let mem = alloc_mem(d.p_dev, params.as_mut_ptr());
+                let mem = alloc_mem(d, NVKMS_LAYOUT_PITCH, NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT, size, true, d.has_vidmem, &mut compressible);
                 if mem.is_null() { return Err(ENOMEM) }
-                let g = Arc::new(NvGem {
-                    id: NvGem::next_id(),
-                    kind: GemKind::NvKms,
-                    size: size as usize,
-                    kapi_mem: mem,
-                    is_vidmem: is_vm(mem) != 0,
-                    vidmem_pa: AtomicU64::new(0),
-                    sys_pages: SpinLock::new(Vec::new()),
-                    owns_user_pins: false,
-                    resv_fence: SpinLock::new(None),
-                    semsurf: core::ptr::null_mut(),
-                    semsurf_index: 0,
-                    semsurf_cbs: SpinLock::new(Vec::new()),
-                });
-                p32(b, 16, self.add_gem(g));
+                p32(b, 16, self.add_gem(NvGem::kapi(d, mem, size as usize)));
                 p32(b, 20, pitch);
                 p64(b, 24, size);
             }
-            0xB3 => { p64(b, 8, self.gem(g32(b, 0))?.id << 32); } // MAP_DUMB
-            0xB4 | 0x09 => {
-                // Drop Arc<NvGem> (unmapMemory/freeMemory KAPI) OUTSIDE self.handles SpinLock!
-                let removed = self.handles.lock().remove(&g32(b, 0)).ok_or(EINVAL)?;
-                drop(removed);
-            }
+            0xB3 => p64(b, 8, drm::map_offset(self.gem(g32(b, 0))?.id)), // MAP_DUMB
+            // Handles::close drops the NvGem (unmapMemory/freeMemory KAPI) outside its lock.
+            0xB4 | 0x09 => self.handles.close(g32(b, 0))?, // DESTROY_DUMB / GEM_CLOSE
             0xB5 => { // GETPLANERESOURCES
                 let ids: Vec<u32> = d.kms.lock().planes.iter().map(|p| p.id).collect();
                 put_ids(b, 0, 8, &ids)?;
@@ -845,16 +707,7 @@ impl NvDrmFile {
                 let id = self.add_fb2(g32(b, 4), g32(b, 8), g32(b, 12), g32(b, 20), g32(b, 36), g32(b, 52), modifier, has_mod)?;
                 p32(b, 0, id);
             }
-            0xB9 => { // OBJ_GETPROPERTIES
-                let props = self.obj_props(g32(b, 20))?;
-                if g32(b, 16) as usize >= props.len() && !props.is_empty() {
-                    let ids: Vec<u8> = props.iter().flat_map(|p| p.0.to_ne_bytes()).collect();
-                    let vals: Vec<u8> = props.iter().flat_map(|p| p.1.to_ne_bytes()).collect();
-                    uaccess::copy_to_user(g64(b, 0), &ids)?;
-                    uaccess::copy_to_user(g64(b, 8), &vals)?;
-                }
-                p32(b, 16, props.len() as u32);
-            }
+            0xB9 => put_props(b, 0, 8, 16, &self.obj_props(g32(b, 20))?)?, // OBJ_GETPROPERTIES
             0xBC => { // MODE_ATOMIC
                 if !self.is_master() { return Err(EACCES) }
                 let flags = g32(b, 0);
@@ -1121,109 +974,52 @@ impl NvDrmFile {
 impl Drop for NvDrmFile {
     fn drop(&mut self) {
         let d = Self::dev();
-        // Always clean up this file's owned FBs and auth magics even if DROP_MASTER
-        // already cleared `d.master`. Drop Arc<NvFb> and release NVKMS ownership
-        // OUTSIDE `d.kms` SpinLock!
-        let mut removed_fbs: Vec<Arc<NvFb>> = Vec::new();
-        {
+        // Always clean up this file's FBs and auth magic, even if DROP_MASTER
+        // already gave up master. Drop Arc<NvFb> and release NVKMS ownership
+        // OUTSIDE the `d.kms` SpinLock!
+        let removed_fbs: Vec<Arc<NvFb>> = {
             let mut k = d.kms.lock();
-            let rm_ids: Vec<u32> = k.fbs.iter().filter(|(_, f)| f.owner == self.ino).map(|(&id, _)| id).collect();
-            for id in rm_ids {
-                if let Some(fb) = k.fbs.remove(&id) { removed_fbs.push(fb); }
-            }
-            k.magics.retain(|_, &mut i| i != self.ino);
-        }
+            k.fbs.extract_if(.., |_, f| f.owner == self.ino).map(|(_, fb)| fb).collect()
+        };
         drop(removed_fbs);
-        if !self.is_render && d.master.compare_exchange(self.ino, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            if d.has_ownership.swap(false, Ordering::AcqRel) {
-                let rel: FnRelOwn = d.kapi.fn_ptr(NVKMS_KAPI_FN_RELEASE_OWNERSHIP);
-                rel(d.p_dev);
-            }
+        if d.auth.close(self.ino) {
+            // the compositor is gone: the text console takes the screen back
+            d.release_ownership();
             crate::fb::fbcon_set_text(true);
         }
     }
 }
 
 impl Inode for NvDrmFile {
-    fn stat(&self) -> Stat { Stat { dev: 5, ino: self.ino, mode: S_IFCHR | 0o666, nlink: 1, rdev: self.rdev, blksize: 4096, ..Default::default() } }
+    fn stat(&self) -> Stat { drm::chr_stat(self.ino, self.rdev) }
     fn kind(&self) -> u32 { S_IFCHR }
     fn seekable(&self) -> bool { false }
-    fn read_at(&self, _off: u64, buf: &mut IoBuf, file: Option<&File>) -> KResult<usize> {
-        if buf.len() < 32 { return Err(EINVAL) }
-        let nb = file.map(|f| f.nonblock()).unwrap_or(false);
-        let evs: Vec<[u8; 32]> = wait_until(&[&self.ev.wq], None, || {
-            let mut q = self.ev.q.lock();
-            if q.is_empty() { return if nb { Some(Err(EAGAIN)) } else { None } }
-            let n = (buf.len() / 32).min(q.len());
-            Some(Ok(q.drain(..n).collect()))
-        })??;
-        for (i, e) in evs.iter().enumerate() { buf.put(i * 32, e)?; }
-        Ok(evs.len() * 32)
-    }
-    fn poll(&self, _f: &File) -> u32 { if self.ev.q.lock().is_empty() { 0 } else { POLLIN | POLLRDNORM } }
-    fn wait_queue(&self) -> Option<&WaitQueue> { Some(&self.ev.wq) }
+    fn read_at(&self, _off: u64, buf: &mut IoBuf, file: Option<&File>) -> KResult<usize> { self.ev.read(buf, file) }
+    fn poll(&self, _f: &File) -> u32 { self.ev.poll() }
+    fn wait_queue(&self) -> Option<&WaitQueue> { Some(self.ev.wait_queue()) }
     fn mmap_object(&self, off: u64, len: u64, _prot: u32) -> Option<KResult<Arc<dyn Inode>>> {
-        let gem = self.handles.lock().values().find(|g| g.id == (off >> 32)).cloned();
+        let gem = self.handles.find(|g| drm::map_offset(g.id) == off & !0xffff_ffff);
         Some(match gem {
-            Some(g) if (off & 0xffff_ffff) + len <= g.size as u64 => {
+            Some(g) => {
                 // Pre-map vidmem BAR1 / sysmem pages here (in syscall context with IRQs enabled)
                 // instead of inside page fault handlers.
-                let dev = Self::dev();
-                if g.is_vidmem {
-                    let _ = g.ensure_vidmem_pa(dev);
-                } else {
-                    let _ = g.ensure_sys_pages(dev);
-                }
-                Ok(Arc::new(NvGemMap { base_pgoff: g.id << 20, gem: g, ino: self.ino }) as Arc<dyn Inode>)
+                g.premap(Self::dev());
+                let id = g.id;
+                BufMap::new(g, id, off, len, self.ino, self.rdev)
             }
-            _ => Err(EINVAL),
+            None => Err(EINVAL),
         })
     }
     fn get_page(&self, _idx: u64) -> KResult<usize> { Err(ENXIO) }
     fn ioctl(&self, _f: &File, cmd: u32, arg: u64) -> KResult<i64> {
-        if (cmd >> 8) & 0xff != b'd' as u32 { return Err(ENOTTY) }
-        let (nr, size, dir) = (cmd & 0xff, ((cmd >> 16) & 0x3fff) as usize, cmd >> 30);
-        let mut stack_buf = [0u8; 128];
-        let mut heap_buf = Vec::new();
-        let b: &mut [u8] = if size <= 128 {
-            &mut stack_buf[..size.max(128)]
-        } else {
-            heap_buf.resize(size, 0);
-            &mut heap_buf
-        };
-        if (dir & 1) != 0 && size > 0 { uaccess::copy_from_user(&mut b[..size], arg)?; }
         let d = Self::dev();
-        let r = match nr {
-            0x00 => { // VERSION: "nvidia-drm" 0.0.0
-                p32(b, 0, 0); p32(b, 4, 0); p32(b, 8, 0);
-                for (lo, po, s) in [(16, 24, "nvidia-drm"), (32, 40, "20160202"), (48, 56, "NVIDIA DRM driver")] {
-                    let n = (g64(b, lo) as usize).min(s.len());
-                    if n > 0 && g64(b, po) != 0 { uaccess::copy_to_user(g64(b, po), &s.as_bytes()[..n])?; }
-                    p64(b, lo, s.len() as u64);
-                }
-                Ok(0)
-            }
-            0x01 => { // GET_UNIQUE
-                let u = format!("pci:{}", d.pci_bdf);
-                let n = (g64(b, 0) as usize).min(u.len());
-                if n > 0 && g64(b, 8) != 0 { uaccess::copy_to_user(g64(b, 8), &u.as_bytes()[..n])?; }
-                p64(b, 0, u.len() as u64);
-                Ok(0)
-            }
-            0x02 => { // GET_MAGIC
-                let mut k = d.kms.lock();
-                let m = k.magics.iter().find(|(_, i)| **i == self.ino).map(|(&m, _)| m).unwrap_or_else(|| {
-                    let m = k.magics.keys().next_back().copied().unwrap_or(0) + 1;
-                    k.magics.insert(m, self.ino);
-                    m
-                });
-                p32(b, 0, m);
-                Ok(0)
-            }
+        drm::ioctl(cmd, arg, |nr, b| match nr {
+            0x00 => { version(b, (0, 0, 0), "nvidia-drm", "20160202", "NVIDIA DRM driver")?; Ok(0) }
+            0x01 => { unique(b, &format!("pci:{}", d.pci_bdf))?; Ok(0) }
+            0x02 => { p32(b, 0, d.auth.magic(self.ino)); Ok(0) } // GET_MAGIC
             0x11 => { // AUTH_MAGIC
                 if !self.is_master() { return Err(EACCES) }
-                let m = g32(b, 0);
-                if m == 0 || !d.kms.lock().magics.contains_key(&m) { return Err(EINVAL) }
+                d.auth.auth(g32(b, 0))?;
                 Ok(0)
             }
             0x0c => { // GET_CAP
@@ -1255,50 +1051,34 @@ impl Inode for NvDrmFile {
             }
             0x1e => { // SET_MASTER
                 if self.is_render { return Err(EACCES) }
-                let ok = d.master.compare_exchange(0, self.ino, Ordering::AcqRel, Ordering::Acquire)
-                    .map(|_| ()).or_else(|m| if m == self.ino { Ok(()) } else { Err(EBUSY) });
-                if ok.is_ok() { self.ensure_ownership(); }
-                ok.map(|_| 0)
+                d.auth.set_master(self.ino)?;
+                d.grab_ownership();
+                Ok(0)
             }
             0x1f => { // DROP_MASTER
                 if self.is_render { return Err(EACCES) }
-                d.master.compare_exchange(self.ino, 0, Ordering::AcqRel, Ordering::Acquire).map_err(|_| EINVAL)?;
-                if d.has_ownership.swap(false, Ordering::AcqRel) {
-                    let rel: FnRelOwn = d.kapi.fn_ptr(NVKMS_KAPI_FN_RELEASE_OWNERSHIP);
-                    rel(d.p_dev);
-                }
+                d.auth.drop_master(self.ino)?;
+                d.release_ownership();
                 Ok(0)
             }
             0x2d => { // PRIME_HANDLE_TO_FD
                 let gem = self.gem(g32(b, 0))?;
-                let flags = g32(b, 4);
-                // Pre-map vidmem BAR1 / sysmem pages in syscall context so mmap(dmabuf_fd)
-                // never invokes NVKMS KAPI inside a page fault handler under mm.inner.
-                if gem.is_vidmem {
-                    let _ = gem.ensure_vidmem_pa(d);
-                } else {
-                    let _ = gem.ensure_sys_pages(d);
-                }
-                let fd = SharedDmaBuf::create_fd(gem, (flags & fs::O_CLOEXEC) != 0)?;
+                // Pre-map now so mmap(dmabuf_fd) never invokes NVKMS KAPI inside a
+                // page fault handler under mm.inner.
+                gem.premap(d);
+                let fd = DmaBuf::create_fd(gem, g32(b, 4) & fs::O_CLOEXEC != 0)?;
                 p32(b, 8, fd as u32);
                 Ok(0)
             }
             0x2e => { // PRIME_FD_TO_HANDLE: share the exact Arc<NvGem> (preserving live kapi_mem + fences!)
-                let f = crate::syscall::fs::file(g32(b, 8) as i32)?;
-                let dmabuf = f.inode.as_any().downcast_ref::<SharedDmaBuf>().ok_or(EINVAL)?;
-                let gem = dmabuf.ops.clone().as_any_arc().downcast::<NvGem>().map_err(|_| EINVAL)?;
-                let h = self.add_gem(gem);
-                p32(b, 0, h);
+                p32(b, 0, self.add_gem(DmaBuf::import::<NvGem>(g32(b, 8) as i32)?));
                 Ok(0)
             }
             0x40..=0x5f => self.nvidia_ioctl(nr, b),
             0xBF..=0xC5 | 0xCA..=0xCD => self.syncobjs.ioctl(nr, b),
             0xC6..=0xC9 | 0xCF => Err(EOPNOTSUPP), // MODE_*_LEASE / SYNCOBJ_EVENTFD
             _ => self.mode_ioctl(nr, b),
-        };
-        r?;
-        if (dir & 2) != 0 && size > 0 { uaccess::copy_to_user(arg, &b[..size])?; }
-        Ok(0)
+        })
     }
     fn as_any(&self) -> &dyn Any { self }
 }

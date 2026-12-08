@@ -3,7 +3,6 @@
 //! `/dev/dri/card0` (minor 0) and `/dev/dri/renderD128` (minor 128) for full
 //! RTX 5090 hardware-accelerated Wayland (`wlroots`/Sway), GBM (`nvidia-drm_gbm`),
 //! EGL (`libEGL_nvidia`), Vulkan (`nvidia_icd.json`), and Chromium/Helium!
-#![allow(non_upper_case_globals)]
 mod gem;
 mod ioctl;
 use gem::{NvGem, SemCbToken};
@@ -18,100 +17,20 @@ use alloc::{
 };
 use core::{
     ffi::c_void,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
 };
 use crate::{
-    drm::{self, SharedDmaBuf},
+    drm::{self, *},
     drm_sync::{next_drm_file_id, SyncObjTable},
     errno::*,
     fs::{self, Inode},
-    mm::uaccess,
     sync::{Once, SpinLock},
-    task::wait::WaitQueue,
 };
 use super::{
     dev,
     layout::*,
     modeset::{self, KapiTable},
 };
-
-const DRM_MAJOR: u64 = 226;
-
-// DRM object types
-const OBJ_CRTC: u32 = 0xcccc_cccc;
-const OBJ_CONNECTOR: u32 = 0xc0c0_c0c0;
-const OBJ_ENCODER: u32 = 0xe0e0_e0e0;
-const OBJ_PLANE: u32 = 0xeeee_eeee;
-
-// DRM fourcc formats
-const XR24: u32 = 0x3432_5258; // XRGB8888
-const AR24: u32 = 0x3432_5241; // ARGB8888
-const XB24: u32 = 0x3432_4258; // XBGR8888
-const AB24: u32 = 0x3432_4241; // ABGR8888
-const XB30: u32 = 0x3033_4258; // XBGR2101010
-const AB30: u32 = 0x3033_4241; // ABGR2101010
-
-// DRM property IDs
-const P_TYPE: u32 = 1;
-const P_DPMS: u32 = 2;
-const P_EDID: u32 = 3;
-const P_LINK: u32 = 4;
-const P_NONDESKTOP: u32 = 5;
-const P_CRTC_ID: u32 = 6;
-const P_ACTIVE: u32 = 7;
-const P_MODE_ID: u32 = 8;
-const P_FB_ID: u32 = 9;
-const P_SRC_X: u32 = 10;
-const P_SRC_Y: u32 = 11;
-const P_SRC_W: u32 = 12;
-const P_SRC_H: u32 = 13;
-const P_CRTC_X: u32 = 14;
-const P_CRTC_Y: u32 = 15;
-const P_CRTC_W: u32 = 16;
-const P_CRTC_H: u32 = 17;
-const P_IN_FORMATS: u32 = 18;
-const P_IN_FENCE_FD: u32 = 19;
-const P_OUT_FENCE_PTR: u32 = 20;
-
-const PF_RANGE: u32 = 1 << 1;
-const PF_IMMUTABLE: u32 = 1 << 2;
-const PF_ENUM: u32 = 1 << 3;
-const PF_BLOB: u32 = 1 << 4;
-const PF_SIGNED_RANGE: u32 = 1 << 5;
-const PF_ATOMIC: u32 = 0x8000_0000;
-const PF_OBJECT: u32 = 1 << 6;
-
-struct PropDef {
-    id: u32,
-    name: &'static str,
-    flags: u32,
-    range: (u64, u64),
-    enums: &'static [&'static str],
-    obj_type: u32,
-}
-
-const PROPS: &[PropDef] = &[
-    PropDef { id: P_TYPE, name: "type", flags: PF_ENUM | PF_IMMUTABLE, range: (0, 2), enums: &["Overlay", "Primary", "Cursor"], obj_type: 0 },
-    PropDef { id: P_DPMS, name: "DPMS", flags: PF_ENUM, range: (0, 3), enums: &["On", "Standby", "Suspend", "Off"], obj_type: 0 },
-    PropDef { id: P_EDID, name: "EDID", flags: PF_BLOB | PF_IMMUTABLE, range: (0, 0), enums: &[], obj_type: 0 },
-    PropDef { id: P_LINK, name: "link-status", flags: PF_ENUM, range: (0, 1), enums: &["Good", "Bad"], obj_type: 0 },
-    PropDef { id: P_NONDESKTOP, name: "non-desktop", flags: PF_RANGE | PF_IMMUTABLE, range: (0, 1), enums: &[], obj_type: 0 },
-    PropDef { id: P_CRTC_ID, name: "CRTC_ID", flags: PF_OBJECT | PF_ATOMIC, range: (0, 0), enums: &[], obj_type: OBJ_CRTC },
-    PropDef { id: P_ACTIVE, name: "ACTIVE", flags: PF_RANGE | PF_ATOMIC, range: (0, 1), enums: &[], obj_type: 0 },
-    PropDef { id: P_MODE_ID, name: "MODE_ID", flags: PF_BLOB | PF_ATOMIC, range: (0, 0), enums: &[], obj_type: 0 },
-    PropDef { id: P_FB_ID, name: "FB_ID", flags: PF_OBJECT | PF_ATOMIC, range: (0, 0), enums: &[], obj_type: 0xfbfb_fbfb },
-    PropDef { id: P_SRC_X, name: "SRC_X", flags: PF_RANGE | PF_ATOMIC, range: (0, u32::MAX as u64), enums: &[], obj_type: 0 },
-    PropDef { id: P_SRC_Y, name: "SRC_Y", flags: PF_RANGE | PF_ATOMIC, range: (0, u32::MAX as u64), enums: &[], obj_type: 0 },
-    PropDef { id: P_SRC_W, name: "SRC_W", flags: PF_RANGE | PF_ATOMIC, range: (0, u32::MAX as u64), enums: &[], obj_type: 0 },
-    PropDef { id: P_SRC_H, name: "SRC_H", flags: PF_RANGE | PF_ATOMIC, range: (0, u32::MAX as u64), enums: &[], obj_type: 0 },
-    PropDef { id: P_CRTC_X, name: "CRTC_X", flags: PF_SIGNED_RANGE | PF_ATOMIC, range: (i32::MIN as i64 as u64, i32::MAX as u64), enums: &[], obj_type: 0 },
-    PropDef { id: P_CRTC_Y, name: "CRTC_Y", flags: PF_SIGNED_RANGE | PF_ATOMIC, range: (i32::MIN as i64 as u64, i32::MAX as u64), enums: &[], obj_type: 0 },
-    PropDef { id: P_CRTC_W, name: "CRTC_W", flags: PF_RANGE | PF_ATOMIC, range: (0, i32::MAX as u64), enums: &[], obj_type: 0 },
-    PropDef { id: P_CRTC_H, name: "CRTC_H", flags: PF_RANGE | PF_ATOMIC, range: (0, i32::MAX as u64), enums: &[], obj_type: 0 },
-    PropDef { id: P_IN_FORMATS, name: "IN_FORMATS", flags: PF_BLOB | PF_IMMUTABLE, range: (0, 0), enums: &[], obj_type: 0 },
-    PropDef { id: P_IN_FENCE_FD, name: "IN_FENCE_FD", flags: PF_SIGNED_RANGE | PF_ATOMIC, range: ((-1i64) as u64, i32::MAX as u64), enums: &[], obj_type: 0 },
-    PropDef { id: P_OUT_FENCE_PTR, name: "OUT_FENCE_PTR", flags: PF_RANGE | PF_ATOMIC, range: (0, u64::MAX), enums: &[], obj_type: 0 },
-];
 
 fn fourcc_to_nvkms(fmt: u32) -> Option<u32> {
     Some(match fmt {
@@ -134,21 +53,6 @@ fn nv_block_linear_mod(c: u64, s: u64, g: u64, k: u64, h: u64) -> u64 {
         | ((g & 0x3) << 20)
         | ((s & 0x1) << 22)
         | ((c & 0x7) << 23)
-}
-
-#[inline] fn g32(b: &[u8], o: usize) -> u32 { u32::from_ne_bytes(b[o..o + 4].try_into().unwrap()) }
-#[inline] fn g64(b: &[u8], o: usize) -> u64 { u64::from_ne_bytes(b[o..o + 8].try_into().unwrap()) }
-#[inline] fn p16(b: &mut [u8], o: usize, v: u16) { b[o..o + 2].copy_from_slice(&v.to_ne_bytes()) }
-#[inline] fn p32(b: &mut [u8], o: usize, v: u32) { b[o..o + 4].copy_from_slice(&v.to_ne_bytes()) }
-#[inline] fn p64(b: &mut [u8], o: usize, v: u64) { b[o..o + 8].copy_from_slice(&v.to_ne_bytes()) }
-
-fn put_ids(b: &mut [u8], ptr_off: usize, count_off: usize, ids: &[u32]) -> KResult<()> {
-    if g32(b, count_off) as usize >= ids.len() && !ids.is_empty() {
-        let bytes: Vec<u8> = ids.iter().flat_map(|v| v.to_ne_bytes()).collect();
-        uaccess::copy_to_user(g64(b, ptr_off), &bytes)?;
-    }
-    p32(b, count_off, ids.len() as u32);
-    Ok(())
 }
 
 // ============================================================================
@@ -188,9 +92,6 @@ type FnFreeSemSurf = extern "C" fn(*mut c_void, *mut c_void);
 type SemCbProc = extern "C" fn(*mut c_void);
 type FnRegSemCb = extern "C" fn(*mut c_void, *mut c_void, Option<SemCbProc>, *mut c_void, u64, u64, u64, *mut *mut c_void) -> u32;
 type FnUnregSemCb = extern "C" fn(*mut c_void, *mut c_void, u64, u64, *mut c_void) -> u8;
-type FnTryInitDispSem = extern "C" fn(*mut c_void, u32) -> u8;
-type FnSigDispSem = extern "C" fn(*mut c_void, u32);
-type FnCancelDispSem = extern "C" fn(*mut c_void, u32);
 type FnFbDisabled = extern "C" fn(*mut c_void);
 
 // ============================================================================
@@ -199,16 +100,15 @@ type FnFbDisabled = extern "C" fn(*mut c_void);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GemKind {
-    NvKms = 0,
-    DmaBuf = 1,
-    UserMemory = 2,
-    SemSurfFenceCtx = 3,
+    NvKms,
+    UserMemory,
+    SemSurfFenceCtx,
 }
 
 #[derive(Clone)]
 struct NvMode {
     raw_kapi: [u8; NVKMS_DPY_MODE_SIZE],
-    drm_mode: [u8; 68],
+    drm_mode: [u8; MODE_INFO_SIZE],
     w: u32,
     h: u32,
     hz: u32,
@@ -236,7 +136,6 @@ struct NvConnector {
 struct NvCrtc {
     id: u32,
     head: u32,
-    primary_plane_id: u32,
     active: bool,
     mode_blob_id: u32,
     cur_mode: Option<NvMode>,
@@ -248,7 +147,6 @@ struct NvCrtc {
 struct NvPlane {
     id: u32,
     head: u32,
-    layer: u32,
     plane_type: u64, // 0=Overlay, 1=Primary, 2=Cursor
     crtc_id: u32,
     fb_id: u32,
@@ -264,7 +162,6 @@ struct NvFb {
     w: u32,
     h: u32,
     pitch: u32,
-    format: u32,
 }
 unsafe impl Send for NvFb {}
 unsafe impl Sync for NvFb {}
@@ -280,11 +177,6 @@ impl Drop for NvFb {
     }
 }
 
-struct EventQ {
-    q: SpinLock<VecDeque<[u8; 32]>>,
-    wq: WaitQueue,
-}
-
 struct NvKmsState {
     crtcs: Vec<NvCrtc>,
     planes: Vec<NvPlane>,
@@ -293,8 +185,6 @@ struct NvKmsState {
     blobs: BTreeMap<u32, Vec<u8>>,
     next_id: u32,
     in_formats_blob_id: u32,
-    magics: BTreeMap<u32, u64>,
-    next_disp_sem: u32,
 }
 
 struct NvDrmDev {
@@ -302,20 +192,39 @@ struct NvDrmDev {
     pci_bdf: String,
     kapi: &'static KapiTable,
     p_dev: *mut c_void,
-    num_heads: u32,
     min_w: u32, max_w: u32,
     min_h: u32, max_h: u32,
     pitch_align: u32,
     has_vidmem: bool,
-    num_disp_sems: u32,
     generic_page_kind: u8,
     semsurf_stride: u64,
-    master: AtomicU64,
+    auth: Auth,
     has_ownership: AtomicBool,
     kms: SpinLock<NvKmsState>,
 }
 unsafe impl Send for NvDrmDev {}
 unsafe impl Sync for NvDrmDev {}
+
+impl NvDrmDev {
+    /// Make NVKMS hand the display to this client (`grabOwnership`) and stop
+    /// its own framebuffer console, once.
+    fn grab_ownership(&self) {
+        // Never call NVKMS KAPI while holding an IRQ-disabling SpinLock!
+        if self.has_ownership.load(Ordering::Acquire) { return }
+        let grab: FnGrabOwn = self.kapi.fn_ptr(NVKMS_KAPI_FN_GRAB_OWNERSHIP);
+        let fb_dis: FnFbDisabled = self.kapi.fn_ptr(NVKMS_KAPI_FN_FB_DISABLED);
+        if grab(self.p_dev) != 0 && !self.has_ownership.swap(true, Ordering::AcqRel) {
+            fb_dis(self.p_dev);
+        }
+    }
+    /// Give the display back to NVKMS (`releaseOwnership`) if we hold it.
+    fn release_ownership(&self) {
+        if self.has_ownership.swap(false, Ordering::AcqRel) {
+            let rel: FnRelOwn = self.kapi.fn_ptr(NVKMS_KAPI_FN_RELEASE_OWNERSHIP);
+            rel(self.p_dev);
+        }
+    }
+}
 
 static NV_DRM_DEV: Once<NvDrmDev> = Once::new();
 
@@ -340,17 +249,7 @@ fn kapi_mode_to_drm(raw: &[u8; NVKMS_DPY_MODE_SIZE], preferred: bool) -> NvMode 
     }
     let width_mm = NVKMS_DPY_MODE_WIDTH_MM.get(raw);
     let height_mm = NVKMS_DPY_MODE_HEIGHT_MM.get(raw);
-    let mut out = [0u8; 68];
-    p32(&mut out, 0, clock_khz);
-    for (i, v) in [hvis, hss, hse, htot, hskew, vvis, vss, vse, vtot, 0u16].iter().enumerate() {
-        out[4 + i * 2..6 + i * 2].copy_from_slice(&v.to_ne_bytes());
-    }
-    p32(&mut out, 24, hz);
-    p32(&mut out, 28, drm_flags);
-    let ty = (1 << 6) | if preferred { 1 << 3 } else { 0 };
-    p32(&mut out, 32, ty);
-    let name = format!("{}x{}", hvis, vvis);
-    out[36..36 + name.len().min(31)].copy_from_slice(&name.as_bytes()[..name.len().min(31)]);
+    let out = mode_info(clock_khz, [hvis, hss, hse, htot, hskew], [vvis, vss, vse, vtot, 0], hz, drm_flags, preferred);
     NvMode { raw_kapi: *raw, drm_mode: out, w: hvis as u32, h: vvis as u32, hz, preferred, width_mm, height_mm }
 }
 
@@ -404,20 +303,18 @@ fn drm_mode_to_kapi(b: &[u8]) -> NvMode {
     NVKMS_DPY_MODE_VSYNC_E.set(&mut raw, vse);
     NVKMS_DPY_MODE_VTOTAL.set(&mut raw, vtot);
     NVKMS_DPY_MODE_FLAGS.set(&mut raw, kflags);
-    let mut drm_mode = [0u8; 68];
-    drm_mode.copy_from_slice(&b[..68]);
+    let mut drm_mode = [0u8; MODE_INFO_SIZE];
+    drm_mode.copy_from_slice(&b[..MODE_INFO_SIZE]);
     NvMode { raw_kapi: raw, drm_mode, w: hvis, h: vvis, hz, preferred: false, width_mm: 0, height_mm: 0 }
 }
 
 fn match_drm_mode(all_modes: &[NvMode], b: &[u8]) -> Option<NvMode> {
-    if b.len() < 68 { return None }
+    if b.len() < MODE_INFO_SIZE { return None }
     // Exact 68-byte drm_mode_modeinfo match first (clock + timings + flags)
     if let Some(m) = all_modes.iter().find(|m| m.drm_mode[..32] == b[..32]) {
         return Some(m.clone());
     }
-    let mw = u16::from_ne_bytes([b[4], b[5]]) as u32;
-    let mh = u16::from_ne_bytes([b[14], b[15]]) as u32;
-    let clk = g32(b, 0);
+    let (mw, mh, clk) = mode_size_clock(b);
     let hz = g32(b, 24);
     if let Some(m) = all_modes.iter().find(|m| m.w == mw && m.h == mh && g32(&m.drm_mode, 0) == clk) {
         return Some(m.clone());
@@ -432,18 +329,11 @@ fn match_drm_mode(all_modes: &[NvMode], b: &[u8]) -> Option<NvMode> {
     }
 }
 
+/// Report a completed flip on `crtc_id` now. NVKMS gives no vblank count, so
+/// the sequence counts 120 Hz frames since boot.
 fn push_flip_event(q: &EventQ, crtc_id: u32, user_data: u64) {
     let now = crate::time::now();
-    let mut e = [0u8; 32];
-    p32(&mut e, 0, 2); // DRM_EVENT_FLIP_COMPLETE
-    p32(&mut e, 4, 32);
-    p64(&mut e, 8, user_data);
-    p32(&mut e, 16, (now / 1_000_000_000) as u32);
-    p32(&mut e, 20, ((now % 1_000_000_000) / 1000) as u32);
-    p32(&mut e, 24, (now / 8_333_333) as u32);
-    p32(&mut e, 28, crtc_id);
-    q.q.lock().push_back(e);
-    q.wq.wake_all();
+    q.push_flip(crtc_id, user_data, now, (now / 8_333_333) as u32);
 }
 
 fn build_in_formats_blob(generic_page_kind: u8) -> Vec<u8> {
@@ -514,32 +404,26 @@ extern "C" fn semsurf_fence_signal_cb(data: *mut c_void) {
 // Per-open `/dev/dri/card0` or `/dev/dri/renderD128` file
 // ============================================================================
 
-fn open_nv_drm(rdev: u64, is_render: bool) -> KResult<Arc<dyn Inode>> {
+/// Open `/dev/dri/card0` or `/dev/dri/renderD128`.
+fn open_nv_drm(rdev: u64) -> KResult<Arc<dyn Inode>> {
     let Some(d) = NV_DRM_DEV.try_get() else { return Err(ENXIO) };
-    let ino = fs::alloc_ino();
     let f = Arc::new(NvDrmFile {
-        ino,
+        ino: fs::alloc_ino(),
         rdev,
-        is_render,
+        is_render: drm::is_render(rdev),
         unique_id: next_drm_file_id(),
         stereo_cap: AtomicBool::new(false),
         univ_planes_cap: AtomicBool::new(false),
         atomic_cap: AtomicBool::new(false),
-        handles: SpinLock::new(BTreeMap::new()),
-        next_handle: AtomicU32::new(1),
-        ev: Arc::new(EventQ { q: SpinLock::new(VecDeque::new()), wq: WaitQueue::new() }),
+        handles: Handles::new(),
+        ev: EventQ::new(),
         syncobjs: SyncObjTable::new(),
     });
-    if !is_render {
-        if d.master.compare_exchange(0, ino, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            f.ensure_ownership();
-        }
+    if !f.is_render && d.auth.take_if_free(f.ino) {
+        d.grab_ownership();
     }
     Ok(f)
 }
-
-fn open_nv_card(rdev: u64) -> KResult<Arc<dyn Inode>> { open_nv_drm(rdev, false) }
-fn open_nv_render(rdev: u64) -> KResult<Arc<dyn Inode>> { open_nv_drm(rdev, true) }
 
 // ============================================================================
 // Initialization: attach `nvidia-drm` to GPU 0 via `NvKmsKapi`
@@ -577,7 +461,6 @@ pub fn init() {
     let max_h = NVKMS_DEV_RES_MAX_H.get(&res);
     let pitch_align = NVKMS_DEV_RES_PITCH_ALIGN.get(&res).max(64);
     let has_vidmem = NVKMS_DEV_RES_HAS_VIDMEM.get(&res) != 0;
-    let num_disp_sems = NVKMS_DEV_RES_NUM_DISP_SEMS.get(&res);
     let generic_page_kind = NVKMS_DEV_RES_PAGE_KIND.get(&res);
     let semsurf_stride = NVKMS_DEV_RES_SEMSURF_STRIDE.get(&res);
 
@@ -606,14 +489,14 @@ pub fn init() {
         next_id += 1;
         let primary_plane_id = next_id;
         planes.push(NvPlane {
-            id: primary_plane_id, head: h, layer: 0,
+            id: primary_plane_id, head: h,
             plane_type: 1,
             crtc_id: 0, fb_id: 0,
             src_x: 0, src_y: 0, src_w: 0, src_h: 0,
             crtc_x: 0, crtc_y: 0, crtc_w: 0, crtc_h: 0,
         });
         crtcs.push(NvCrtc {
-            id: crtc_id, head: h, primary_plane_id,
+            id: crtc_id, head: h,
             active: false, mode_blob_id: 0, cur_mode: None, fb_id: 0,
             pending_flips: VecDeque::new(),
         });
@@ -664,6 +547,7 @@ pub fn init() {
         let connected = get_dyn(p_dev, dyn_p.as_mut_ptr()) != 0 && NVKMS_DYN_DPY_CONNECTED.get(&dyn_p) != 0;
         let mut edid_blob_id = 0u32;
         let mut edid_mm = (0u32, 0u32);
+        let mut phys_mm = (0u32, 0u32);
         let mut modes = Vec::new();
         if connected {
             let edid_len = NVKMS_DYN_DPY_EDID_SIZE.get(&dyn_p) as usize;
@@ -703,13 +587,9 @@ pub fn init() {
             });
             // Mark the top native mode as DRM_MODE_TYPE_PREFERRED (1 << 3) so compositors
             // (Sway/wlroots) default straight to native resolution instead of legacy half-res DTDs.
-            if !modes.is_empty() {
-                for (idx, m) in modes.iter_mut().enumerate() {
-                    let is_top = idx == 0;
-                    m.preferred = is_top;
-                    let ty = (1u32 << 6) | if is_top { 1 << 3 } else { 0 };
-                    p32(&mut m.drm_mode, 32, ty);
-                }
+            for (idx, m) in modes.iter_mut().enumerate() {
+                m.preferred = idx == 0;
+                set_mode_preferred(&mut m.drm_mode, m.preferred);
             }
             let (width_mm, height_mm) = modes.iter()
                 .find(|m| m.width_mm > 0 && m.height_mm > 0)
@@ -718,26 +598,7 @@ pub fn init() {
             if let Some(m0) = modes.first() {
                 crate::println!("nvidia-drm: {}: dpy {:#x} CONNECTED ({} modes, top {}x{}@{}Hz pref={} phys={}x{}mm)", bdf, dpy, modes.len(), m0.w, m0.h, m0.hz, m0.preferred, width_mm, height_mm);
             }
-            next_id += 1;
-            let enc_id = next_id;
-            next_id += 1;
-            let conn_id = next_id;
-            connectors.push(NvConnector {
-                id: conn_id,
-                encoder_id: enc_id,
-                dpy_handle: dpy,
-                conn_type: drm_conn_type,
-                conn_type_id: type_id,
-                head_mask,
-                connected,
-                edid_blob_id,
-                width_mm,
-                height_mm,
-                modes,
-                crtc_id: 0,
-                dpms: 0,
-            });
-            continue;
+            phys_mm = (width_mm, height_mm);
         }
         next_id += 1;
         let enc_id = next_id;
@@ -752,8 +613,8 @@ pub fn init() {
             head_mask,
             connected,
             edid_blob_id,
-            width_mm: 0,
-            height_mm: 0,
+            width_mm: phys_mm.0,
+            height_mm: phys_mm.1,
             modes,
             crtc_id: 0,
             dpms: 0,
@@ -766,27 +627,23 @@ pub fn init() {
         pci_bdf: bdf.clone(),
         kapi,
         p_dev,
-        num_heads,
         min_w, max_w, min_h, max_h,
         pitch_align,
         has_vidmem,
-        num_disp_sems,
         generic_page_kind,
         semsurf_stride,
-        master: AtomicU64::new(0),
+        auth: Auth::new(),
         has_ownership: AtomicBool::new(false),
         kms: SpinLock::new(NvKmsState {
             crtcs, planes, connectors,
             fbs: BTreeMap::new(), blobs,
             next_id, in_formats_blob_id,
-            magics: BTreeMap::new(),
-            next_disp_sem: 0,
         }),
     });
 
     // Register BOTH /dev/dri/card0 (taking over from simpledrm) AND /dev/dri/renderD128!
-    drm::register_minor(0, open_nv_card, Some(&bdf));
-    drm::register_minor(128, open_nv_render, Some(&bdf));
+    drm::register_minor(0, open_nv_drm, Some(&bdf));
+    drm::register_minor(128, open_nv_drm, Some(&bdf));
     if any_connected {
         // Power down any idle secondary Intel/AMD iGPU (e.g. UEFI GOP 1 on UHD 770) via
         // standard PCI PM D3hot so its stale boot sync signal drops and dual-cable monitors

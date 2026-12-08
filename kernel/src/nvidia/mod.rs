@@ -1,8 +1,12 @@
 //! NVIDIA's RM core (`nv-kernel.o`) and NVKMS display engine (`nv-modeset-kernel.o`)
 //! from NVIDIA's 620.73.04 open GPU kernel modules hosted directly in Ferrite.
 //!
-//! - `os` & `pci_mem`: full RM OS interface, PCIe GPU probe, MSI-X, DMA/page
-//!   allocator, PAT WC/UC mmap, VFS firmware loader, timers, workqueues.
+//! - `os`: core RM OS interface (alloc, locks, printf, timers, MMIO, usercopy).
+//! - `gpu`: PCI probe, `rm_init_adapter`, MSI-X interrupts, `os_pci_*`.
+//! - `mem`: `nv_alloc_t` page allocations, kernel/user mappings, DMA.
+//! - `sched`: nano timers, RC watchdog, wait queues, workqueues.
+//! - `firmware`: GSP firmware loader; `platform`: temp files, logging, and
+//!   the ACPI/PM/NUMA/cgroup hooks a desktop dGPU answers "unsupported".
 //! - `dev`: `/dev/nvidiactl`, `/dev/nvidiaN`, `/dev/nvidia-uvm`, per-file mmap
 //!   contexts, and GPU registry.
 //! - `modeset`: all 61 `nvkms_*` OS callbacks, `/dev/nvidia-modeset` (`195:254`),
@@ -17,7 +21,11 @@ pub mod os;
 pub mod glue;
 pub mod params;
 pub mod dev;
-pub mod pci_mem;
+pub mod mem;
+pub mod gpu;
+pub mod firmware;
+pub mod sched;
+pub mod platform;
 pub mod modeset;
 pub mod drm_nv;
 
@@ -68,7 +76,7 @@ pub fn init() {
     dev::init();
     procfs();
     sysfs();
-    pci_mem::probe_gpus();
+    gpu::probe_gpus();
     modeset::init();
     drm_nv::init();
     crate::persist_log(b"/var/log/ferrite-nvidia.log", "\n[checkpoint] nvidia::init complete\n");

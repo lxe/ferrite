@@ -52,7 +52,9 @@ kernel/
     console.rs           COM1 UART, warm-reset RAM log ring (0x80000), fbcon line router
     fb.rs                UEFI GOP / Bochs VBE /dev/fb0 + full VT102 truecolor fbcon
     pci.rs               ECAM enumeration, PCI_BLOCKLIST, MSI/MSI-X, full libdrm-compatible sysfs
-    drm.rs               Pluggable multi-minor DRM registry (cardN/renderDN), SharedDmaBuf, simpledrm
+    drm/                 DRM core shared by both DRM drivers: minor registry (cardN/renderDN) + sysfs,
+                         ioctl plumbing, event queues, master/auth, GEM handles, property tables,
+                         modeinfo, dma-buf files and buffer mmaps (mod.rs); simpledrm (simpledrm.rs)
     drm_sync.rs          Binary + 64-bit timeline DRM_IOCTL_SYNCOBJ_* (0xC0..=0xCA) + sync_file FDs
     kexec.rs             In-place kernel hot-reload (`ferrite-kexec`) without firmware reboot
     arch/                PVH boot, GDT/IDT, MSI-X trap routing (vectors 32..=127), SMP, APIC
@@ -66,7 +68,11 @@ kernel/
     nvidia/              NVIDIA 620.73.04 OpenRM + NVKMS + nvidia-drm host layer:
       mod.rs             rm_init_rm(), nv_missing() persistent crash hook, /proc/driver/nvidia, /sys/module/*
       os.rs              Core RM OS interface (alloc, locks, printf, timers, MMIO, usercopy)
-      pci_mem.rs         PCIe ECAM, DVSEC3 PDI, MSI-X (9 vectors), NvAlloc DMA, firmware loader, workqueues, probe_gpus()
+      gpu.rs             probe_gpus(), rm_init_adapter, MSI-X (9 vectors) + ISR bottom half, os_pci_*, DVSEC3 PDI
+      mem.rs             NvAlloc page allocations, kernel/user mappings, user page pinning, identity DMA
+      sched.rs           Nano timers, RC watchdog, completion wait queues, workqueues
+      firmware.rs        GSP firmware loader (nv_get_firmware / nv_put_firmware)
+      platform.rs        Temp files, device logging, and the ACPI/PM/I2C/NUMA/cgroup hooks answered "unsupported"
       dev.rs             /dev/nvidiactl, /dev/nvidia0, /dev/nvidia-uvm, BAR0/BAR1 & sysmem mmap_object
       params.rs          NVreg_* module parameters & /proc/driver/nvidia/params
       modeset.rs         All 61 nvkms_* callbacks, /dev/nvidia-modeset, nvKmsModuleLoad(), NvKmsKapiFunctionsTable

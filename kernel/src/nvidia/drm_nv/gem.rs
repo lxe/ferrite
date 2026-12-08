@@ -1,4 +1,4 @@
-//! NVIDIA DRM GEM objects (`NvGem`), mmap backing (`NvGemMap`), and `dma-buf` integration.
+//! NVIDIA DRM GEM objects (`NvGem`) and their `dma-buf` / mmap backing.
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
@@ -7,7 +7,6 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::drm::DmaBufOps;
 use crate::drm_sync::DrmFence;
 use crate::errno::*;
-use crate::fs::{dev::mkdev, Inode, Stat, S_IFCHR};
 use crate::mm::frame;
 use crate::mm::paging::PWT;
 use crate::sync::SpinLock;
@@ -42,9 +41,49 @@ unsafe impl Send for NvGem {}
 unsafe impl Sync for NvGem {}
 
 impl NvGem {
-    pub(super) fn next_id() -> u64 {
+    fn new(kind: GemKind, size: usize) -> Self {
         static ID: AtomicU64 = AtomicU64::new(1);
-        ID.fetch_add(1, Ordering::Relaxed)
+        NvGem {
+            id: ID.fetch_add(1, Ordering::Relaxed),
+            kind,
+            size,
+            kapi_mem: core::ptr::null_mut(),
+            is_vidmem: false,
+            vidmem_pa: AtomicU64::new(0),
+            sys_pages: SpinLock::new(Vec::new()),
+            owns_user_pins: false,
+            resv_fence: SpinLock::new(None),
+            semsurf: core::ptr::null_mut(),
+            semsurf_index: 0,
+            semsurf_cbs: SpinLock::new(Vec::new()),
+        }
+    }
+    /// NVKMS memory (`allocateMemory` / `importMemory`), which this GEM frees.
+    pub(super) fn kapi(dev: &NvDrmDev, mem: *mut c_void, size: usize) -> Arc<Self> {
+        let is_vm: FnIsBoolMem = dev.kapi.fn_ptr(NVKMS_KAPI_FN_IS_VIDMEM);
+        let mut g = Self::new(GemKind::NvKms, size);
+        g.kapi_mem = mem;
+        g.is_vidmem = is_vm(mem) != 0;
+        Arc::new(g)
+    }
+    /// Pinned user pages (physical addresses), which this GEM unpins.
+    pub(super) fn user(pages: Vec<u64>, size: usize) -> Arc<Self> {
+        let mut g = Self::new(GemKind::UserMemory, size);
+        g.sys_pages = SpinLock::new(pages);
+        g.owns_user_pins = true;
+        Arc::new(g)
+    }
+    /// A semaphore-surface fence context (`importSemaphoreSurface`).
+    pub(super) fn semsurf(semsurf: *mut c_void, index: u64) -> Arc<Self> {
+        let mut g = Self::new(GemKind::SemSurfFenceCtx, 4096);
+        g.semsurf = semsurf;
+        g.semsurf_index = index;
+        Arc::new(g)
+    }
+    /// Map the buffer's BAR1 aperture or look up its system pages now, in
+    /// syscall context, so page faults on its mappings never call NVKMS.
+    pub(super) fn premap(&self, dev: &NvDrmDev) {
+        if self.is_vidmem { let _ = self.ensure_vidmem_pa(dev); } else { let _ = self.ensure_sys_pages(dev); }
     }
     pub(super) fn ensure_vidmem_pa(&self, dev: &NvDrmDev) -> Option<u64> {
         let cur = self.vidmem_pa.load(Ordering::Acquire);
@@ -163,28 +202,5 @@ impl DmaBufOps for NvGem {
     fn page_cache(&self, _idx: u64) -> u64 { PWT }
     fn get_fence(&self) -> Option<Arc<DrmFence>> { self.resv_fence.lock().clone() }
     fn set_fence(&self, fence: Arc<DrmFence>) { *self.resv_fence.lock() = Some(fence); }
-    fn as_any(&self) -> &dyn Any { self }
     fn as_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> { self }
-}
-
-/// Per-VMA mmap object for `GEM_MAP_OFFSET` / `MODE_MAP_DUMB`.
-pub(super) struct NvGemMap {
-    pub(super) gem: Arc<NvGem>,
-    pub(super) base_pgoff: u64,
-    pub(super) ino: u64,
-}
-impl Inode for NvGemMap {
-    fn stat(&self) -> Stat { Stat { dev: 5, ino: self.ino, mode: S_IFCHR | 0o666, nlink: 1, rdev: mkdev(DRM_MAJOR, 0), blksize: 4096, ..Default::default() } }
-    fn kind(&self) -> u32 { S_IFCHR }
-    fn seekable(&self) -> bool { false }
-    fn mmio_page(&self, idx: u64) -> Option<(u64, bool)> {
-        let rel = idx.checked_sub(self.base_pgoff)?;
-        self.gem.mmio_page(rel)
-    }
-    fn get_page(&self, idx: u64) -> KResult<usize> {
-        let rel = idx.checked_sub(self.base_pgoff).ok_or(EFAULT)?;
-        self.gem.get_page(rel)
-    }
-    fn page_cache(&self, idx: u64) -> u64 { self.gem.page_cache(idx) }
-    fn as_any(&self) -> &dyn Any { self }
 }

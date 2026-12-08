@@ -300,7 +300,6 @@ int main(void)
     F("NVKMS_DEV_RES_MAX_H", u32, struct NvKmsKapiDeviceResourcesInfo, caps.maxHeightInPixels);
     F("NVKMS_DEV_RES_PITCH_ALIGN", u32, struct NvKmsKapiDeviceResourcesInfo, caps.pitchAlignment);
     F("NVKMS_DEV_RES_HAS_VIDMEM", u32, struct NvKmsKapiDeviceResourcesInfo, caps.hasVideoMemory);
-    F("NVKMS_DEV_RES_NUM_DISP_SEMS", u32, struct NvKmsKapiDeviceResourcesInfo, caps.numDisplaySemaphores);
     F("NVKMS_DEV_RES_PAGE_KIND", u8, struct NvKmsKapiDeviceResourcesInfo, caps.genericPageKind);
 
     S("NVKMS_CONN_INFO_SIZE", struct NvKmsKapiConnectorInfo);
@@ -429,7 +428,6 @@ int main(void)
 #undef DRM
     V("NV_GEM_ALLOC_NO_SCANOUT", u32, NV_GEM_ALLOC_NO_SCANOUT);
     V("NV_GEM_OBJECT_NVKMS", u32, NV_GEM_OBJECT_NVKMS);
-    V("NV_GEM_OBJECT_DMABUF", u32, NV_GEM_OBJECT_DMABUF);
     V("NV_GEM_OBJECT_USERMEMORY", u32, NV_GEM_OBJECT_USERMEMORY);
     V("NV_GEM_OBJECT_UNKNOWN", u32, NV_GEM_OBJECT_UNKNOWN);
     V("NV_DRM_PERMISSIONS_TYPE_MODESET", u32, NV_DRM_PERMISSIONS_TYPE_MODESET);
