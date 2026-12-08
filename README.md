@@ -4,9 +4,13 @@
 
 > [!NOTE]
 >
-> Ferrite original author [Aleksey Smolenchuk](https://github.com/lxe) did not clarified the licence by its repo and this project is forked and managed under the GitHub ToS and for the extention that the "fair use" allows. The `CI` workflow, that came [later](https://github.com/lxe/ferrite/pull/4) this fork start, aims for building, testing and possibly doing a release from the author, which currently is the only one that it is legally entitled to do that, until they clarify the license and/or the terms of use.
+> Ferrite original author [Aleksey Smolenchuk](https://github.com/lxe) did not yet clarify the licence at the time this project forked. In the meantime this fork was managed under the GitHub ToS and for the extension that the "fair use" allows. For the aim below described.
+>
+> The `CI` workflow came [later](https://github.com/lxe/ferrite/pull/4) this fork start, aims for building, testing and possibly doing a release from the author, which currently is the only one that it is legally entitled to do that, until they clarify the license and/or the terms of use. The MIT licensing [terms](https://github.com/lxe/ferrite/blob/master/LICENSE), also came [later](https://github.com/lxe/ferrite/issues/6).
 > 
-> Under this perspective, the changes applied (apart this necessary note) are contained in a specific subdirectory ([`scripts/cpio`](https://github.com/robang74/ferrite/tree/devel/scripts/cpio)) which is indipendent from the rest of the project and can be separated at any time. While the badge above indicates the ability to build the project by 3rd-party toolchain, in order to check compatibility with 3rd-party applications. In my case, related to [test](https://github.com/robang74/working-in-progress/tree/main/uchaosys.qemu#quick-test) uChaoSys RNG and related test suite and verify the integration at `/init` time with [static](https://github.com/robang74/busybox-static/releases/tag/1.38.0) BusyBox. 
+> Under this perspective, the changes applied (apart this necessary note) are contained in a specific subdirectory ([`scripts/cpio`](https://github.com/robang74/ferrite/tree/devel/scripts/cpio)) which is independent from the rest of the project and can be separated at any time. Because the CI (continuous integration) serves for the *devops* paradigma and automatic CD (continuous deployment), but isn't sufficient for the 3rd-party adoption.
+>
+> The badge above indicates the ability to build the project by 3rd-party toolchain. It should be **NOT** intended as a certification of compatibility with 3rd-party applications. In my case, related to [test](https://github.com/robang74/working-in-progress/tree/main/uchaosys.qemu#quick-test) uChaoSys RNG and related test suite and verify the integration at `/init` time with [static](https://github.com/robang74/busybox-static/releases/tag/1.38.0) BusyBox or [strace](https://github.com/lxe/ferrite/issues/7).
 >
 > + Roberto A. Foglietta ([@robang74](https://github.com/robang74))
 
