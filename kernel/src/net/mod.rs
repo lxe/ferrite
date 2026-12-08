@@ -4,6 +4,7 @@
 pub mod igc;
 pub mod inet;
 pub mod netlink;
+mod netconsole;
 pub mod nic;
 pub mod virtio_net;
 

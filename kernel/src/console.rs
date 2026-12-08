@@ -53,16 +53,16 @@ pub fn putb(b: u8) {
 // ---- Warm-reset persistent RAM log ring (physical 0x80000, 64 KiB) ----
 // Sits in conventional RAM (< 0x9E000 EBDA, > 0x8000 AP trampoline), reserved by bootinfo.
 const RING_PA: u64 = 0x0008_0000;
-const RING_MAGIC: u64 = 0x4645_5252_4954_4532; // "FERRITE2"
+const RING_MAGIC_V2: u64 = 0x4645_5252_4954_4532; // "FERRITE2"
+const RING_MAGIC: u64 = 0x4645_5252_4954_4533; // "FERRITE3"
 const RING_DATA_LEN: usize = 65536 - 24;
 
 #[repr(C)]
 struct RamLogRing {
     magic: u64,
     write_pos: u32,
-    total_len: u32,
     panicked: u32,
-    _pad: u32,
+    total_len: u64,
     data: [u8; RING_DATA_LEN],
 }
 
@@ -73,13 +73,26 @@ fn ring_ptr() -> *mut RamLogRing {
 }
 
 /// Inspect the warm-reset RAM log ring: if a previous boot panicked, return the
-/// trailing bytes to display on `fbcon`, then reset the ring for this boot.
-pub fn init_ram_ring() -> alloc::vec::Vec<u8> {
+/// trailing bytes to display on `fbcon`, then reset and seed the ring with
+/// the early boot log. Transition under the console lock so no log is lost
+/// between early capture and ring initialization.
+pub fn init_ram_ring() -> (alloc::vec::Vec<u8>, alloc::vec::Vec<u8>) {
+    let mut g = LOCK.lock();
+    g.active = false;
+    let early = g.buf[..g.len].to_vec();
     let mut prev = alloc::vec::Vec::new();
     unsafe {
         let r = &mut *ring_ptr();
-        if r.magic == RING_MAGIC && r.panicked != 0 && r.total_len > 0 {
-            let valid = (r.total_len as usize).min(RING_DATA_LEN);
+        // V2 used a 32-bit length at byte 12 and panic flag at byte 16.
+        // V3 keeps the data at byte 24 and extends the length to 64 bits,
+        // so a long-running netconsole reader cannot get stuck at 4 GiB.
+        let (len, panicked) = match r.magic {
+            RING_MAGIC => (r.total_len, r.panicked),
+            RING_MAGIC_V2 => (r.panicked as u64, r.total_len as u32),
+            _ => (0, 0),
+        };
+        if panicked != 0 && len > 0 {
+            let valid = (len as usize).min(RING_DATA_LEN);
             let show = valid.min(2048);
             let end = (r.write_pos as usize) % RING_DATA_LEN;
             let start = (end + RING_DATA_LEN - show) % RING_DATA_LEN;
@@ -94,7 +107,8 @@ pub fn init_ram_ring() -> alloc::vec::Vec<u8> {
         r.panicked = 0;
     }
     RING_READY.store(true, Ordering::Release);
-    prev
+    ring_append(&early);
+    (early, prev)
 }
 
 fn ring_append(bytes: &[u8]) {
@@ -108,7 +122,7 @@ fn ring_append(bytes: &[u8]) {
             if pos == RING_DATA_LEN { pos = 0; }
         }
         r.write_pos = pos as u32;
-        r.total_len = r.total_len.saturating_add(bytes.len() as u32);
+        r.total_len = r.total_len.saturating_add(bytes.len() as u64);
     }
 }
 
@@ -134,6 +148,27 @@ pub fn kmsg_snapshot() -> alloc::vec::Vec<u8> {
         }
     }
     out
+}
+
+/// Read one complete line (or a full MTU-sized chunk) from the RAM log.
+/// The cursor counts bytes consumed since boot. If the reader falls behind,
+/// resume at the oldest byte still retained in the ring. Never block a
+/// caller holding the network stack lock: console rendering can itself log
+/// or be interrupted by a panic.
+pub fn kmsg_line(cursor: u64, out: &mut [u8]) -> Option<(u64, usize)> {
+    if !RING_READY.load(Ordering::Acquire) { return None }
+    let _g = LOCK.try_lock()?;
+    let r = unsafe { &*ring_ptr() };
+    let cursor = cursor.max(r.total_len.saturating_sub(RING_DATA_LEN as u64));
+    let avail = r.total_len.saturating_sub(cursor) as usize;
+    let start = (r.write_pos as usize + RING_DATA_LEN - avail) % RING_DATA_LEN;
+    for i in 0..avail.min(out.len()) {
+        out[i] = r.data[(start + i) % RING_DATA_LEN];
+        if out[i] == b'\n' || i + 1 == out.len() {
+            return Some((cursor + i as u64 + 1, i + 1));
+        }
+    }
+    None
 }
 
 /// Raw bytes, no newline translation (the tty layer does OPOST).
@@ -168,13 +203,6 @@ static LOCK: SpinLock<EarlyBuf> = SpinLock::new(EarlyBuf {
     fb_line_len: 0,
 });
 static PANIC_MODE: AtomicBool = AtomicBool::new(false);
-
-/// Return early kernel boot bytes captured before `fb::init()` and stop buffering.
-pub fn take_early_log() -> alloc::vec::Vec<u8> {
-    let mut g = LOCK.lock();
-    g.active = false;
-    g.buf[..g.len].to_vec()
-}
 
 /// Emit plain text to COM1 serial + RAM log ring, and pre-styled ANSI directly to `fbcon`.
 pub fn write_plain_and_styled(plain: &str, styled_fbcon: &str) {

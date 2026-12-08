@@ -1,8 +1,8 @@
 #!/bin/sh
 # ferrite's disk-root init (scripts/mkrootfs.sh): kernel filesystems, then a
-# login-free zsh on the console (serial + USB keyboard in, serial + screen out),
+# login-free shell on the console (serial + USB keyboard in, serial + screen out),
 # started again whenever it exits. `desktop` starts Sway.
-export PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/bin HOME=/root TERM=linux LANG=en_US.UTF-8
+export PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=linux LANG="${LANG:-en_US.UTF-8}"
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t tmpfs -o mode=1777 tmpfs /tmp
@@ -14,8 +14,8 @@ if [ -e /proc/net/pnp ]; then
   ln -s /proc/net/pnp /etc/resolv.conf
 fi
 # Persist full boot telemetry in background so interactive shell/Sway starts immediately
+mkdir -p /var/log
 (
-  mkdir -p /var/log
   [ -f /var/log/ferrite-boot.log ] && cp /var/log/ferrite-boot.log /var/log/ferrite-boot.prev.log 2>/dev/null
   {
     echo "=== cmdline ==="
@@ -42,7 +42,11 @@ fi
         echo "=== nvidia-smi ==="
         timeout 8 nvidia-smi 2>&1 || true
         echo "=== vulkaninfo ==="
-        VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json timeout 8 vulkaninfo --summary 2>&1 || true
+        if [ -r /usr/share/vulkan/icd.d/nvidia_icd.json ]; then
+          VK_ICD_FILENAMES="${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/nvidia_icd.json}" timeout 8 vulkaninfo --summary 2>&1 || true
+        else
+          timeout 8 vulkaninfo --summary 2>&1 || true
+        fi
       } >> /var/log/ferrite-boot.log 2>&1
       sync
     else
@@ -57,42 +61,69 @@ fi
 ) &
 # Start standalone udevd (eudev or systemd-udevd) if present so libinput/wlroots
 # discover input, DRM, and hotplug devices natively via sysfs + kobject_uevent.
-UDEVD=""
-for _u in /sbin/udevd /usr/sbin/udevd /usr/bin/udevd /usr/lib/systemd/systemd-udevd /lib/systemd/systemd-udevd; do
-  if [ -x "$_u" ]; then UDEVD="$_u"; break; fi
-done
-if [ -n "$UDEVD" ]; then
-  "$UDEVD" --daemon >/dev/null 2>&1 || true
-  if command -v udevadm >/dev/null 2>&1; then
-    udevadm trigger --action=add >/dev/null 2>&1 || true
-    udevadm settle --timeout=5 >/dev/null 2>&1 || true
-  fi
+UDEVD=$(command -v udevd || command -v systemd-udevd || true)
+if [ -z "$UDEVD" ]; then
+  for _u in /usr/lib/systemd/systemd-udevd /lib/systemd/systemd-udevd; do
+    if [ -x "$_u" ]; then UDEVD="$_u"; break; fi
+  done
 fi
-chmod 0666 /dev/ttyS0 /dev/console 2>/dev/null || true
-# Auto-route default ALSA playback (USB DAC) and capture (Blue Mic / USB mic) as root
-# using asym + plug (zero SysV IPC dependency, automatic rate/channel conversion).
-if [ -r /proc/asound/cards ] && [ -w /etc ]; then
+if [ -n "$UDEVD" ]; then
+  {
+    "$UDEVD" --daemon
+    if command -v udevadm >/dev/null 2>&1; then
+      udevadm trigger --action=add
+      udevadm settle --timeout=5
+    fi
+  } > /var/log/ferrite-udev.log 2>&1
+fi
+# Select ALSA playback and capture by PCM capabilities, preferring USB
+# audio and dedicated capture devices. Use plug for channel/rate conversion.
+if [ -r /proc/asound/cards ] && [ -r /proc/asound/pcm ] && [ -w /etc ]; then
   _t=0
   while [ "$_t" -lt 2 ] && ! grep -qE "USB Audio|USB-Audio" /proc/asound/cards 2>/dev/null; do
     sleep 0.25
     _t=$((_t + 1))
   done
-  PB_CARD=$(awk '/USB Audio/{print $1; exit}' /proc/asound/cards 2>/dev/null)
-  [ -z "$PB_CARD" ] && PB_CARD=$(awk '/USB-Audio/{print $1; exit}' /proc/asound/cards 2>/dev/null)
-  [ -z "$PB_CARD" ] && PB_CARD=0
-  CAP_CARD=$(awk '/Blue/{print $1; exit}' /proc/asound/cards 2>/dev/null)
-  [ -z "$CAP_CARD" ] && CAP_CARD=$(awk '/Lumina|Microphone|USB-Audio/{print $1; exit}' /proc/asound/cards 2>/dev/null)
-  [ -z "$CAP_CARD" ] && CAP_CARD="$PB_CARD"
-  cat > /etc/asound.conf <<ASOUND_EOF
+  PCM=$(awk '
+    FNR == NR {
+      if ($1 ~ /^[0-9]+$/ && /USB-Audio|USB Audio/) usb[$1+0] = 1
+      next
+    }
+    {
+      split($1, hw, "-")
+      card = hw[1]+0
+      pcm = card "," (hw[2]+0)
+      playback = /playback [1-9]/
+      capture = /capture [1-9]/
+      if (playback) {
+        rank = usb[card] ? 2 : 1
+        if (rank > pb_rank) { pb_rank = rank; pb = pcm; pb_card = card }
+      }
+      if (capture) {
+        rank = (usb[card] ? 2 : 0) + (playback ? 1 : 2)
+        if (rank > cap_rank) { cap_rank = rank; cap = pcm }
+      }
+    }
+    END {
+      if (pb == "") { pb = cap; split(cap, hw, ","); pb_card = hw[1] }
+      if (cap == "") cap = pb
+      if (pb != "") print pb, cap, pb_card
+    }
+  ' /proc/asound/cards /proc/asound/pcm)
+  if [ -n "$PCM" ]; then
+    read -r PB_PCM CAP_PCM PB_CARD <<EOF
+$PCM
+EOF
+    cat > /etc/asound.conf <<ASOUND_EOF
 pcm.!default {
     type asym
     playback.pcm {
         type plug
-        slave.pcm "hw:${PB_CARD},0"
+        slave.pcm "hw:${PB_PCM}"
     }
     capture.pcm {
         type plug
-        slave.pcm "hw:${CAP_CARD},0"
+        slave.pcm "hw:${CAP_PCM}"
     }
 }
 ctl.!default {
@@ -100,6 +131,7 @@ ctl.!default {
     card ${PB_CARD}
 }
 ASOUND_EOF
+  fi
 fi
 [ -x /etc/rc.local ] && /etc/rc.local
 ROOT_DEV=$(awk '$2 == "/" {print $1}' /proc/mounts)
@@ -107,8 +139,7 @@ ROOT_FREE=$(df -h / | awk 'NR == 2 {print $4}')
 FB_SZ=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || echo "")
 if [ -n "$FB_SZ" ]; then
   FB_W=${FB_SZ%,*}; FB_H=${FB_SZ#*,}
-  FB_SC=1; [ "$FB_W" -ge 3200 ] && FB_SC=1.333333
-  DISP_STR="${FB_W}x${FB_H} @ 120Hz KMS (scale ${FB_SC})"
+  DISP_STR="${FB_W}x${FB_H} framebuffer"
 else
   DISP_STR="serial"
 fi
@@ -120,29 +151,42 @@ if [ -r /etc/motd ]; then
 else
   echo "Type 'desktop' for Sway."
 fi
-DEF_LINE=$(awk -F: '$3 == 1000 {print $1 ":" $6; exit}' /etc/passwd 2>/dev/null || true)
+# Use the account's actual primary GID, home and shell rather than assuming a
+# same-name group or a particular distro's shell path. GNU chroot initializes
+# the supplementary groups from the account database.
+DEF_LINE=$(awk -F: '$3 == 1000 {print $1 ":" $4 ":" $6 ":" $7; exit}' /etc/passwd 2>/dev/null)
 if [ -n "$DEF_LINE" ] && command -v chroot >/dev/null 2>&1; then
-  DEF_USER=${DEF_LINE%%:*}
-  DEF_HOME=${DEF_LINE#*:}
+  IFS=: read -r DEF_USER DEF_GID DEF_HOME DEF_SHELL <<EOF
+$DEF_LINE
+EOF
+  [ -x "$DEF_SHELL" ] || DEF_SHELL=/bin/sh
   mkdir -p -m 700 /run/user/1000
-  chown 1000:1000 /run/user/1000
+  chown "1000:$DEF_GID" /run/user/1000
+  # The login user owns its console and logs; no world-writable device nodes.
+  chown "1000:$DEF_GID" /dev/ttyS0 /dev/console 2>/dev/null || true
+  chmod 0600 /dev/ttyS0 /dev/console 2>/dev/null || true
+  mkdir -p /var/log
   touch /var/log/ferrite-sway.log /var/log/ferrite-desktop.log
-  chmod 0666 /var/log/ferrite-sway.log /var/log/ferrite-desktop.log
+  chown "1000:$DEF_GID" /var/log/ferrite-sway.log /var/log/ferrite-desktop.log
+  chmod 0640 /var/log/ferrite-sway.log /var/log/ferrite-desktop.log
+
+  login_as_user() {
+    setsid -c chroot --userspec="$DEF_USER:$DEF_GID" / \
+      env HOME="$DEF_HOME" USER="$DEF_USER" LOGNAME="$DEF_USER" TERM=linux LANG="$LANG" \
+      PATH="$DEF_HOME/.local/bin:$DEF_HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+      "$@"
+  }
   if grep -qw ferrite.desktop /proc/cmdline && ! grep -qw ferrite.poweroff /proc/cmdline; then
-    setsid -c chroot --userspec="$DEF_USER:$DEF_USER" / \
-      env HOME="$DEF_HOME" USER="$DEF_USER" LOGNAME="$DEF_USER" TERM=linux LANG=en_US.UTF-8 \
-      PATH="$DEF_HOME/.local/bin:$DEF_HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/bin" \
-      /usr/local/bin/desktop </dev/ttyS0 >/var/log/ferrite-desktop.log 2>&1 || true
+    login_as_user /usr/local/bin/desktop </dev/ttyS0 >/var/log/ferrite-desktop.log 2>&1 || true
     sync
   fi
   while :; do
-    setsid -c chroot --userspec="$DEF_USER:$DEF_USER" / \
-      env HOME="$DEF_HOME" USER="$DEF_USER" LOGNAME="$DEF_USER" TERM=linux LANG=en_US.UTF-8 \
-      PATH="$DEF_HOME/.local/bin:$DEF_HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/bin" \
-      /usr/bin/zsh -c "cd '$DEF_HOME' && exec /usr/bin/zsh -l" </dev/ttyS0 >/dev/ttyS0 2>&1
+    login_as_user /bin/sh -c 'cd "$HOME" && exec "$1" -l' sh "$DEF_SHELL" </dev/ttyS0 >/dev/ttyS0 2>&1
     sleep 1
   done
 else
+  ROOT_SHELL=$(awk -F: '$3 == 0 {print $7; exit}' /etc/passwd 2>/dev/null)
+  [ -x "$ROOT_SHELL" ] || ROOT_SHELL=/bin/sh
   cd /root
-  while :; do setsid -c /usr/bin/zsh -l </dev/ttyS0 >/dev/ttyS0 2>&1; sleep 1; done
+  while :; do setsid -c "$ROOT_SHELL" -l </dev/ttyS0 >/dev/ttyS0 2>&1; sleep 1; done
 fi

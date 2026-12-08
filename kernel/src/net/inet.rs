@@ -19,6 +19,7 @@ use crate::net::{In, Iov, Out};
 use crate::sync::{RawSpinLock, SpinLock};
 use crate::task::wait::{wait_until, WaitQueue};
 use crate::nic::Nic;
+use super::netconsole::{self, Netconsole};
 
 pub const AF_INET: u16 = 2;
 pub const AF_INET6: u16 = 10;
@@ -119,6 +120,7 @@ impl NetNsState {
                 set: SocketSet::new(Vec::new()),
                 dhcp: None,
                 dhcp_configured: false,
+                netconsole: None,
                 orphans: Vec::new(),
                 next_port: 32768 + (rand64() as u16 & 0x3fff),
                 deadline: u64::MAX,
@@ -278,6 +280,7 @@ struct Net {
     set: SocketSet<'static>,
     dhcp: Option<SocketHandle>,
     dhcp_configured: bool,
+    netconsole: Option<Netconsole>,
     orphans: Vec<SocketHandle>,
     next_port: u16,
     deadline: u64,
@@ -506,13 +509,55 @@ fn poll_locked(n: &mut Net) {
         let st = n.set.get::<tcp::Socket>(h).state();
         if st == tcp::State::Closed || st == tcp::State::TimeWait { n.orphans.swap_remove(i); retire(n, h); } else { i += 1; }
     }
+    // Netconsole is a consumer of the existing log ring, never a console
+    // callback. A timer ensures lines emitted on an idle interface are sent.
+    let send_logs = netconsole_ready(n);
+    if send_logs { drain_netconsole(n); }
     // smoltcp's next timer
     let _pd = crate::prof::span(crate::prof::P::PollDelay);
     let d = match n.iface.poll_delay(t, &n.set) {
         Some(d) => crate::time::now() + d.total_micros() * 1000,
         None => u64::MAX,
     };
+    let d = if send_logs { d.min(crate::time::now() + netconsole::INTERVAL_NS) } else { d };
     if d != n.deadline { n.deadline = d; crate::time::set_net_deadline(d); }
+}
+
+fn netconsole_ready(n: &Net) -> bool {
+    n.netconsole.is_some() && n.dev.0.is_some() && (n.dhcp.is_none() || n.dhcp_configured)
+}
+
+fn drain_netconsole(n: &mut Net) {
+    let Some(console) = n.netconsole.as_mut() else { return };
+    console.fill(&mut n.set);
+    // smoltcp sends one UDP datagram per egress pass. Drain a burst while
+    // TX makes progress, then let normal polling handle ARP and backpressure.
+    for _ in 0..64 {
+        let before = console.queued(&n.set);
+        if before == 0 { break }
+        n.iface.poll_egress(now(), &mut n.dev, &mut n.set);
+        if let Some(d) = n.dev.0 { d.flush(); }
+        if console.queued(&n.set) >= before { break }
+    }
+}
+
+/// Best-effort synchronous panic flush, before stopping the other CPUs.
+/// A panic may have occurred with the stack locked; never wait for that lock.
+/// Poll ingress as well as egress to allow an outstanding ARP lookup to finish.
+pub fn panic_netconsole() {
+    let Some(mut g) = NET.try_lock() else { return };
+    let Some(n) = g.as_mut() else { return };
+    if !netconsole_ready(n) { return }
+    let deadline = crate::time::now() + 200_000_000;
+    loop {
+        for _ in 0..64 {
+            if !n.dev.has_rx() { break }
+            n.iface.poll_ingress_single(now(), &mut n.dev, &mut n.set);
+        }
+        drain_netconsole(n);
+        if crate::time::now() >= deadline { break }
+        crate::arch::cpu::pause();
+    }
 }
 
 /// Bring up the interface from `ip=ADDR/PREFIX[,GATEWAY]` (Linux-style
@@ -561,8 +606,15 @@ pub fn init(cmdline: &str) {
     net_dir.insert(b"pnp", Arc::new(PnpFile { ino: crate::fs::alloc_ino() }));
     crate::fs::proc::register_root_entry("net", net_dir);
 
-    let mut net = Net { iface, dev: virt, set, dhcp, dhcp_configured: false, orphans: Vec::new(), next_port: 49152 + (rand64() % 8192) as u16, deadline: u64::MAX, tcp_pool: Vec::new(), lis_pool: Vec::new() };
-    if use_dhcp && net.dhcp.is_some() {
+    let mut net = Net { iface, dev: virt, set, dhcp, dhcp_configured: false, netconsole: None, orphans: Vec::new(), next_port: 49152 + (rand64() % 8192) as u16, deadline: u64::MAX, tcp_pool: Vec::new(), lis_pool: Vec::new() };
+    if net.dev.0.is_some() {
+        // Reserve an ephemeral source port through the usual allocator.
+        if cmdline.split_ascii_whitespace().any(|arg| arg.starts_with("netconsole=")) {
+            let port = ephemeral(&mut net);
+            net.netconsole = Netconsole::new(cmdline, &mut net.set, port);
+        }
+    }
+    if (use_dhcp && net.dhcp.is_some()) || net.netconsole.is_some() {
         // Kick off initial DHCPDISCOVER right away so lease is ready by userspace init
         poll_locked(&mut net);
     }

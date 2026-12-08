@@ -289,6 +289,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     println!("\n================ KERNEL PANIC (CPU {}) ================", cpu);
     println!("{}", info);
     println!("=======================================================");
+    if depth == 0 { inet::panic_netconsole(); }
     if depth == 0 && ROOT_MOUNTED.load(core::sync::atomic::Ordering::Acquire) {
         let extra = alloc::format!("\n[KERNEL PANIC CPU {}] {}\n", cpu, info);
         persist_log(b"/var/log/ferrite-panic.log", &extra);
