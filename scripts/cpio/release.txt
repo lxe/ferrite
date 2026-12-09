@@ -21,7 +21,7 @@ Run with QEMU (requires qemu-system-x86_64):
 
   qemu-system-x86_64 -enable-kvm -machine q35 -m 64M -smp 2 \
     -kernel ferrite -initrd initramfs.cpio -cpu host,+invtsc \
-    -nographic -display none -monitor none -serial stdio -no-reboot \
+    -nographic -display none -monitor none -serial mon:stdio -no-reboot \
     -append 'mitigations=off nokaslr audit=0 console=ttyS0 quiet panic=-1'
 
 The kernel targets x86-64-v3 hardware. Exit with `CTRL-C` or `halt -f`.
