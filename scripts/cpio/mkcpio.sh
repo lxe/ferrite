@@ -47,7 +47,8 @@ root:x:0:0:root:/root:/bin/ash
 guest:x:1000:1000:guest:/home/guest:/bin/ash
 nobody:x:65534:65534:nobody:/proc/self:/dev/null
 EOF
-echo "nameserver 8.8.8.8 1.1.1.1" >"$root"/etc/resolv.conf
+# RAF: this implies to have a full/not-proxyed network access
+# echo "nameserver 8.8.8.8 1.1.1.1" > "$root"/etc/resolv.conf
 cat > "$root"/etc/profile <<'EOF'
 PS1='\u@\h:\w\$ '
 alias ll='ls -al'
