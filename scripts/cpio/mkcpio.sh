@@ -37,6 +37,14 @@ touch    "$root"/etc/{init.d/rcS,inittab,fstab}
 chmod +x "$root"/etc/init.d/rcS
 
 echo "
+PS1='\u@\h:\w\$ '
+alias ll='ls -al'
+alias quit='halt -f'
+alias qq='halt -f'
+" > "$root"/etc/profile
+echo UTC >/etc/localtime
+
+echo "
        ___  ___  __   __  . ___  ___
       |__  |__  |__) |__) |  |  |__
 _____ |    |___ |  \ |  \ |  |  |___ _____
@@ -57,7 +65,7 @@ cat > "$root/etc/inittab" <<'INITTAB'
 ::sysinit:/bin/busybox mount -t tmpfs tmpfs /tmp
 ::shutdown:/bin/umount -a -r
 ::ctrlaltdel:/sbin/reboot -f
-ttyS0::respawn:/bin/sh -i
+ttyS0::respawn:/bin/ash -i
 INITTAB
 
 (
