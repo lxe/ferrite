@@ -1,28 +1,27 @@
-Ferrite release package
-curated by GH:@robang74
-=======================
-
-Contents:
-
-- ferrite        Release kernel ELF (Xen PVH entry point)
-- initramfs.cpio Minimal initramfs with a static BusyBox shell as /init
-
-Modifications:
-
-# extraction
- mkdir -p cpio && cd cpio && cpio -idmv < ../initramfs.cpio
+# Ferrite release package
+# curated by GH:@robang74
+# =======================
 #
-# make your changes
+# Contents:
 #
-# repackaging
- find . -print0 | cpio --null -o -H newc --owner=0:0 --quiet > ../initramfs.cpio
-
-Run with QEMU (requires qemu-system-x86_64):
-
+# - ferrite        Release kernel ELF (Xen PVH entry point)
+# - initramfs.cpio Minimal initramfs with a static BusyBox shell as /init
+#
+# Extraction for modifications:
+#
+  mkdir -p cpio && cd cpio && cpio -idmv < ../initramfs.cpio
+#
+# make your changes and repackaging
+#
+  find . -print0 | cpio --null -o -H newc --owner=0:0 --quiet > ../initramfs.cpio
+  cd ..
+#
+# Run with QEMU (requires qemu-system-x86_64):
+#
   qemu-system-x86_64 -enable-kvm -machine q35 -m 64M -smp 2 \
     -kernel ferrite -initrd initramfs.cpio -cpu host,+invtsc \
     -nographic -display none -monitor none -serial mon:stdio -no-reboot \
     -append 'mitigations=off nokaslr audit=0 console=ttyS0 quiet panic=-1'
-
-The kernel targets x86-64-v3 hardware. Exit with `CTRL-C` or `halt -f`.
-This is an experimental research operating system, not intended for production.
+#
+# The kernel targets x86-64-v3 hardware. Exit with `CTRL-C` or `halt -f`.
+# This is an experimental research operating system, not intended for production.
