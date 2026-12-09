@@ -22,6 +22,7 @@ mkdir -p /dev/pts && mount -t devpts   devpts /dev/pts
 
 # 2nd stage init
 
+echo UTC >/etc/localtime
 stty -echoctl
 {
   cat /etc/issue || printf "FERRITE "
