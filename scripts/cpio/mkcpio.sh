@@ -3,6 +3,7 @@
 # (c) 2026, Roberto A. Foglietta <roberto.foglietta@gmail.com>, MIT license
 #
 # Build a small initramfs suitable for booting w/ Ferrite
+# Configuration imported from github.com/robang74/uchaosys
 # Usage: bash scripts/cpio/mkcpio.sh OUTPUT.cpio
 
 set -euo pipefail
@@ -36,13 +37,24 @@ mkdir -p "$root"/{sbin,var/log,etc/init.d,usr/sbin,home}
 touch    "$root"/etc/{init.d/rcS,inittab,fstab}
 chmod +x "$root"/etc/init.d/rcS
 
-echo "
+cat > "$root"/etc/group <<'EOF'
+root:x:0:
+guest:x:1000:
+nobody:x:65534:
+EOF
+cat > "$root"/etc/passwd <<'EOF'
+root:x:0:0:root:/root:/bin/ash
+guest:x:1000:1000:guest:/home/guest:/bin/ash
+nobody:x:65534:65534:nobody:/proc/self:/dev/null
+EOF
+echo "nameserver 8.8.8.8 1.1.1.1" >"$root"/etc/resolv.conf
+cat > "$root"/etc/profile <<'EOF'
 PS1='\u@\h:\w\$ '
 alias ll='ls -al'
 alias quit='halt -f'
 alias qq='halt -f'
-" > "$root"/etc/profile
-echo UTC >/etc/localtime
+EOF
+echo UTC >"$root"/etc/localtime
 
 echo "
        ___  ___  __   __  . ___  ___
