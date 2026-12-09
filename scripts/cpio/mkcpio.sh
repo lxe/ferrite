@@ -55,6 +55,7 @@ alias quit='halt -f'
 alias qq='halt -f'
 EOF
 echo UTC >"$root"/etc/localtime
+echo "while true; do /bin/ash -i; sleep 1; done" >"$root"/etc/init.d/rcS
 
 echo "
        ___  ___  __   __  . ___  ___
