@@ -173,8 +173,10 @@ pub fn kmsg_line(cursor: u64, out: &mut [u8]) -> Option<(u64, usize)> {
 
 /// Raw bytes, no newline translation (the tty layer does OPOST).
 pub fn write_raw(buf: &[u8]) {
-    let _g = LOCK.lock();
-    for &b in buf { putb(b) }
+    {
+        let _g = LOCK.lock();
+        for &b in buf { putb(b) }
+    }
     if crate::fb::fbcon_active() { crate::fb::fbcon_write(buf); }
 }
 

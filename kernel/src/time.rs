@@ -79,7 +79,10 @@ pub fn init() {
 #[inline]
 pub fn tsc_to_ns(t: u64) -> u64 { ((t as u128 * MULT.load(Ordering::Relaxed) as u128) >> 32) as u64 }
 #[inline]
-pub fn ns_to_tsc(ns: u64) -> u64 { (ns as u128 * tsc_khz() as u128 / 1_000_000) as u64 }
+pub fn ns_to_tsc(ns: u64) -> u64 {
+    let ticks = (ns as u128 * tsc_khz() as u128) / 1_000_000;
+    if ticks > u64::MAX as u128 { u64::MAX } else { ticks as u64 }
+}
 /// Nanoseconds since boot.
 #[inline]
 pub fn now() -> u64 { tsc_to_ns(rdtsc() - TSC0.load(Ordering::Relaxed)) }
@@ -155,8 +158,12 @@ fn reprogram_local() {
     }
     if next < pc.timer_armed.load(Ordering::Relaxed) {
         pc.timer_armed.store(next, Ordering::Relaxed);
-        let tsc = TSC0.load(Ordering::Relaxed) + ns_to_tsc(next);
-        crate::irq::set_deadline(tsc.max(1));
+        let tsc = TSC0.load(Ordering::Relaxed).saturating_add(ns_to_tsc(next));
+        // Deadlines beyond the 64-bit TSC horizon (e.g. TIME_T_MAX clock_change_fd)
+        // must not wrap below rdtsc() and trigger an infinite LAPIC timer IRQ storm.
+        if tsc < u64::MAX {
+            crate::irq::set_deadline(tsc.max(1));
+        }
     }
     cpu::irq_restore(irq);
 }

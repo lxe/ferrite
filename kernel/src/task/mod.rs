@@ -47,6 +47,14 @@ pub const ON_CPU_OFF: u8 = 0;
 pub const ON_CPU_ON: u8 = 1;
 pub const ON_CPU_WAKE_PENDING: u8 = 2;
 
+#[inline(always)]
+pub const fn pack_sched(s: State, oc: u8) -> u32 { (s as u32) | ((oc as u32) << 8) }
+#[inline(always)]
+pub fn unpack_sched(v: u32) -> (State, u8) {
+    let s = unsafe { core::mem::transmute::<u32, State>(v & 0xff) };
+    (s, ((v >> 8) & 0xff) as u8)
+}
+
 /// XSAVE area (standard format). x87 + SSE + AVX on Raptor Lake = 832 bytes.
 pub const XSAVE_MAX: usize = 1024;
 #[repr(C, align(64))]
@@ -231,8 +239,9 @@ pub struct Task {
     pub ns_tids: Option<alloc::boxed::Box<[(Arc<crate::ns::PidNs>, i32)]>>,
     kstack: usize,
     pub ctx_rsp: UnsafeCell<u64>,
-    state: AtomicU32,
-    pub on_cpu: AtomicU8,
+    /// Packed `(State as u8) | ((on_cpu as u8) << 8)` updated atomically so `sched::wake`
+    /// never suffers an ABA race between checking `on_cpu == ON_CPU_OFF` and `cas_state`.
+    pub(crate) sched_state: AtomicU32,
     pub running_cpu: AtomicI32,
     pub last_cpu: AtomicU32,
     pub cpu_affinity: AtomicU64,
@@ -324,8 +333,9 @@ impl Task {
         let init_sw = if crate::syscall::STRACE.load(Ordering::Relaxed) { SW_KSTRACE } else { 0 };
         let now = crate::time::now();
         let t = Arc::new(Task {
-            tid, vtid, ns_tids, kstack, ctx_rsp: UnsafeCell::new(0), state: AtomicU32::new(State::New as u32),
-            on_cpu: AtomicU8::new(ON_CPU_OFF), running_cpu: AtomicI32::new(-1),
+            tid, vtid, ns_tids, kstack, ctx_rsp: UnsafeCell::new(0),
+            sched_state: AtomicU32::new(pack_sched(State::New, ON_CPU_OFF)),
+            running_cpu: AtomicI32::new(-1),
             last_cpu: AtomicU32::new(0), cpu_affinity: AtomicU64::new(u64::MAX),
             proc, mm: SpinLock::new(mm), pml4: AtomicU64::new(pml4), mm_ptr,
             files: SpinLock::new(files), files_ptr, files_shared: AtomicBool::new(false),
@@ -362,10 +372,30 @@ impl Task {
     #[inline(always)] pub fn set_need_fpu(&self) { self.user_flags.need_fpu.store(true, Ordering::Release); }
     #[inline(always)] pub fn clear_need_fpu(&self) { self.user_flags.need_fpu.store(false, Ordering::Release); }
 
-    #[inline] pub fn state(&self) -> State { unsafe { core::mem::transmute(self.state.load(Ordering::Acquire)) } }
-    #[inline] pub fn set_state(&self, s: State) { self.state.store(s as u32, Ordering::Release) }
-    #[inline] pub fn cas_state(&self, old: State, new: State) -> bool {
-        self.state.compare_exchange(old as u32, new as u32, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    #[inline] pub fn state(&self) -> State { unpack_sched(self.sched_state.load(Ordering::Acquire)).0 }
+    #[inline] pub fn set_state(&self, s: State) {
+        let mut cur = self.sched_state.load(Ordering::Relaxed);
+        loop {
+            let next = (cur & !0xff) | (s as u32);
+            match self.sched_state.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(v) => cur = v,
+            }
+        }
+    }
+    /// Atomically return to `State::Running` and clear any `ON_CPU_WAKE_PENDING`
+    /// bit on the currently executing task (preserving `ON_CPU_OFF` on UP).
+    #[inline] pub fn finish_wait(&self) {
+        let mut cur = self.sched_state.load(Ordering::Relaxed);
+        loop {
+            let oc = ((cur >> 8) & 0xff) as u8;
+            let next_oc = if oc == ON_CPU_WAKE_PENDING { ON_CPU_ON } else { oc };
+            let next = pack_sched(State::Running, next_oc);
+            match self.sched_state.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(v) => cur = v,
+            }
+        }
     }
     #[inline] pub fn kstack_top(&self) -> u64 { p2v((self.kstack as u64) << 12) + KSTACK_SIZE }
     /// The user-mode register frame at the top of the kernel stack.
@@ -543,6 +573,19 @@ impl Task {
         let shared = self.proc.shared_pending.load(Ordering::Acquire);
         let r = (s.pending | shared) & (!s.mask | signal::UNBLOCKABLE) != 0;
         if !r {
+            if self.tracer_tid.load(Ordering::Acquire) != 0 {
+                drop(s);
+                if self.ptrace.lock().as_ref().map(|p| p.interrupt_pending).unwrap_or(false) {
+                    return true;
+                }
+                let s = self.sig.lock();
+                self.user_flags.sig_hint.store(false, Ordering::Release);
+                if self.proc.shared_pending.load(Ordering::Acquire) & !s.mask != 0 {
+                    self.user_flags.sig_hint.store(true, Ordering::Release);
+                    return true;
+                }
+                return false;
+            }
             self.user_flags.sig_hint.store(false, Ordering::Release);
             // a process-wide signal may have raced with the clear
             if self.proc.shared_pending.load(Ordering::Acquire) & !s.mask != 0 {

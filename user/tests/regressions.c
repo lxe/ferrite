@@ -17,7 +17,9 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
+#include <sys/timerfd.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 
@@ -285,11 +287,42 @@ static void test_supplementary_groups(void) {
     unlink(e_path);
 }
 
+static void test_timerfd_time_max_and_rearm(void) {
+    /* 1. systemd-udevd clock_change_fd pattern: CLOCK_REALTIME + TFD_TIMER_ABSTIME|CANCEL_ON_SET + TIME_T_MAX.
+     *    Must NOT overflow ns_to_tsc() or trigger a LAPIC timer IRQ storm; normal timers must still fire. */
+    int cfd = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK | TFD_CLOEXEC);
+    CHECK("tfd max create", cfd >= 0);
+    struct itimerspec far = { .it_interval = {0, 0}, .it_value = { INT64_MAX, 0 } };
+    CHECK("tfd max arm", timerfd_settime(cfd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &far, NULL) == 0);
+
+    /* 2. Periodic timerfd rapid rearm/disarm stress (stale-epoch TOCTOU guard). */
+    int pfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    CHECK("tfd periodic create", pfd >= 0);
+    for (int i = 0; i < 64; i++) {
+        struct itimerspec per = { .it_interval = {0, 200000}, .it_value = {0, 200000} };
+        CHECK("tfd periodic arm", timerfd_settime(pfd, 0, &per, NULL) == 0);
+        struct itimerspec disarm = { .it_interval = {0, 200000}, .it_value = {0, 0} };
+        CHECK("tfd periodic disarm", timerfd_settime(pfd, 0, &disarm, NULL) == 0);
+    }
+
+    /* 3. Verify a real short monotonic timer still fires cleanly while clock_change_fd is armed. */
+    struct itimerspec one = { .it_interval = {0, 0}, .it_value = {0, 5000000} };
+    CHECK("tfd short arm", timerfd_settime(pfd, 0, &one, NULL) == 0);
+    struct pollfd p = { .fd = pfd, .events = POLLIN };
+    CHECK("tfd short poll", poll(&p, 1, 1000) == 1 && (p.revents & POLLIN));
+    uint64_t exp = 0;
+    CHECK("tfd short read", read(pfd, &exp, sizeof(exp)) == 8 && exp == 1);
+
+    close(pfd);
+    close(cfd);
+}
+
 int main(void) {
     test_epoll_del_reuse();
     test_madvise_protnone();
     test_netlink_route();
     test_pidfd_and_sysfs_uevent();
     test_supplementary_groups();
+    test_timerfd_time_max_and_rearm();
     return 0;
 }

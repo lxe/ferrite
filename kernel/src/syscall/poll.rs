@@ -3,7 +3,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 use crate::errno::*;
 use crate::fs::*;
 use crate::mm::uaccess;
@@ -616,7 +616,6 @@ pub struct TimerFd {
     st: SpinLock<TfState>,
     wq: Arc<WaitQueue>,
     ino: u64,
-    epoch: AtomicU64,
 }
 
 struct TfState {
@@ -624,6 +623,7 @@ struct TfState {
     deadline: u64,        // monotonic ns deadline (0 = disarmed)
     abs_realtime_ns: u64, // absolute CLOCK_REALTIME target when armed with TFD_TIMER_ABSTIME
     interval: u64,
+    epoch: u64,
     cancel_on_set: bool,
     canceled: bool,
     key: Option<crate::time::TimerKey>,
@@ -631,7 +631,8 @@ struct TfState {
 
 impl Drop for TimerFd {
     fn drop(&mut self) {
-        if let Some(k) = self.st.lock().key.take() {
+        let old = self.st.lock().key.take();
+        if let Some(k) = old {
             crate::time::cancel_timer(k);
         }
         TIMERFDS.lock().remove(&self.ino);
@@ -639,21 +640,34 @@ impl Drop for TimerFd {
 }
 
 impl TimerFd {
-    fn arm(self: &Arc<Self>, deadline: u64) {
+    fn arm(self: &Arc<Self>, deadline: u64, epoch: u64) {
         let me = Arc::downgrade(self);
-        let epoch = self.epoch.load(Ordering::Relaxed);
         let k = crate::time::add_timer(deadline, alloc::boxed::Box::new(move || {
             let Some(t) = me.upgrade() else { return };
-            if t.epoch.load(Ordering::Relaxed) != epoch { return }
             let rearm = {
                 let mut s = t.st.lock();
-                s.expirations += 1;
+                if s.epoch != epoch || s.deadline != deadline {
+                    return;
+                }
+                s.key = None;
+                s.expirations = s.expirations.saturating_add(1);
                 if s.interval > 0 {
-                    s.deadline = s.deadline.saturating_add(s.interval);
-                    if s.abs_realtime_ns != 0 {
+                    let now_mono = crate::time::now();
+                    let mut next = s.deadline.saturating_add(s.interval);
+                    if next <= now_mono {
+                        // Catch up missed intervals in O(1) so timer_irq() never loops repeatedly.
+                        let missed = (now_mono - next) / s.interval + 1;
+                        s.expirations = s.expirations.saturating_add(missed);
+                        let step = (missed + 1).saturating_mul(s.interval);
+                        next = s.deadline.saturating_add(step);
+                        if s.abs_realtime_ns != 0 {
+                            s.abs_realtime_ns = s.abs_realtime_ns.saturating_add(step);
+                        }
+                    } else if s.abs_realtime_ns != 0 {
                         s.abs_realtime_ns = s.abs_realtime_ns.saturating_add(s.interval);
                     }
-                    Some(s.deadline)
+                    s.deadline = next;
+                    Some((next, epoch))
                 } else {
                     s.deadline = 0;
                     s.abs_realtime_ns = 0;
@@ -661,9 +675,20 @@ impl TimerFd {
                 }
             };
             t.wq.wake_all();
-            if let Some(d) = rearm { t.arm(d); }
+            if let Some((d, ep)) = rearm { t.arm(d, ep); }
         }));
-        self.st.lock().key = Some(k);
+        let stale = {
+            let mut s = self.st.lock();
+            if s.epoch == epoch && s.deadline == deadline {
+                s.key = Some(k);
+                false
+            } else {
+                true
+            }
+        };
+        if stale {
+            crate::time::cancel_timer(k);
+        }
     }
 }
 
@@ -713,12 +738,12 @@ pub fn on_realtime_change() {
     for t in fds {
         if t.clockid != 0 { continue }
         let mut wake = false;
-        let mut rearm_at: Option<u64> = None;
-        {
+        let mut rearm_at: Option<(u64, u64)> = None;
+        let old_key = {
             let mut s = t.st.lock();
             if s.abs_realtime_ns == 0 { continue }
-            t.epoch.fetch_add(1, Ordering::Relaxed);
-            if let Some(k) = s.key.take() { crate::time::cancel_timer(k); }
+            s.epoch = s.epoch.wrapping_add(1);
+            let old = s.key.take();
             if s.cancel_on_set {
                 s.deadline = 0;
                 s.abs_realtime_ns = 0;
@@ -732,7 +757,7 @@ pub fn on_realtime_change() {
                     let rem = s.interval - (past % s.interval);
                     s.deadline = now_mono.saturating_add(rem);
                     s.abs_realtime_ns = now_rt.saturating_add(rem);
-                    rearm_at = Some(s.deadline);
+                    rearm_at = Some((s.deadline, s.epoch));
                 } else {
                     s.expirations = s.expirations.saturating_add(1);
                     s.deadline = 0;
@@ -742,10 +767,12 @@ pub fn on_realtime_change() {
             } else {
                 let delta = s.abs_realtime_ns - now_rt;
                 s.deadline = now_mono.saturating_add(delta);
-                rearm_at = Some(s.deadline);
+                rearm_at = Some((s.deadline, s.epoch));
             }
-        }
-        if let Some(d) = rearm_at { t.arm(d); }
+            old
+        };
+        if let Some(k) = old_key { crate::time::cancel_timer(k); }
+        if let Some((d, ep)) = rearm_at { t.arm(d, ep); }
         if wake { t.wq.wake_all(); }
     }
 }
@@ -760,13 +787,13 @@ pub fn sys_timerfd_create(clk: i32, flags: u32) -> R {
             deadline: 0,
             abs_realtime_ns: 0,
             interval: 0,
+            epoch: 0,
             cancel_on_set: false,
             canceled: false,
             key: None,
         }),
         wq: Arc::new(WaitQueue::new()),
         ino: alloc_ino(),
-        epoch: AtomicU64::new(0),
     });
     TIMERFDS.lock().insert(t.ino, Arc::downgrade(&t));
     let f = File::new(t, O_RDWR | (flags & O_NONBLOCK), b"anon_inode:[timerfd]".to_vec())?;
@@ -792,14 +819,14 @@ pub fn sys_timerfd_settime(fd: i32, flags: u32, new: u64, old: u64) -> R {
     let abstime = (flags & TFD_TIMER_ABSTIME) != 0;
     let cancel_on_set = abstime && (flags & TFD_TIMER_CANCEL_ON_SET) != 0 && t.clockid == 0;
 
-    t.epoch.fetch_add(1, Ordering::Relaxed);
     let mut wake = false;
-    let mut arm_deadline: Option<u64> = None;
-    {
+    let mut arm_deadline: Option<(u64, u64)> = None;
+    let old_key = {
         let mut s = t.st.lock();
-        if let Some(k) = s.key.take() { crate::time::cancel_timer(k); }
+        s.epoch = s.epoch.wrapping_add(1);
+        let old = s.key.take();
         s.expirations = 0;
-        s.interval = interval;
+        s.interval = if value != 0 { interval } else { 0 };
         s.deadline = 0;
         s.abs_realtime_ns = 0;
         s.cancel_on_set = cancel_on_set;
@@ -817,7 +844,7 @@ pub fn sys_timerfd_settime(fd: i32, flags: u32, new: u64, old: u64) -> R {
                         let rem = interval - (past % interval);
                         s.deadline = now_mono.saturating_add(rem);
                         if t.clockid == 0 { s.abs_realtime_ns = now_clk.saturating_add(rem); }
-                        arm_deadline = Some(s.deadline);
+                        arm_deadline = Some((s.deadline, s.epoch));
                     } else {
                         s.expirations = 1;
                     }
@@ -826,15 +853,17 @@ pub fn sys_timerfd_settime(fd: i32, flags: u32, new: u64, old: u64) -> R {
                     let delta = value - now_clk;
                     s.deadline = now_mono.saturating_add(delta);
                     if t.clockid == 0 { s.abs_realtime_ns = value; }
-                    arm_deadline = Some(s.deadline);
+                    arm_deadline = Some((s.deadline, s.epoch));
                 }
             } else {
                 s.deadline = now_mono.saturating_add(value);
-                arm_deadline = Some(s.deadline);
+                arm_deadline = Some((s.deadline, s.epoch));
             }
         }
-    }
-    if let Some(d) = arm_deadline { t.arm(d); }
+        old
+    };
+    if let Some(k) = old_key { crate::time::cancel_timer(k); }
+    if let Some((d, ep)) = arm_deadline { t.arm(d, ep); }
     if wake { t.wq.wake_all(); }
     Ok(0)
 }

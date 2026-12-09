@@ -367,10 +367,12 @@ impl Ext4Fs {
                 return Ok(rs.clone_block(delta));
             }
         }
-        // Check deferred uncheckpointed JBD2 metadata only on cache miss (zero cost on hit)
-        if let Some(b) = self.tx.lock().committed_meta.get(&blk) {
+        // Check deferred uncheckpointed JBD2 metadata only on cache miss (zero cost on hit).
+        // Clone & drop `tx` before `cache_insert` so `tx` and `cache` are never nested.
+        let committed = self.tx.lock().committed_meta.get(&blk).cloned();
+        if let Some(b) = committed {
             self.cache_insert(blk, b.clone());
-            return Ok(b.clone());
+            return Ok(b);
         }
         let _ps = crate::prof::span(crate::prof::P::Ext4ReadMiss);
         let mut buf = BlockBuf::new_uninit(self.block_size)?;
@@ -646,8 +648,13 @@ impl Ext4Fs {
         for i in 0..nblks {
             bufs.push(BlockBuf::from_slice(&data[i * bs..(i + 1) * bs])?);
         }
-        let need_flush = {
+        {
             let mut c = self.cache.write();
+            for (i, b) in bufs.iter().enumerate() {
+                self.cache_insert_locked(&mut c, start_blk + i as u64, b.clone());
+            }
+        }
+        let need_flush = {
             let mut tx = self.tx.lock();
             if !tx.dirty_runs.is_empty() {
                 tx.dirty_runs_blocks = tx.dirty_runs_blocks.saturating_sub(
@@ -655,9 +662,7 @@ impl Ext4Fs {
                 );
             }
             for (i, b) in bufs.into_iter().enumerate() {
-                let blk = start_blk + i as u64;
-                self.cache_insert_locked(&mut c, blk, b.clone());
-                tx.dirty_data.insert(blk, b);
+                tx.dirty_data.insert(start_blk + i as u64, b);
             }
             tx.dirty_data.len() + tx.dirty_runs_blocks >= self.dirty_data_max_blocks
         };
@@ -1373,9 +1378,10 @@ impl Ext4Fs {
         if let Some(b) = self.cache.read().map.get(&blk) {
             return Ok(b.clone());
         }
-        if let Some(b) = self.tx.lock().committed_meta.get(&blk) {
+        let committed = self.tx.lock().committed_meta.get(&blk).cloned();
+        if let Some(b) = committed {
             self.cache_insert(blk, b.clone());
-            return Ok(b.clone());
+            return Ok(b);
         }
         let dev_bs = self.dev.block_size() as u64;
         let ra = (itable_end.saturating_sub(blk)).min(8) as usize;

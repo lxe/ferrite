@@ -190,7 +190,7 @@ impl UsbMutex {
                 if !*h { *h = true; return UsbMutexGuard(self); }
             }
             if cpu::irqs_enabled() && crate::task::kthread::ready() && crate::task::current().tid != 0 {
-                let _ = crate::task::wait::wait_until(&[&self.wq], None, || {
+                crate::task::wait::wait_uninterruptible(&[&self.wq], || {
                     let mut h = self.held.lock();
                     if !*h { *h = true; Some(()) } else { None }
                 });
@@ -297,9 +297,10 @@ impl XhciInner {
                                 let slice = unsafe { core::slice::from_raw_parts(dma_va, got) };
                                 callbacks.push((cb, slot, dci, slice.to_vec()));
                             }
+                            // Re-arm immediately for continuous HID reports only when the
+                            // transfer succeeded (avoid IRQ storms on halted/errored endpoints).
+                            self.arm_intr_trb(slot, dci, dma_pa, max_pkt);
                         }
-                        // Re-arm immediately for continuous HID reports
-                        self.arm_intr_trb(slot, dci, dma_pa, max_pkt);
                     } else if let Some(ae) = self.async_eps.iter().find(|e| e.slot == slot && e.dci == dci) {
                         async_cbs.push((ae.cb, slot, dci, trb.param, cc, residual));
                     }

@@ -131,6 +131,7 @@ impl Inode for FbState {
         let off = idx.checked_mul(4096)?;
         if (off as usize) < self.size && !DETACHED.load(Ordering::Acquire) {
             // Graphical compositor mmap'ing /dev/fb0 -> pause text fbcon cleanly.
+            GRAPHICS_MODE.store(true, Ordering::Release);
             FBCON_ACTIVE.store(false, Ordering::Release);
             Some((self.phys + off, true)) // PAT write-combining
         } else {
@@ -212,6 +213,12 @@ impl Inode for FbState {
         }
     }
     fn as_any(&self) -> &dyn Any { self }
+}
+
+/// Physical base address of the firmware framebuffer (if present), used by
+/// `pci::boot_vga()` to identify which GPU owns `efifb=`.
+pub fn phys_addr() -> Option<u64> {
+    FB.try_get().map(|f| f.phys)
 }
 
 /// The firmware framebuffer for a DRM driver to present into:
@@ -810,13 +817,16 @@ pub fn fbcon_write(bytes: &[u8]) {
     }
 }
 
-/// KDGETMODE: graphics while fbcon exists but is paused.
-pub fn fbcon_graphics() -> bool { FBCON.lock().is_some() && !fbcon_active() }
+static GRAPHICS_MODE: AtomicBool = AtomicBool::new(false);
+
+/// KDGETMODE: true while KD_GRAPHICS is active (including after `fb::detach()`).
+pub fn fbcon_graphics() -> bool { GRAPHICS_MODE.load(Ordering::Acquire) }
 
 /// KDSETMODE on the console: KD_GRAPHICS (`text == false`) stops fbcon drawing
-/// so a client owns /dev/fb0; KD_TEXT resumes it and repaints the screen from
-/// its cell buffer. No-op when fbcon is off (no `console=tty0`/`fbcon`).
+/// so a client owns /dev/fb0 or /dev/dri/card0; KD_TEXT resumes it and repaints
+/// the screen from its cell buffer when fbcon is still attached.
 pub fn fbcon_set_text(text: bool) {
+    GRAPHICS_MODE.store(!text, Ordering::Release);
     let con = FBCON.lock();
     let Some(c) = con.as_ref() else { return };
     if text {

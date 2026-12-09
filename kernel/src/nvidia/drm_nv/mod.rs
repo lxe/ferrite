@@ -651,6 +651,9 @@ pub fn init() {
         for pci in crate::pci::devices() {
             if (pci.class >> 16) == 0x03 && (pci.vendor == 0x8086 || pci.vendor == 0x1002) {
                 if let Some(pm) = pci.cap(0x01) {
+                    // Detach UEFI GOP fbcon before cutting power/BAR decode on the iGPU
+                    // so FBCON never writes PAT WC MMIO into a disabled BAR2.
+                    crate::fb::detach();
                     let cmd = pci.r16(0x04);
                     pci.w16(0x04, cmd & !0x0007); // disable IO/Mem/BusMaster
                     let pmcsr = pci.r16(pm + 4);

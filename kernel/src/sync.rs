@@ -435,13 +435,10 @@ impl<T: ?Sized> SleepMutex<T> {
                 return SleepMutexGuard { lock: self };
             }
             if can_sleep {
-                let res = crate::task::wait::wait_until(&[&self.wq], None, || {
+                crate::task::wait::wait_uninterruptible(&[&self.wq], || {
                     self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()
                 });
-                if res.is_ok() {
-                    return SleepMutexGuard { lock: self };
-                }
-                crate::task::sched::schedule();
+                return SleepMutexGuard { lock: self };
             } else {
                 cpu::pause();
             }

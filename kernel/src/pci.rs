@@ -370,8 +370,17 @@ pub fn sysfs(root: &Arc<dyn crate::fs::Inode>) {
     }
 }
 
-/// The first display controller, which firmware set up as the console.
+/// The display controller that owns the firmware framebuffer (`efifb=`), falling
+/// back to the first PCI VGA/display controller (`0x0300`) if no BAR matches.
 pub fn boot_vga() -> Option<alloc::string::String> {
+    if let Some(fb_pa) = crate::fb::phys_addr() {
+        if let Some(d) = devices().iter().find(|d| {
+            (d.class >> 16) == 0x03
+                && d.bars.iter().any(|b| b.mmio && b.size > 0 && fb_pa >= b.addr && fb_pa < b.addr.saturating_add(b.size))
+        }) {
+            return Some(d.name());
+        }
+    }
     devices().iter().find(|d| d.class >> 8 == 0x0300).map(|d| d.name())
 }
 

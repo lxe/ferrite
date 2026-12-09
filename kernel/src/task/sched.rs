@@ -377,19 +377,30 @@ pub fn wake(t: &Arc<Task>) {
         return;
     }
 
-    // SMP path: atomically claim Sleeping/New -> Runnable before touching any RQ.
+    // SMP path: atomically verify BOTH `state` and `on_cpu` in a single CAS on
+    // `sched_state` so we can NEVER enqueue a task whose `on_cpu != ON_CPU_OFF`.
     let s = loop {
-        let st = t.state();
+        let raw = t.sched_state.load(Ordering::Acquire);
+        let (st, oc) = super::unpack_sched(raw);
         if st != State::Sleeping && st != State::New { return }
-        let oc = t.on_cpu.load(Ordering::Acquire);
         if oc == ON_CPU_WAKE_PENDING { return }
         if oc == ON_CPU_ON {
-            if t.on_cpu.compare_exchange(ON_CPU_ON, ON_CPU_WAKE_PENDING, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            if t.sched_state.compare_exchange(
+                raw,
+                super::pack_sched(st, ON_CPU_WAKE_PENDING),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ).is_ok() {
                 return;
             }
             continue;
         }
-        if t.cas_state(st, State::Runnable) {
+        if t.sched_state.compare_exchange(
+            raw,
+            super::pack_sched(State::Runnable, ON_CPU_OFF),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ).is_ok() {
             break st;
         }
     };
@@ -463,24 +474,47 @@ extern "C" fn finish_switch() {
     // deadlocks where two CPUs each hold `prev.on_cpu == ON_CPU_ON` while
     // spinning for the other's `on_cpu == ON_CPU_OFF`.
     prev.running_cpu.store(-1, Ordering::Relaxed);
-    let st = prev.state();
-    let (requeue, from_wake) = if st == State::Runnable {
-        prev.on_cpu.store(ON_CPU_OFF, Ordering::Release);
-        (true, false)
-    } else if st == State::Dead {
-        prev.on_cpu.store(ON_CPU_OFF, Ordering::Release);
-        (false, false)
-    } else {
-        match prev.on_cpu.compare_exchange(ON_CPU_ON, ON_CPU_OFF, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => (false, false),
-            Err(_) => {
-                // ON_CPU_WAKE_PENDING raced after schedule() checked on_cpu.
-                // Mark Runnable BEFORE releasing on_cpu so no second wake() can
-                // observe Sleeping + ON_CPU_OFF and double-enqueue `prev`.
-                let alive = prev.state() != State::Dead;
-                if alive { prev.set_state(State::Runnable); }
-                prev.on_cpu.store(ON_CPU_OFF, Ordering::Release);
-                (alive, true)
+    let (requeue, from_wake) = loop {
+        let raw = prev.sched_state.load(Ordering::Acquire);
+        let (st, oc) = super::unpack_sched(raw);
+        if st == State::Runnable {
+            if prev.sched_state.compare_exchange_weak(
+                raw,
+                super::pack_sched(State::Runnable, ON_CPU_OFF),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ).is_ok() {
+                break (true, false);
+            }
+        } else if st == State::Dead {
+            if prev.sched_state.compare_exchange_weak(
+                raw,
+                super::pack_sched(State::Dead, ON_CPU_OFF),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ).is_ok() {
+                break (false, false);
+            }
+        } else if oc == ON_CPU_WAKE_PENDING {
+            // ON_CPU_WAKE_PENDING raced after schedule() checked sched_state.
+            // Atomically promote (Sleeping, WAKE_PENDING) -> (Runnable, ON_CPU_OFF)
+            // so no concurrent wake() can observe (Sleeping, ON_CPU_OFF) and double-enqueue.
+            if prev.sched_state.compare_exchange_weak(
+                raw,
+                super::pack_sched(State::Runnable, ON_CPU_OFF),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ).is_ok() {
+                break (true, true);
+            }
+        } else {
+            if prev.sched_state.compare_exchange_weak(
+                raw,
+                super::pack_sched(st, ON_CPU_OFF),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ).is_ok() {
+                break (false, false);
             }
         }
     };
@@ -538,8 +572,27 @@ pub fn schedule() {
         prev.utime_ns.fetch_add(dt, Ordering::Relaxed);
         prev_vr = prev.vruntime.fetch_add(dt, Ordering::Relaxed).saturating_add(dt);
         prev.last_sched_in.store(now_ns, Ordering::Relaxed);
-        let was_woken = is_smp && prev.on_cpu.swap(ON_CPU_ON, Ordering::AcqRel) == ON_CPU_WAKE_PENDING;
-        let st = prev.state();
+        let (st, was_woken) = if is_smp {
+            let mut raw = prev.sched_state.load(Ordering::Acquire);
+            loop {
+                let (st, oc) = super::unpack_sched(raw);
+                if oc == ON_CPU_WAKE_PENDING {
+                    match prev.sched_state.compare_exchange_weak(
+                        raw,
+                        super::pack_sched(st, ON_CPU_ON),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break (st, true),
+                        Err(v) => raw = v,
+                    }
+                } else {
+                    break (st, false);
+                }
+            }
+        } else {
+            (prev.state(), false)
+        };
         if (was_woken || st == State::Running) && st != State::Dead {
             prev_runnable = true;
             prev_allowed = !is_smp || (prev.cpu_affinity.load(Ordering::Relaxed) & my_bit) != 0;
@@ -596,7 +649,7 @@ pub fn schedule() {
 
     // Fast path: keep running `prev` without switching stacks or touching RQS.
     if picked.is_none() && prev_runnable && prev_allowed {
-        prev.set_state(State::Running);
+        prev.finish_wait();
         crate::time::set_slice_end(if more { now_ns + SLICE_NS } else { u64::MAX });
         if more && is_smp {
             let idle_peers = IDLE_CPUS.load(Ordering::Acquire) & !my_bit;
@@ -627,7 +680,7 @@ pub fn schedule() {
     crate::time::set_slice_end(if (more || prev_runnable) && !next_is_idle { now_ns + SLICE_NS } else { u64::MAX });
 
     if core::ptr::eq(Arc::as_ptr(&next), prev_ptr) {
-        if !next_is_idle { next.set_state(State::Running); }
+        if !next_is_idle { next.finish_wait(); }
         drop(next);
         cpu::irq_restore(irq);
         return;
@@ -673,14 +726,27 @@ pub fn schedule() {
     let n = unsafe { &*next_ptr };
     if !next_is_idle {
         if is_smp {
-            while n.on_cpu.load(Ordering::Acquire) != ON_CPU_OFF {
+            loop {
+                let raw = n.sched_state.load(Ordering::Acquire);
+                let (_st, oc) = super::unpack_sched(raw);
+                if oc == ON_CPU_OFF {
+                    if n.sched_state.compare_exchange_weak(
+                        raw,
+                        super::pack_sched(State::Running, ON_CPU_ON),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ).is_ok() {
+                        break;
+                    }
+                    continue;
+                }
                 cpu::pause();
             }
-            n.on_cpu.store(ON_CPU_ON, Ordering::Release);
             n.running_cpu.store(my_cpu as i32, Ordering::Release);
             n.last_cpu.store(my_cpu as u32, Ordering::Relaxed);
+        } else {
+            n.set_state(State::Running);
         }
-        n.set_state(State::Running);
         n.last_sched_in.store(now_ns, Ordering::Relaxed);
         crate::mm::vm::switch_mm_noirq(n.mm_ref());
         switch_bases_noirq(n);
@@ -801,7 +867,10 @@ pub fn idle_loop() -> ! {
             cpu::irq_enable();
             let addr = &pc.need_resched as *const core::sync::atomic::AtomicBool as usize;
             unsafe { core::arch::asm!("monitor", in("rax") addr, in("rcx") 0u64, in("rdx") 0u64, options(nostack)) };
-            if !pc.need_resched.load(Ordering::Acquire) && (RQ_NONEMPTY.load(Ordering::Acquire) & my_bit) == 0 {
+            if !pc.need_resched.load(Ordering::Acquire)
+                && (RQ_NONEMPTY.load(Ordering::Acquire) & my_bit) == 0
+                && !(my_cpu == 0 && crate::inet::pending())
+            {
                 unsafe { core::arch::asm!("mwait", in("rax") 0u64, in("rcx") 0u64, options(nostack)) };
             }
             woke = pc.need_resched.load(Ordering::Acquire)

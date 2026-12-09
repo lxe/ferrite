@@ -148,8 +148,7 @@ pub fn wait_until<R>(wqs: &[&WaitQueue], deadline: Option<u64>, mut cond: impl F
         if timed_out.as_ref().map(|f| f.load(core::sync::atomic::Ordering::Acquire)).unwrap_or(false) { break Err(ETIMEDOUT) }
         { let _s = crate::prof::span(crate::prof::P::Blocked); sched::schedule(); }
     };
-    cur.set_state(State::Running);
-    let _ = cur.on_cpu.compare_exchange(super::ON_CPU_WAKE_PENDING, super::ON_CPU_ON, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Relaxed);
+    cur.finish_wait();
     for w in wqs { w.remove(&cur); }
     if let Some(k) = timer { crate::time::cancel_timer(k); }
     r
@@ -167,8 +166,7 @@ pub fn wait_uninterruptible<R>(wqs: &[&WaitQueue], mut cond: impl FnMut() -> Opt
         if let Some(r) = cond() { break r }
         sched::schedule();
     };
-    cur.set_state(State::Running);
-    let _ = cur.on_cpu.compare_exchange(super::ON_CPU_WAKE_PENDING, super::ON_CPU_ON, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Relaxed);
+    cur.finish_wait();
     for w in wqs { w.remove(&cur); }
     r
 }
