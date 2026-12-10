@@ -882,6 +882,19 @@ fn parse_efifb(cmdline: &str) -> Option<(u64, u32, u32, u32)> {
     Some((phys, w, h, stride_bytes))
 }
 
+/// Parse `fb=<width>x<height>` from the kernel command line for Bochs VBE
+/// (e.g. `fb=2560x1600` for 2x HiDPI in QEMU `-vga std`).
+fn parse_vbe_size(cmdline: &str) -> Option<(u32, u32)> {
+    let arg = cmdline.split(' ').find_map(|tok| tok.strip_prefix("fb="))?;
+    let (ws, hs) = arg.split_once('x').or_else(|| arg.split_once('X'))?;
+    let w = parse_u64_auto(ws)? as u32;
+    let h = parse_u64_auto(hs)? as u32;
+    if !(640..=7680).contains(&w) || !(480..=4320).contains(&h) || (w & 7) != 0 {
+        return None;
+    }
+    Some((w, h))
+}
+
 pub fn init(cmdline: &str) {
     let (early, prev_panic) = crate::console::init_ram_ring();
 
@@ -892,22 +905,25 @@ pub fn init(cmdline: &str) {
             return;
         };
         let bar0 = &dev.bars[0];
-        let sz = (VBE_WIDTH * 4 * VBE_HEIGHT) as usize;
+        let (req_w, req_h) = parse_vbe_size(cmdline).unwrap_or((VBE_WIDTH, VBE_HEIGHT));
+        let req_sz = (req_w as usize).saturating_mul(req_h as usize).saturating_mul(4);
+        let (vw, vh) = if (bar0.size as usize) >= req_sz { (req_w, req_h) } else { (VBE_WIDTH, VBE_HEIGHT) };
+        let sz = (vw as usize) * (vh as usize) * 4;
         if !bar0.mmio || bar0.addr == 0 || (bar0.size as usize) < sz { return; }
         if unsafe { vbe_read(VBE_INDEX_ID) } < 0xB0C0 { return; }
         dev.enable();
         unsafe {
             vbe_write(VBE_INDEX_ENABLE, 0);
-            vbe_write(VBE_INDEX_XRES, VBE_WIDTH as u16);
-            vbe_write(VBE_INDEX_YRES, VBE_HEIGHT as u16);
+            vbe_write(VBE_INDEX_XRES, vw as u16);
+            vbe_write(VBE_INDEX_YRES, vh as u16);
             vbe_write(VBE_INDEX_BPP, VBE_BPP as u16);
-            vbe_write(VBE_INDEX_VIRT_WIDTH, VBE_WIDTH as u16);
-            vbe_write(VBE_INDEX_VIRT_HEIGHT, VBE_HEIGHT as u16);
+            vbe_write(VBE_INDEX_VIRT_WIDTH, vw as u16);
+            vbe_write(VBE_INDEX_VIRT_HEIGHT, vh as u16);
             vbe_write(VBE_INDEX_X_OFFSET, 0);
             vbe_write(VBE_INDEX_Y_OFFSET, 0);
             vbe_write(VBE_INDEX_ENABLE, VBE_ENABLED | VBE_LFB_ENABLED);
         }
-        ("bochs-vbe", bar0.addr, VBE_WIDTH, VBE_HEIGHT, VBE_WIDTH * 4, false)
+        ("bochs-vbe", bar0.addr, vw, vh, vw * 4, false)
     };
 
     let size = (stride_bytes as usize) * (height as usize);

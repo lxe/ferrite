@@ -1,0 +1,72 @@
+<?xml version="1.0"?>
+<labwc_config>
+  <core>
+    <decoration>server</decoration>
+    <gap>4</gap>
+  </core>
+  <theme>
+    <name>ferrite</name>
+    <cornerRadius>6</cornerRadius>
+    <font place="ActiveWindow">
+      <name>IosevkaTerm Nerd Font Mono</name>
+      <size>10</size>
+      <weight>semibold</weight>
+    </font>
+    <font place="InactiveWindow">
+      <name>IosevkaTerm Nerd Font Mono</name>
+      <size>10</size>
+    </font>
+    <font place="MenuHeader">
+      <name>IosevkaTerm Nerd Font Mono</name>
+      <size>10</size>
+      <weight>semibold</weight>
+    </font>
+    <font place="MenuItem">
+      <name>IosevkaTerm Nerd Font Mono</name>
+      <size>10</size>
+    </font>
+    <font place="OnScreenDisplay">
+      <name>IosevkaTerm Nerd Font Mono</name>
+      <size>10</size>
+    </font>
+  </theme>
+  <keyboard>
+    <default/>
+    <keybind key="W-Return">
+      <action name="Execute" command="foot"/>
+    </keybind>
+    <keybind key="W-d">
+      <action name="Execute" command="fuzzel"/>
+    </keybind>
+    <keybind key="W-b">
+      <action name="Execute" command="helium-ferrite"/>
+    </keybind>
+    <keybind key="W-S-q">
+      <action name="Close"/>
+    </keybind>
+    <keybind key="A-F4">
+      <action name="Close"/>
+    </keybind>
+    <keybind key="W-f">
+      <action name="ToggleFullscreen"/>
+    </keybind>
+    <keybind key="W-m">
+      <action name="ToggleMaximize"/>
+    </keybind>
+    <keybind key="W-S-e">
+      <action name="Exit"/>
+    </keybind>
+    <keybind key="W-S-c">
+      <action name="Reconfigure"/>
+    </keybind>
+    <keybind key="A-Tab">
+      <action name="NextWindow"/>
+    </keybind>
+    <keybind key="A-S-Tab">
+      <action name="PreviousWindow"/>
+    </keybind>
+  </keyboard>
+  <mouse>
+    <default/>
+  </mouse>
+</labwc_config>

@@ -1,26 +1,25 @@
 #!/bin/sh
-# desktop: Launch Sway on Ferrite OS.
-# When nvidia-drm is active (/dev/nvidia0 + /dev/dri/renderD128),
-# runs Sway with full GPU hardware acceleration (GBM + EGL/GLES2) at the monitor's
-# native hardware EDID mode, automatically falling back to pixman over nvidia-drm
-# if the selected GPU renderer fails to initialize.
-# Overrides: WLR_RENDERER=gles2|vulkan|pixman  FERRITE_MODE=WxH@Hz  FERRITE_SCALE=1.333333
+# desktop: Launch Sway or labwc on Ferrite OS with unified HiDPI scaling.
+# When nvidia-drm is active (/dev/nvidia0 + /dev/dri/renderD128), runs with full
+# GPU hardware acceleration (GBM + EGL/GLES2), automatically falling back to
+# pixman over nvidia-drm if the GPU renderer fails to initialize.
+#
+# Overrides (env var wins over kernel cmdline ferrite.<key>=...):
+#   FERRITE_WM=sway|labwc        (cmdline: ferrite.wm=labwc)
+#   FERRITE_SCALE=<factor>       (cmdline: ferrite.scale=2)
+#   FERRITE_MODE=WxH@Hz          (cmdline: ferrite.mode=2560x1600@120Hz)
+#   WLR_RENDERER=gles2|vulkan|pixman
 set -u
 USER_ID=$(id -u)
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$USER_ID}"
 export XDG_SESSION_TYPE=wayland
-export XDG_CURRENT_DESKTOP=sway
 export LIBSEAT_BACKEND=noop
 export FREETYPE_PROPERTIES="truetype:interpreter-version=40"
 export FC_ANTIALIAS=true
-export FC_HINTING=false
-export FC_HINTSTYLE=hintnone
 export FC_AUTOHINT=false
 export FC_RGBA=none
 export CAIRO_ANTIALIAS=gray
 export XFT_ANTIALIAS=1
-export XFT_HINTING=0
-export XFT_HINTSTYLE=hintnone
 export XFT_AUTOHINT=0
 export XFT_RGBA=none
 export GTK_THEME=Adwaita:dark
@@ -29,14 +28,49 @@ export XCURSOR_SIZE=24
 export ELECTRON_OZONE_PLATFORM_HINT=wayland
 mkdir -p -m 700 "$XDG_RUNTIME_DIR"
 
-SWAY_LOG="$XDG_RUNTIME_DIR/sway.log"
-if [ -w /var/log/ferrite-sway.log ]; then
+cmdline_opt() {
+  awk -v k="$1=" '{for (i=1; i<=NF; i++) if (index($i, k) == 1) { print substr($i, length(k)+1); exit }}' /proc/cmdline 2>/dev/null
+}
+
+WM="${FERRITE_WM:-$(cmdline_opt ferrite.wm)}"
+WM="${WM:-sway}"
+export XDG_CURRENT_DESKTOP="$WM"
+
+REQ_SCALE="${FERRITE_SCALE:-$(cmdline_opt ferrite.scale)}"
+REQ_MODE="${FERRITE_MODE:-$(cmdline_opt ferrite.mode)}"
+
+SWAY_LOG="$XDG_RUNTIME_DIR/${WM}.log"
+if [ "$WM" = sway ] && [ -w /var/log/ferrite-sway.log ]; then
   SWAY_LOG="/var/log/ferrite-sway.log"
 fi
 
+# Cohesive HiDPI scale policy: explicit override > panel geometry default.
+#  - >= 5120px wide (ultrawide 57" 7680x2160): 1.3333334 (~140 PPI)
+#  - 2560..5119px wide (4K / 2560x1600 HiDPI, incl. QEMU fb=2560x1600): 2
+#  - < 2560px wide (1280x800 / 1920x1080): 1
+resolve_scale() {
+  w="$1"
+  if [ -n "$REQ_SCALE" ]; then
+    printf '%s' "$REQ_SCALE"
+  elif [ "$w" -ge 5120 ]; then
+    printf '1.3333334'
+  elif [ "$w" -ge 2560 ]; then
+    printf '2'
+  else
+    printf '1'
+  fi
+}
+
+apply_hinting() {
+  if [ "$1" = 1 ] || [ "$1" = 1.0 ]; then
+    export FC_HINTING=true FC_HINTSTYLE=hintslight XFT_HINTING=1 XFT_HINTSTYLE=hintslight
+  else
+    export FC_HINTING=false FC_HINTSTYLE=hintnone XFT_HINTING=0 XFT_HINTSTYLE=hintnone
+  fi
+}
+
 export WLR_BACKENDS=drm,libinput WLR_DRM_DEVICES=/dev/dri/card0
 # A USB keyboard or mouse may enumerate after init starts the compositor.
-# Let libinput accept hotplug events even if no devices are present initially.
 export WLR_LIBINPUT_NO_DEVICES="${WLR_LIBINPUT_NO_DEVICES:-1}"
 
 if [ -e /dev/nvidia0 ] && [ -e /dev/dri/renderD128 ]; then
@@ -45,8 +79,6 @@ if [ -e /dev/nvidia0 ] && [ -e /dev/dri/renderD128 ]; then
   export WLR_NO_HARDWARE_CURSORS="${WLR_NO_HARDWARE_CURSORS:-1}"
   export GBM_BACKEND=nvidia-drm
   export __GLX_VENDOR_LIBRARY_NAME=nvidia
-  # Prefer the NVIDIA manifests when installed at the common paths. On
-  # other layouts let GLVND and the Vulkan loader discover their vendors.
   if [ -r /usr/share/glvnd/egl_vendor.d/10_nvidia.json ]; then
     export __EGL_VENDOR_LIBRARY_FILENAMES="${__EGL_VENDOR_LIBRARY_FILENAMES:-/usr/share/glvnd/egl_vendor.d/10_nvidia.json}"
   fi
@@ -55,9 +87,18 @@ if [ -e /dev/nvidia0 ] && [ -e /dev/dri/renderD128 ]; then
   fi
   export LIBVA_DRIVER_NAME=nvidia
   export NVD_BACKEND=direct
-  SCALE="${FERRITE_SCALE:-1.3333334}"
-  if [ -n "${FERRITE_MODE:-}" ]; then
-    printf 'output * mode %s scale %s subpixel none\n' "$FERRITE_MODE" "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
+  SCALE="${REQ_SCALE:-1.3333334}"
+  apply_hinting "$SCALE"
+  export FERRITE_ACTIVE_SCALE="$SCALE"
+  export FERRITE_ACTIVE_MODE="$REQ_MODE"
+  if [ "$WM" = labwc ]; then
+    if [ "$WLR_RENDERER" = pixman ]; then
+      unset WLR_RENDER_DRM_DEVICE GBM_BACKEND __GLX_VENDOR_LIBRARY_NAME __EGL_VENDOR_LIBRARY_FILENAMES
+    fi
+    exec labwc -C /etc/xdg/labwc "$@" 2>"$SWAY_LOG"
+  fi
+  if [ -n "$REQ_MODE" ]; then
+    printf 'output * mode %s scale %s subpixel none\n' "$REQ_MODE" "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
   else
     printf 'output * scale %s subpixel none\n' "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
   fi
@@ -67,10 +108,6 @@ if [ -e /dev/nvidia0 ] && [ -e /dev/dri/renderD128 ]; then
   fi
   sway -d --unsupported-gpu "$@" 2>"$SWAY_LOG" &
   SWAY_PID=$!
-  # Watchdog: wait for this Sway process to serve IPC requests, so a stale
-  # Wayland socket cannot make a failed compositor look ready.
-  # If GLES2 succeeds, wait normally on SWAY_PID; if it hangs or exits non-zero,
-  # preserve the full debug log and immediately fall back to pixman over nvidia-drm.
   READY=0
   SWAY_IPC="$XDG_RUNTIME_DIR/sway-ipc.$USER_ID.$SWAY_PID.sock"
   TICKS=0
@@ -103,11 +140,7 @@ if [ -e /dev/nvidia0 ] && [ -e /dev/dri/renderD128 ]; then
     RC=$?
     sync
   fi
-  # Auto-fallback: if EGL/GLES2 failed or hung during init, immediately launch pixman
-  # over nvidia-drm so the monitor lights up at native resolution with full logs saved.
-  {
-    echo "=== $WLR_RENDERER exited with rc=$RC (ready=$READY); falling back to pixman on nvidia-drm ==="
-  } >> "$SWAY_LOG"
+  echo "=== $WLR_RENDERER exited with rc=$RC (ready=$READY); falling back to pixman on nvidia-drm ===" >> "$SWAY_LOG"
   sync
   unset WLR_RENDER_DRM_DEVICE GBM_BACKEND __GLX_VENDOR_LIBRARY_NAME __EGL_VENDOR_LIBRARY_FILENAMES
   export WLR_RENDERER=pixman
@@ -117,16 +150,16 @@ else
   SIZE=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || echo 1280,800)
   W=${SIZE%,*}
   H=${SIZE#*,}
-  if [ -n "${FERRITE_SCALE:-}" ]; then
-    SCALE="$FERRITE_SCALE"
-  elif [ "$W" -ge 3200 ]; then
-    SCALE=1.3333334
-  else
-    SCALE=1
-  fi
+  SCALE=$(resolve_scale "$W")
+  apply_hinting "$SCALE"
   HZ=${FERRITE_HZ:-120}
-  MODE=${FERRITE_MODE:-${W}x${H}@${HZ}Hz}
-  printf 'output * mode %s scale %s subpixel none\n' "$MODE" "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
+  MODE=${REQ_MODE:-${W}x${H}@${HZ}Hz}
+  export FERRITE_ACTIVE_SCALE="$SCALE"
+  export FERRITE_ACTIVE_MODE="$MODE"
   export WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1
+  if [ "$WM" = labwc ]; then
+    exec labwc -C /etc/xdg/labwc "$@" 2>"$SWAY_LOG"
+  fi
+  printf 'output * mode %s scale %s subpixel none\n' "$MODE" "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
   exec sway "$@" 2>"$SWAY_LOG"
 fi

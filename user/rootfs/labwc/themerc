@@ -1,0 +1,33 @@
+# Catppuccin Mocha theme for labwc on Ferrite OS
+border.width: 2
+padding.height: 5
+window.titlebar.padding.width: 8
+window.titlebar.padding.height: 4
+
+window.active.border.color: #89b4fa
+window.inactive.border.color: #45475a
+
+window.active.title.bg.color: #1e1e2e
+window.inactive.title.bg.color: #181825
+
+window.active.label.text.color: #cdd6f4
+window.inactive.label.text.color: #6c7086
+
+window.active.button.unpressed.image.color: #cdd6f4
+window.active.button.close.unpressed.image.color: #f38ba8
+window.active.button.max.unpressed.image.color: #a6e3a1
+window.active.button.iconify.unpressed.image.color: #f9e2af
+window.inactive.button.unpressed.image.color: #585b70
+
+menu.border.width: 1
+menu.border.color: #45475a
+menu.items.bg.color: #1e1e2e
+menu.items.text.color: #cdd6f4
+menu.items.active.bg.color: #89b4fa
+menu.items.active.text.color: #11111b
+menu.separator.color: #313244
+
+osd.bg.color: #1e1e2e
+osd.border.color: #89b4fa
+osd.border.width: 2
+osd.label.text.color: #cdd6f4

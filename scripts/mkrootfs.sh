@@ -50,6 +50,10 @@ sudo install -D -m 644 user/rootfs/zshrc "$D/root/.zshrc"
 # system-wide, so every user gets the current version (per-user copies would go stale)
 sudo install -D -m 644 user/rootfs/sway.config "$D/etc/sway/config"
 sudo install -D -m 644 user/rootfs/foot.ini "$D/etc/xdg/foot/foot.ini"
+sudo install -D -m 644 user/rootfs/labwc/rc.xml "$D/etc/xdg/labwc/rc.xml"
+sudo install -D -m 644 user/rootfs/labwc/menu.xml "$D/etc/xdg/labwc/menu.xml"
+sudo install -D -m 755 user/rootfs/labwc/autostart "$D/etc/xdg/labwc/autostart"
+sudo install -D -m 644 user/rootfs/labwc/themerc "$D/usr/share/themes/ferrite/openbox-3/themerc"
 sudo rm -f "$D/root/.config/sway/config" "$D/root/.config/foot/foot.ini" # where older versions put them
 echo ferrite | sudo tee "$D/etc/hostname" >/dev/null
 # Ferrite's name and logo, kept across `pacman -Syu` (the filesystem package owns os-release)
