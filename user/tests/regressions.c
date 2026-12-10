@@ -403,6 +403,58 @@ static void test_net_ioctls_and_proc_net_dev(void) {
     CHECK("proc timer_list read", tn > 0);
     CHECK("proc timer_list version", tn > 0 && strstr(buf, "Timer List Version:") != NULL);
     CHECK("proc timer_list now_at", tn > 0 && strstr(buf, "now at ") != NULL && strstr(buf, " nsecs") != NULL);
+
+    /* 4. SOL_UDP / UDP_SEGMENT (UDP GSO) cmsg + setsockopt used by QUIC/HTTP3 */
+    int rx = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    int tx = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK("udp gso sockets", rx >= 0 && tx >= 0);
+    struct sockaddr_in lo_addr;
+    memset(&lo_addr, 0, sizeof(lo_addr));
+    lo_addr.sin_family = AF_INET;
+    lo_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK("udp gso bind", bind(rx, (struct sockaddr *)&lo_addr, sizeof(lo_addr)) == 0);
+    socklen_t alen = sizeof(lo_addr);
+    CHECK("udp gso getsockname", getsockname(rx, (struct sockaddr *)&lo_addr, &alen) == 0);
+
+    unsigned char payload[2400];
+    for (int i = 0; i < 1200; i++) payload[i] = 0x5a;
+    for (int i = 1200; i < 2400; i++) payload[i] = 0xa5;
+    struct iovec iov = { .iov_base = payload, .iov_len = sizeof(payload) };
+    union {
+        char buf[CMSG_SPACE(sizeof(uint16_t))];
+        struct cmsghdr align;
+    } cbuf;
+    memset(&cbuf, 0, sizeof(cbuf));
+    struct msghdr mh;
+    memset(&mh, 0, sizeof(mh));
+    mh.msg_name = &lo_addr;
+    mh.msg_namelen = sizeof(lo_addr);
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    mh.msg_control = cbuf.buf;
+    mh.msg_controllen = sizeof(cbuf.buf);
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+    cm->cmsg_level = IPPROTO_UDP;
+    cm->cmsg_type = 103; /* UDP_SEGMENT */
+    cm->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+    uint16_t seg = 1200;
+    memcpy(CMSG_DATA(cm), &seg, sizeof(seg));
+    CHECK("udp gso sendmsg", sendmsg(tx, &mh, 0) == 2400);
+
+    unsigned char r1[1500], r2[1500];
+    struct pollfd rp = { .fd = rx, .events = POLLIN };
+    CHECK("udp gso poll 1", poll(&rp, 1, 1000) == 1);
+    ssize_t n1 = recv(rx, r1, sizeof(r1), 0);
+    CHECK("udp gso poll 2", poll(&rp, 1, 1000) == 1);
+    ssize_t n2 = recv(rx, r2, sizeof(r2), 0);
+    CHECK("udp gso recv 2x1200", n1 == 1200 && n2 == 1200 && r1[0] == 0x5a && r1[1199] == 0x5a && r2[0] == 0xa5 && r2[1199] == 0xa5);
+
+    int gso_opt = 1200, gso_got = 0;
+    socklen_t olen = sizeof(gso_got);
+    CHECK("udp gso setsockopt", setsockopt(tx, IPPROTO_UDP, 103, &gso_opt, sizeof(gso_opt)) == 0);
+    CHECK("udp gso getsockopt", getsockopt(tx, IPPROTO_UDP, 103, &gso_got, &olen) == 0 && gso_got == 1200);
+    close(tx);
+    close(rx);
 }
 
 int main(void) {

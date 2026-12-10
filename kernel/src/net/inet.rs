@@ -38,7 +38,7 @@ const POLLRDNORM: u32 = 0x40; const POLLWRNORM: u32 = 0x100; const POLLRDHUP: u3
 const TCP_BUF: usize = 1024 * 1024;
 /// Receive buffer per connection (the window a peer can fill).
 const TCP_RCVBUF: usize = 1024 * 1024;
-const UDP_PKTS: usize = 64;
+const UDP_PKTS: usize = 256;
 const UDP_BUF: usize = 256 * 1024;
 const LISTEN_POOL: usize = 8;
 const LISTEN_BUF: usize = 64 * 1024;
@@ -505,12 +505,15 @@ fn poll() {
 /// wait-queue wakers registered in `Sock::register`.
 fn poll_locked(n: &mut Net) {
     let t = now();
-    // NAPI-style budget: a burst of frames per pass; leftovers stay pending
+    // NAPI-style budget: drain RX and multi-packet egress bursts (smoltcp emits at most
+    // one UDP datagram per socket per egress pass, and returns PollResult::None when the
+    // socket buffer wasn't previously full).
     for _ in 0..64 {
+        let tx_before = ETH_TX_PKTS.load(Ordering::Relaxed).wrapping_add(LO_PKTS.load(Ordering::Relaxed));
         let r = { let _s = crate::prof::span(crate::prof::P::IfacePoll); n.iface.poll(t, &mut n.dev, &mut n.set) };
         if let Some(d) = n.dev.0 { d.flush() }
-        if r == smoltcp::iface::PollResult::None { break }
-        if !n.dev.has_rx() { break }
+        let tx_after = ETH_TX_PKTS.load(Ordering::Relaxed).wrapping_add(LO_PKTS.load(Ordering::Relaxed));
+        if r == smoltcp::iface::PollResult::None && !n.dev.has_rx() && tx_after == tx_before { break }
     }
     if n.dev.has_rx() { PENDING.store(true, Ordering::Release); }
     // Process DHCPv4 lease events (when booted with `ip=dhcp`)
@@ -799,6 +802,7 @@ struct St {
     sndbuf_set: bool,
     rcvtimeo: u64,
     sndtimeo: u64,
+    udp_gso: u16,
     opts: BTreeMap<(i32, i32), Vec<u8>>,
 }
 
@@ -1568,10 +1572,14 @@ impl Sock {
     }
 
     fn send(&self, src: &dyn In, to: Option<Peer>, flags: u32, nonblock: bool) -> KResult<usize> {
+        self.send_gso(src, to, flags, nonblock, None)
+    }
+
+    fn send_gso(&self, src: &dyn In, to: Option<Peer>, flags: u32, nonblock: bool, gso_cmsg: Option<u16>) -> KResult<usize> {
         let _s = crate::prof::span(crate::prof::P::Send);
         let len = src.len();
         if self.ty == SOCK_DGRAM {
-            let (h, dst) = {
+            let (h, dst, gso) = {
                 let mut st = self.st.lock();
                 let dst = match to {
                     Some(Peer::V4(a, p)) => {
@@ -1590,9 +1598,10 @@ impl Sock {
                         ep
                     }
                 };
-                (self.udp_bind(&mut st)?, dst)
+                (self.udp_bind(&mut st)?, dst, gso_cmsg.unwrap_or(st.udp_gso))
             };
-            if len > 65507 { return Err(EMSGSIZE) }
+            let max_len = if gso > 0 { 65535 } else { 65507 };
+            if len > max_len { return Err(EMSGSIZE) }
             // small datagrams go through the stack, not the heap
             let mut small = core::mem::MaybeUninit::<[u8; 2048]>::uninit();
             let mut big = Vec::new();
@@ -1601,16 +1610,41 @@ impl Sock {
             } else { big.resize(len, 0); &mut big };
             src.get(0, data)?;
             let data = &*data;
-            let r = wait_until(&[&*self.wq], None, || {
-                match self.with_net(|n| n.set.get_mut::<udp::Socket>(h).send_slice(data, dst)) {
-                    Ok(Ok(())) => Some(Ok(len)),
-                    Ok(Err(udp::SendError::BufferFull)) => if nonblock { Some(Err(EAGAIN)) } else { None },
-                    Ok(Err(udp::SendError::Unaddressable)) => Some(Err(ENETUNREACH)),
-                    Err(e) => Some(Err(e)),
+            let seg = if gso > 0 && len > gso as usize { gso as usize } else { len.max(1) };
+            let mut off = 0usize;
+            loop {
+                let end = (off + seg).min(len);
+                let chunk = &data[off..end];
+                let mut flushed = false;
+                let res = wait_until(&[&*self.wq], None, || {
+                    match self.with_net(|n| n.set.get_mut::<udp::Socket>(h).send_slice(chunk, dst)) {
+                        Ok(Ok(())) => Some(Ok(())),
+                        Ok(Err(udp::SendError::BufferFull)) => {
+                            if !flushed {
+                                flushed = true;
+                                self.flush_net();
+                                if let Ok(Ok(())) = self.with_net(|n| n.set.get_mut::<udp::Socket>(h).send_slice(chunk, dst)) {
+                                    return Some(Ok(()));
+                                }
+                            }
+                            if nonblock { Some(Err(EAGAIN)) } else { None }
+                        }
+                        Ok(Err(udp::SendError::Unaddressable)) => Some(Err(ENETUNREACH)),
+                        Err(e) => Some(Err(e)),
+                    }
+                })?;
+                if let Err(e) = res {
+                    if off > 0 {
+                        { let _s = crate::prof::span(crate::prof::P::SendFlush); self.flush_net(); }
+                        return Ok(off);
+                    }
+                    return Err(e);
                 }
-            })?;
+                off = end;
+                if off >= len { break }
+            }
             { let _s = crate::prof::span(crate::prof::P::SendFlush); self.flush_net(); }
-            return r;
+            return Ok(len);
         }
         // Direct 2-copy L2-hot loopback send fast path
         if self.is_loop.load(Ordering::Acquire) {
@@ -1960,6 +1994,12 @@ impl Sock {
                 st.keepidle = v;
             }
             (6, 5) | (6, 6) => { let v = int()?; if v < 1 { return Err(EINVAL) } }          // TCP_KEEPINTVL / KEEPCNT
+            (17, 103) => {                                                                   // SOL_UDP, UDP_SEGMENT (GSO)
+                if self.ty != SOCK_DGRAM { return Err(ENOPROTOOPT) }
+                let v = int()?;
+                if !(0..=65507).contains(&v) { return Err(EINVAL) }
+                st.udp_gso = v as u16;
+            }
             (1, _) | (0, _) | (6, _) | (41, _) => { int().or(Ok::<i32, Errno>(0))?; }        // accepted, remembered below
             _ => return Err(ENOPROTOOPT),
         }
@@ -1990,6 +2030,7 @@ impl Sock {
             (6, 1) => i(st.nodelay as i32),
             (6, 2) => i(1460),                                                  // TCP_MAXSEG
             (6, 4) => i(st.keepidle),
+            (17, 103) => i(st.udp_gso as i32),                                  // SOL_UDP, UDP_SEGMENT
             _ => st.opts.get(&(level, opt)).cloned().unwrap_or_else(|| i(0)),
         })
     }
@@ -2086,12 +2127,42 @@ fn install(s: Arc<Sock>, flags: u32) -> KResult<i32> {
 }
 pub fn install_new(s: Arc<Sock>, flags: u32) -> KResult<i32> { install(s, flags) }
 
+fn parse_udp_gso_cmsg(ctl_ptr: u64, ctl_len: usize) -> KResult<Option<u16>> {
+    if ctl_ptr == 0 || ctl_len < 16 { return Ok(None) }
+    let cap = ctl_len.min(4096);
+    let mut stack = [0u8; 256];
+    let mut heap = Vec::new();
+    let slice: &mut [u8] = if cap <= stack.len() {
+        &mut stack[..cap]
+    } else {
+        heap.resize(cap, 0);
+        &mut heap
+    };
+    uaccess::copy_from_user(slice, ctl_ptr)?;
+    let mut off = 0usize;
+    let mut gso = None;
+    while off + 16 <= slice.len() {
+        let cmsg_len = usize::from_ne_bytes(slice[off..off + 8].try_into().unwrap());
+        if cmsg_len < 16 || off + cmsg_len > slice.len() { break }
+        let level = i32::from_ne_bytes(slice[off + 8..off + 12].try_into().unwrap());
+        let ty = i32::from_ne_bytes(slice[off + 12..off + 16].try_into().unwrap());
+        if level == 17 && ty == 103 && cmsg_len >= 18 { // SOL_UDP, UDP_SEGMENT
+            gso = Some(u16::from_ne_bytes([slice[off + 16], slice[off + 17]]));
+        }
+        let step = (cmsg_len + 7) & !7; // CMSG_ALIGN on x86-64
+        if step == 0 { break }
+        off += step;
+    }
+    Ok(gso)
+}
+
 fn sendmsg(s: &Sock, mh: u64, flags: u32, nb: bool) -> KResult<usize> {
     let h: [u64; 7] = uaccess::read(mh)?;
     let iov = Iov::read(h[2], h[3] as usize)?;
     let to = if h[0] != 0 && h[1] != 0 { Some(read_sockaddr(h[0], h[1] as u32)?) } else { None };
+    let gso = if s.ty == SOCK_DGRAM { parse_udp_gso_cmsg(h[4], h[5] as usize)? } else { None };
     let _ = copy_in;
-    s.send(&iov, to, flags, nb)
+    s.send_gso(&iov, to, flags, nb, gso)
 }
 
 fn recvmsg(s: &Sock, mh: u64, flags: u32, nb: bool) -> KResult<usize> {
