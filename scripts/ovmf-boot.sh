@@ -7,8 +7,8 @@
 # Usage: ovmf-boot.sh [options] [INITRAMFS] [extra kernel args]
 #   INITRAMFS defaults to $INITRD, else build/initramfs.cpio; make one with
 #   scripts/mkinitramfs.sh (compare.sh's is build/cmp/tests.cpio). A name
-#   ending in .zst (zstd) goes on the ESP as initramfs.cpio.zst and the loader
-#   decompresses it.
+#   ending in .zst (zstd) or .gz (gzip) goes on the ESP as initramfs.cpio.zst
+#   or initramfs.cpio.gz and the kernel decompresses it.
 # Options (each also settable through the environment variable in brackets):
 #   --tcg            TCG instead of KVM (slow)                  [ACCEL=tcg]
 #   --smp N          CPUs (default 1)                           [SMP]
@@ -82,6 +82,7 @@ make_esp() {
   objcopy --strip-debug "$KERNEL" "$ESP/EFI/ferrite/ferrite"
   case "$RD" in
     *.zst) cp "$RD" "$ESP/EFI/ferrite/initramfs.cpio.zst" ;;
+    *.gz) cp "$RD" "$ESP/EFI/ferrite/initramfs.cpio.gz" ;;
     *) cp "$RD" "$ESP/EFI/ferrite/initramfs.cpio" ;;
   esac
   printf '%s\n' "$APPEND" > "$ESP/EFI/ferrite/cmdline.txt"

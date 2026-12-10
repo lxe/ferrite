@@ -42,7 +42,7 @@ Ferrite runs unmodified Linux x86_64 userspace binaries — `zsh`, `curl`, `rust
   - Native xHCI 1.1 host controller driver (MSI/MSI-X, Control, auto-rearming Interrupt IN, 64 KiB scatter-gather chained Bulk TRBs, HS multi-packet Isochronous, USB Hub class `0x09` with nested TT routing, and runtime hotplug attach/detach via `kworker`).
   - USB Core + `/sys/bus/usb/devices/*` (`lsusb`), Linux `evdev` (`/dev/input/eventN`, `evtest`), USB HID keyboard/mouse/tablet (wired to both `evdev` and interactive console TTY with `Ctrl-C`/`SIGINT`), and USB Mass Storage BOT+SCSI (`/dev/sda`).
 - **UEFI Bootloader & Bare-Metal Readiness**
-  - Standalone `uefi-rs` loader (`loader/`) with `zstd` initramfs decompression, GOP framebuffer handoff, E820 conversion, and PVH trampoline (`scripts/ovmf-boot.sh`).
+  - Standalone `uefi-rs` loader (`loader/`) with GOP framebuffer handoff, E820 conversion, and PVH trampoline (`scripts/ovmf-boot.sh`), plus in-kernel plain / `zstd` / `gzip` initramfs decompression (`fs/cpio.rs`).
   - 128 GiB MMIO-hole-safe memory map, ACPI FADT `PM1a_CNT`/`_S5_` poweroff + `RESET_REG` reboot, Intel VT-d DMAR PMR teardown, xAPIC→x2APIC transition, CPUID-guarded `PCID`/`INVPCID`, warm-reset RAM panic log ring, port `0x80` POST codes, and a hard PCI safety blocklist.
 - **NVIDIA GPU & CUDA Stack**
   - Direct Rust OS layer for NVIDIA RM (`--features nvidia`, `kernel/src/nvidia/`) linking `nv-kernel.o` with native DRM/KMS/GEM (`nvidia/drm_nv/`), `/dev/nvidiactl`, `/dev/nvidia0`, and `/dev/nvidia-uvm` — verified on bare-metal RTX 5090 for Wayland/Sway, OpenGL ES, Vulkan, NVDEC, and CUDA.
@@ -54,7 +54,7 @@ Ferrite runs unmodified Linux x86_64 userspace binaries — `zsh`, `curl`, `rust
 
 Ferrite is a single monolithic kernel mapped into the upper half of every address space, with all physical RAM direct-mapped at `0xffff_8000_0000_0000`.
 
-- **Boot & Entry (`kernel/src/arch/`, `loader/`):** Under QEMU, Ferrite boots directly via Xen PVH (`-kernel`). On UEFI/OVMF, `loader/` loads the kernel ELF and (optionally `.zst`-compressed) initramfs from `\EFI\ferrite\`, records the UEFI memory map, ACPI RSDP, and GOP framebuffer (`efifb=...`), exits boot services, and jumps to the exact same PVH entry point via a low-memory trampoline.
+- **Boot & Entry (`kernel/src/arch/`, `loader/`):** Under QEMU, Ferrite boots directly via Xen PVH (`-kernel`), with in-kernel detection and decompression of plain, `.zst`, and `.gz` initramfs archives. On UEFI/OVMF, `loader/` loads the kernel ELF and initramfs from `\EFI\ferrite\`, records the UEFI memory map, ACPI RSDP, and GOP framebuffer (`efifb=...`), exits boot services, and jumps to the exact same PVH entry point via a low-memory trampoline.
 - **Traps & Syscalls (`arch/syscall.rs`, `arch/trap.rs`, `syscall/`):** Syscalls, exceptions, and IRQs save a unified `TrapFrame`. Fast syscalls return via `SYSRET` and check a single per-thread pending-work word; `execve` and signal delivery fall back to `IRET`.
 - **Memory (`mm/`):** Global buddy allocator with per-page refcounts, 4-level paging with `PCID`/`INVPCID`, `ioremap` (UC/WC), `vmalloc`, and per-process B-tree VMA tables with `rep movsb` fault-handled user copies.
 - **Scheduling (`task/`):** Per-CPU run queues with work stealing, tickless TSC-deadline preemption, futex waitqueues, and P/E-core-aware scheduling.
@@ -65,7 +65,7 @@ Ferrite is a single monolithic kernel mapped into the upper half of every addres
 | Path | Description |
 |---|---|
 | [kernel/](kernel/) | `no_std` x86_64 Rust kernel (`arch`, `mm`, `task`, `fs`, `syscall`, `net`, `nvme`, `sound`, `usb`, `nvidia`, `nv_rs`) |
-| [loader/](loader/) | Standalone `x86_64-unknown-uefi` bootloader (`uefi-rs` + `ruzstd`) handing off to PVH |
+| [loader/](loader/) | Standalone `x86_64-unknown-uefi` bootloader (`uefi-rs`) handing off to PVH |
 | [vdso/](vdso/) | Userspace vDSO (`clock_gettime`, `gettimeofday`, `time`, `getcpu`, `getrandom`) |
 | [third_party/smoltcp/](third_party/smoltcp/) | Thin `smoltcp` fork with per-address neighbor-discovery rate limiting |
 | [user/](user/) | Deterministic syscall tests, shell suites, microbenchmarks, and ALSA C regression tests |

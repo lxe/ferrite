@@ -2,16 +2,17 @@
 //! PVH entry point QEMU's `-kernel` uses.
 //!
 //! From the volume it was loaded from it reads:
-//!   \EFI\ferrite\ferrite         kernel ELF (required)
-//!   \EFI\ferrite\initramfs.cpio.zst  zstd initramfs, decompressed here
-//!   \EFI\ferrite\initramfs.cpio  plain initramfs, used when there is no .zst
-//!                                (optional: no module if neither exists)
-//!   \EFI\ferrite\cmdline.txt     kernel command line (optional: empty), unless
-//!                                the boot manager passed options (a systemd-boot
-//!                                entry's `options` line), which win
+//!   \EFI\ferrite\ferrite             kernel ELF (required)
+//!   \EFI\ferrite\initramfs.cpio.zst  zstd initramfs (decompressed by the kernel)
+//!   \EFI\ferrite\initramfs.cpio.gz   gzip initramfs (decompressed by the kernel)
+//!   \EFI\ferrite\initramfs.cpio      plain initramfs (fallback; optional: no module
+//!                                    if none exist)
+//!   \EFI\ferrite\cmdline.txt         kernel command line (optional: empty), unless
+//!                                    the boot manager passed options (a systemd-boot
+//!                                    entry's `options` line), which win
 //!
 //! Then it loads the kernel's PT_LOAD segments at their physical addresses,
-//! puts the uncompressed initramfs below 4 GiB if it fits (above otherwise),
+//! puts the initramfs module below 4 GiB if it fits (above otherwise),
 //! builds a PVH `hvm_start_info` (cmdline,
 //! one module, ACPI RSDP, E820 map converted from the UEFI memory map),
 //! appends `efifb=<base>,<width>,<height>,<stride>,<bgrx|rgbx>` for the GOP
@@ -30,7 +31,6 @@ extern crate alloc;
 mod elf;
 mod pvh;
 mod trampoline;
-mod zst;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -46,6 +46,7 @@ use uefi::{CStr16, cstr16, println};
 
 const KERNEL_PATH: &CStr16 = cstr16!("\\EFI\\ferrite\\ferrite");
 const INITRD_PATH: &CStr16 = cstr16!("\\EFI\\ferrite\\initramfs.cpio");
+const INITRD_GZ_PATH: &CStr16 = cstr16!("\\EFI\\ferrite\\initramfs.cpio.gz");
 const INITRD_ZST_PATH: &CStr16 = cstr16!("\\EFI\\ferrite\\initramfs.cpio.zst");
 const CMDLINE_PATH: &CStr16 = cstr16!("\\EFI\\ferrite\\cmdline.txt");
 
@@ -117,15 +118,19 @@ fn prepare() -> Result<Prepared, String> {
     let kpath: &CStr16 = custom_kpath.as_deref().unwrap_or(KERNEL_PATH);
     let kernel = read_file(&mut root, kpath)?.ok_or_else(|| alloc::format!("{kpath} not found"))?;
     println!("ferrite-loader: read {} ({} bytes)", kpath, kernel.len());
-    // initramfs.cpio.zst wins over initramfs.cpio when both are present
+    // Prefer compressed initramfs (.zst, then .gz) over plain .cpio; the kernel
+    // inspects magic bytes and decompresses in kernel space.
     let t = Timer::start();
-    let (initrd, compressed) = match read_file(&mut root, INITRD_ZST_PATH)? {
-        Some(d) => (Some(d), true),
-        None => (read_file(&mut root, INITRD_PATH)?, false),
-    };
+    let mut initrd: Option<(&CStr16, Vec<u8>)> = None;
+    for path in [INITRD_ZST_PATH, INITRD_GZ_PATH, INITRD_PATH] {
+        if let Some(d) = read_file(&mut root, path)? {
+            initrd = Some((path, d));
+            break;
+        }
+    }
     match &initrd {
-        Some(d) => println!("ferrite-loader: read {} ({} bytes) {}", if compressed { INITRD_ZST_PATH } else { INITRD_PATH }, d.len(), t.rate(d.len())),
-        None => println!("ferrite-loader: warning: no {} or {}, booting without an initramfs", INITRD_ZST_PATH, INITRD_PATH),
+        Some((path, d)) => println!("ferrite-loader: read {} ({} bytes) {}", path, d.len(), t.rate(d.len())),
+        None => println!("ferrite-loader: warning: no initramfs found, booting without an initramfs"),
     }
     let cmdline_file = read_file(&mut root, CMDLINE_PATH)?;
     if cmdline_file.is_none() { println!("ferrite-loader: warning: {} not found, empty cmdline", CMDLINE_PATH) }
@@ -154,14 +159,7 @@ fn prepare() -> Result<Prepared, String> {
     // kernel only touches it through its direct map, after mm::paging::init
     // has mapped all of RAM, so above 4 GiB is fine (see kmain).
     let (rd_pa, rd_len) = match initrd {
-        Some(d) if !d.is_empty() && compressed => {
-            let t = Timer::start();
-            let (pa, len) = zst::decompress(&d)?;
-            println!("ferrite-loader: decompressed {} -> {len} bytes {} (output rate)", d.len(), t.rate(len as usize));
-            println!("ferrite-loader: initramfs at {pa:#x}-{:#x}", pa + len);
-            (pa, len)
-        }
-        Some(d) if !d.is_empty() => {
+        Some((_, d)) if !d.is_empty() => {
             let pa = alloc_pages_prefer_low(d.len().div_ceil(PAGE as usize), "initramfs")?;
             unsafe { core::ptr::copy_nonoverlapping(d.as_ptr(), pa as *mut u8, d.len()) };
             println!("ferrite-loader: initramfs at {pa:#x}-{:#x}", pa + d.len() as u64);
@@ -310,12 +308,6 @@ pub(crate) fn alloc_pages_prefer_low(pages: usize, what: &str) -> Result<u64, St
         }
     }
     Err(alloc::format!("no {} MiB of contiguous memory for the {what}", pages / 256))
-}
-
-pub(crate) fn free_pages(pa: u64, pages: usize) {
-    if let Some(p) = core::ptr::NonNull::new(pa as *mut u8) {
-        let _ = unsafe { boot::free_pages(p, pages) };
-    }
 }
 
 /// Wall-clock timing from the TSC, calibrated once against the firmware's

@@ -15,7 +15,6 @@ test = false
 bench = false
 
 [dependencies]
-ruzstd = { version = "0.9.1", default-features = false, features = ["hash"] }
 uefi = { version = "0.41.0", features = ["alloc", "global_allocator", "panic_handler"] }
 
 [profile.dev]

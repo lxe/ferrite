@@ -235,7 +235,7 @@ impl ProcDir {
     fn names(&self) -> Vec<Vec<u8>> {
         match &self.kind {
             DirKind::Root => {
-                let mut v: Vec<Vec<u8>> = ["self", "thread-self", "meminfo", "cpuinfo", "uptime", "loadavg", "mounts", "filesystems", "version", "stat", "sys", "cmdline", "devices", "modules", "kmsg", "prof", "pgo"]
+                let mut v: Vec<Vec<u8>> = ["self", "thread-self", "meminfo", "cpuinfo", "uptime", "loadavg", "mounts", "filesystems", "version", "stat", "sys", "cmdline", "devices", "modules", "kmsg", "timer_list", "prof", "pgo"]
                     .iter().map(|s| s.as_bytes().to_vec()).collect();
                 for e in EXTRA.lock().iter() { v.push(e.0.as_bytes().to_vec()); }
                 for (vpid, _) in self.pid_ns.all_procs() { v.push(format!("{}", vpid).into_bytes()); }
@@ -339,6 +339,7 @@ impl Inode for ProcDir {
                     "devices" => ProcFile::new(0o444, Box::new(|| Ok(format!("Character devices:\n  1 mem\n  4 /dev/vc/0\n  4 tty\n  4 ttyS\n  5 /dev/tty\n  5 /dev/console\n{}\nBlock devices:\n", super::dev::chrdev_lines()).into_bytes()))),
                     "modules" => ProcFile::new(0o444, Box::new(|| Ok(Vec::new()))),
                     "kmsg" => ProcFile::new(0o400, Box::new(|| Ok(crate::console::kmsg_snapshot()))),
+                    "timer_list" => ProcFile::new(0o400, Box::new(|| Ok(crate::time::timer_list_snapshot()))),
                     "prof" => Arc::new(ProfFile { ino: alloc_ino() }),
                     "pgo" => Arc::new(PgoFile { ino: alloc_ino(), cached: crate::sync::SpinLock::new(None) }),
                     "sys" => self.child_dir(DirKind::Sys(&["kernel", "vm", "fs", "net"]), me),

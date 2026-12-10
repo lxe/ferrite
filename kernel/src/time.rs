@@ -195,3 +195,63 @@ pub fn timer_irq() {
     }
     reprogram_local();
 }
+
+/// Render a Linux-compatible `/proc/timer_list` snapshot (`Timer List Version`,
+/// `now at <ns> nsecs`, per-CPU LAPIC deadlines, and active global timers).
+pub fn timer_list_snapshot() -> alloc::vec::Vec<u8> {
+    use core::fmt::Write as _;
+    let now_ns = now();
+    let (keys, net_dl) = {
+        let t = TIMERS.lock();
+        let keys: alloc::vec::Vec<TimerKey> = t.map.keys().copied().collect();
+        (keys, t.net)
+    };
+    let ncpus = crate::arch::smp::online_cpus() as usize;
+    let mut s = alloc::string::String::new();
+    let _ = writeln!(s, "Timer List Version: v0.11");
+    let _ = writeln!(s, "HRTIMER_MAX_CLOCK_BASES: 8");
+    let _ = writeln!(s, "now at {} nsecs", now_ns);
+    for c in 0..ncpus {
+        let p = crate::arch::smp::percpu_of(c);
+        let (armed, slice_end) = if !p.is_null() {
+            let pc = unsafe { &*p };
+            (pc.timer_armed.load(Ordering::Relaxed), pc.slice_end.load(Ordering::Relaxed))
+        } else if c == 0 {
+            let pc = crate::arch::gdt::percpu();
+            (pc.timer_armed.load(Ordering::Relaxed), pc.slice_end.load(Ordering::Relaxed))
+        } else {
+            (u64::MAX, u64::MAX)
+        };
+        let _ = writeln!(s, "\ncpu: {}", c);
+        let _ = writeln!(s, " clock 0:");
+        let _ = writeln!(s, "  .base:       0000000000000000");
+        let _ = writeln!(s, "  .index:      0");
+        let _ = writeln!(s, "  .resolution: 1 nsecs");
+        let _ = writeln!(s, "  .offset:     0 nsecs");
+        let _ = writeln!(s, "active timers:");
+        let mut idx = 0usize;
+        if c == 0 {
+            for &(dl, seq) in &keys {
+                let rel = dl.saturating_sub(now_ns);
+                let _ = writeln!(s, " #{}: <{:016x}>, ferrite_timer, S:01", idx, seq);
+                let _ = writeln!(s, " # expires at {}-{} nsecs [in {} to {} nsecs]", dl, dl, rel, rel);
+                idx += 1;
+            }
+            if net_dl != u64::MAX {
+                let rel = net_dl.saturating_sub(now_ns);
+                let _ = writeln!(s, " #{}: <0000000000000000>, inet_timer, S:01", idx);
+                let _ = writeln!(s, " # expires at {}-{} nsecs [in {} to {} nsecs]", net_dl, net_dl, rel, rel);
+                idx += 1;
+            }
+        }
+        if slice_end != u64::MAX {
+            let rel = slice_end.saturating_sub(now_ns);
+            let _ = writeln!(s, " #{}: <{:016x}>, sched_slice, S:01", idx, c);
+            let _ = writeln!(s, " # expires at {}-{} nsecs [in {} to {} nsecs]", slice_end, slice_end, rel, rel);
+        }
+        let exp = if armed == u64::MAX { i64::MAX as u64 } else { armed };
+        let _ = writeln!(s, "  .expires_next   : {} nsecs", exp);
+        let _ = writeln!(s, "  .hres_active    : 1");
+    }
+    s.into_bytes()
+}

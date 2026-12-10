@@ -393,6 +393,16 @@ static void test_net_ioctls_and_proc_net_dev(void) {
     strcpy(ifr.ifr_name, "nosuchif99");
     CHECK("SIOCGIFTXQLEN ENODEV", ioctl(s, SIOCGIFTXQLEN, &ifr) == -1 && errno == ENODEV);
     close(s);
+
+    /* 3. /proc/timer_list header and nanosecond clock */
+    int tfd = open("/proc/timer_list", O_RDONLY);
+    CHECK("proc timer_list open", tfd >= 0);
+    memset(buf, 0, sizeof(buf));
+    ssize_t tn = read(tfd, buf, sizeof(buf) - 1);
+    close(tfd);
+    CHECK("proc timer_list read", tn > 0);
+    CHECK("proc timer_list version", tn > 0 && strstr(buf, "Timer List Version:") != NULL);
+    CHECK("proc timer_list now_at", tn > 0 && strstr(buf, "now at ") != NULL && strstr(buf, " nsecs") != NULL);
 }
 
 int main(void) {
