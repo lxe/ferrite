@@ -166,9 +166,9 @@ EOF
   chown "1000:$DEF_GID" /dev/ttyS0 /dev/console 2>/dev/null || true
   chmod 0600 /dev/ttyS0 /dev/console 2>/dev/null || true
   mkdir -p /var/log
-  touch /var/log/ferrite-sway.log /var/log/ferrite-desktop.log
-  chown "1000:$DEF_GID" /var/log/ferrite-sway.log /var/log/ferrite-desktop.log
-  chmod 0640 /var/log/ferrite-sway.log /var/log/ferrite-desktop.log
+  touch /var/log/ferrite-sway.log /var/log/ferrite-labwc.log /var/log/ferrite-desktop.log
+  chown "1000:$DEF_GID" /var/log/ferrite-sway.log /var/log/ferrite-labwc.log /var/log/ferrite-desktop.log
+  chmod 0640 /var/log/ferrite-sway.log /var/log/ferrite-labwc.log /var/log/ferrite-desktop.log
 
   login_as_user() {
     setsid -c chroot --userspec="$DEF_USER:$DEF_GID" / \

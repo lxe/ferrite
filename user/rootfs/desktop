@@ -42,6 +42,8 @@ REQ_MODE="${FERRITE_MODE:-$(cmdline_opt ferrite.mode)}"
 SWAY_LOG="$XDG_RUNTIME_DIR/${WM}.log"
 if [ "$WM" = sway ] && [ -w /var/log/ferrite-sway.log ]; then
   SWAY_LOG="/var/log/ferrite-sway.log"
+elif [ "$WM" = labwc ] && [ -w /var/log/ferrite-labwc.log ]; then
+  SWAY_LOG="/var/log/ferrite-labwc.log"
 fi
 
 # Cohesive HiDPI scale policy: explicit override > panel geometry default.
@@ -94,8 +96,49 @@ if [ -e /dev/nvidia0 ] && [ -e /dev/dri/renderD128 ]; then
   if [ "$WM" = labwc ]; then
     if [ "$WLR_RENDERER" = pixman ]; then
       unset WLR_RENDER_DRM_DEVICE GBM_BACKEND __GLX_VENDOR_LIBRARY_NAME __EGL_VENDOR_LIBRARY_FILENAMES
+      exec labwc -d -C /etc/xdg/labwc "$@" 2>"$SWAY_LOG"
     fi
-    exec labwc -C /etc/xdg/labwc "$@" 2>"$SWAY_LOG"
+    # Clean any stale Wayland sockets before launching so readiness checks this instance.
+    rm -f "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null || true
+    labwc -d -C /etc/xdg/labwc "$@" 2>"$SWAY_LOG" &
+    LABWC_PID=$!
+    READY=0
+    TICKS=0
+    while [ "$TICKS" -lt 32 ]; do
+      for sock in "$XDG_RUNTIME_DIR"/wayland-[0-9]*; do
+        [ -S "$sock" ] || continue
+        if WAYLAND_DISPLAY=$(basename "$sock") timeout 0.2 wlr-randr >/dev/null 2>&1; then
+          READY=1
+          break 2
+        fi
+      done
+      if ! kill -0 "$LABWC_PID" 2>/dev/null; then
+        break
+      fi
+      sleep 0.25
+      TICKS=$((TICKS + 1))
+    done
+    if [ "$READY" -eq 1 ]; then
+      sync
+      wait "$LABWC_PID"
+      RC=$?
+      sync
+      [ "$RC" -eq 0 ] && exit 0
+    else
+      if kill -0 "$LABWC_PID" 2>/dev/null; then
+        echo "=== $WLR_RENDERER timed out waiting for labwc Wayland output; killing pid=$LABWC_PID ===" >> "$SWAY_LOG"
+        sync
+        kill -9 "$LABWC_PID" 2>/dev/null || true
+      fi
+      wait "$LABWC_PID" 2>/dev/null
+      RC=$?
+      sync
+    fi
+    echo "=== $WLR_RENDERER exited with rc=$RC (ready=$READY); falling back to pixman on nvidia-drm ===" >> "$SWAY_LOG"
+    sync
+    unset WLR_RENDER_DRM_DEVICE GBM_BACKEND __GLX_VENDOR_LIBRARY_NAME __EGL_VENDOR_LIBRARY_FILENAMES
+    export WLR_RENDERER=pixman
+    exec labwc -d -C /etc/xdg/labwc "$@" 2>>"$SWAY_LOG"
   fi
   if [ -n "$REQ_MODE" ]; then
     printf 'output * mode %s scale %s subpixel none\n' "$REQ_MODE" "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
