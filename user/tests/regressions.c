@@ -7,11 +7,14 @@
 #include "common.h"
 #include <fcntl.h>
 #include <grp.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -317,6 +320,81 @@ static void test_timerfd_time_max_and_rearm(void) {
     close(cfd);
 }
 
+static void test_net_ioctls_and_proc_net_dev(void) {
+    /* 1. /proc/net/dev header and lo row */
+    int fd = open("/proc/net/dev", O_RDONLY);
+    CHECK("proc net dev open", fd >= 0);
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    CHECK("proc net dev read", n > 0);
+    if (n > 0) buf[n] = '\0';
+    CHECK("proc net dev header", n > 0 && strncmp(buf, "Inter-|", 7) == 0);
+    CHECK("proc net dev lo", n > 0 && strstr(buf, "lo:") != NULL);
+
+    /* 2. SIOCGIFCONF, SIOCGIFTXQLEN, SIOCGIFADDR/NETMASK/MTU/HWADDR/INDEX/NAME */
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK("net ioctl sock", s >= 0);
+
+    /* Ensure lo is UP (in bare initramfs Linux leaves lo down until IFF_UP is set,
+     * which triggers kernel auto-assignment of 127.0.0.1/8). */
+    struct ifreq up;
+    memset(&up, 0, sizeof(up));
+    strcpy(up.ifr_name, "lo");
+    CHECK("SIOCGIFFLAGS lo", ioctl(s, SIOCGIFFLAGS, &up) == 0);
+    up.ifr_flags |= IFF_UP;
+    CHECK("SIOCSIFFLAGS lo up", ioctl(s, SIOCSIFFLAGS, &up) == 0);
+
+    struct ifreq ifrs[32];
+    struct ifconf ifc = { .ifc_len = sizeof(ifrs), .ifc_req = ifrs };
+    CHECK("SIOCGIFCONF", ioctl(s, SIOCGIFCONF, &ifc) == 0 && ifc.ifc_len >= (int)sizeof(struct ifreq));
+    int found_lo = 0;
+    for (int i = 0; i < ifc.ifc_len / (int)sizeof(struct ifreq); i++) {
+        if (strcmp(ifrs[i].ifr_name, "lo") == 0) {
+            struct sockaddr_in *sin = (struct sockaddr_in *)&ifrs[i].ifr_addr;
+            if (sin->sin_family == AF_INET && ntohl(sin->sin_addr.s_addr) == 0x7f000001U)
+                found_lo = 1;
+        }
+    }
+    CHECK("SIOCGIFCONF has lo 127.0.0.1", found_lo == 1);
+
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    strcpy(ifr.ifr_name, "lo");
+    CHECK("SIOCGIFTXQLEN lo", ioctl(s, SIOCGIFTXQLEN, &ifr) == 0 && ifr.ifr_qlen >= 0);
+
+    memset(&ifr, 0, sizeof(ifr));
+    strcpy(ifr.ifr_name, "lo");
+    CHECK("SIOCGIFMTU lo", ioctl(s, SIOCGIFMTU, &ifr) == 0 && ifr.ifr_mtu == 65536);
+
+    memset(&ifr, 0, sizeof(ifr));
+    strcpy(ifr.ifr_name, "lo");
+    CHECK("SIOCGIFADDR lo", ioctl(s, SIOCGIFADDR, &ifr) == 0 &&
+          ntohl(((struct sockaddr_in *)&ifr.ifr_addr)->sin_addr.s_addr) == 0x7f000001U);
+
+    memset(&ifr, 0, sizeof(ifr));
+    strcpy(ifr.ifr_name, "lo");
+    CHECK("SIOCGIFNETMASK lo", ioctl(s, SIOCGIFNETMASK, &ifr) == 0 &&
+          ntohl(((struct sockaddr_in *)&ifr.ifr_netmask)->sin_addr.s_addr) == 0xff000000U);
+
+    memset(&ifr, 0, sizeof(ifr));
+    strcpy(ifr.ifr_name, "lo");
+    CHECK("SIOCGIFHWADDR lo", ioctl(s, SIOCGIFHWADDR, &ifr) == 0 && ifr.ifr_hwaddr.sa_family == 772);
+
+    memset(&ifr, 0, sizeof(ifr));
+    strcpy(ifr.ifr_name, "lo");
+    CHECK("SIOCGIFINDEX lo", ioctl(s, SIOCGIFINDEX, &ifr) == 0 && ifr.ifr_ifindex == 1);
+
+    memset(&ifr, 0, sizeof(ifr));
+    ifr.ifr_ifindex = 1;
+    CHECK("SIOCGIFNAME 1", ioctl(s, SIOCGIFNAME, &ifr) == 0 && strcmp(ifr.ifr_name, "lo") == 0);
+
+    memset(&ifr, 0, sizeof(ifr));
+    strcpy(ifr.ifr_name, "nosuchif99");
+    CHECK("SIOCGIFTXQLEN ENODEV", ioctl(s, SIOCGIFTXQLEN, &ifr) == -1 && errno == ENODEV);
+    close(s);
+}
+
 int main(void) {
     test_epoll_del_reuse();
     test_madvise_protnone();
@@ -324,5 +402,6 @@ int main(void) {
     test_pidfd_and_sysfs_uevent();
     test_supplementary_groups();
     test_timerfd_time_max_and_rearm();
+    test_net_ioctls_and_proc_net_dev();
     return 0;
 }

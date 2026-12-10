@@ -323,7 +323,7 @@ impl Inode for ProcDir {
                     "loadavg" => ProcFile::new(0o444, Box::new(|| Ok(format!("0.00 0.00 0.00 {}/{} {}\n", task::sched::nr_running() + 1, task::all_tids().len(), task::all_tids().last().copied().unwrap_or(1)).into_bytes()))),
                     "mounts" => ProcFile::new(0o444, Box::new(|| Ok(super::mounts_text()))),
                     "filesystems" => ProcFile::new(0o444, Box::new(|| Ok(b"nodev\ttmpfs\nnodev\tproc\nnodev\tdevtmpfs\nnodev\tsysfs\nnodev\tpipefs\n".to_vec()))),
-                    "version" => ProcFile::new(0o444, Box::new(|| Ok(format!("Linux version {} (ferrite) #1 SMP PREEMPT_DYNAMIC\n", crate::syscall::misc::RELEASE).into_bytes()))),
+                    "version" => ProcFile::new(0o444, Box::new(|| Ok(format!("Linux version {} (ferrite) {}\n", crate::syscall::misc::RELEASE, crate::syscall::misc::VERSION).into_bytes()))),
                     "cmdline" => ProcFile::new(0o444, Box::new(|| { let mut v = crate::cmdline().as_bytes().to_vec(); v.push(b'\n'); Ok(v) })),
                     "stat" => ProcFile::new(0o444, Box::new(|| {
                         let t = crate::time::now() / 10_000_000;

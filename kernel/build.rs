@@ -16,6 +16,30 @@ fn main() {
     assert!(st.success(), "vdso build failed");
     if std::env::var("CARGO_FEATURE_NVIDIA").is_ok() { nvidia(&dir, &out); }
     if std::env::var("CARGO_FEATURE_NVDRIVER").is_ok() { nvdriver(&dir, &out); }
+    emit_git_hash(&dir);
+}
+
+fn emit_git_hash(dir: &str) {
+    let git_dir = format!("{dir}/../.git");
+    let head_path = format!("{git_dir}/HEAD");
+    if let Ok(head) = std::fs::read_to_string(&head_path) {
+        println!("cargo:rerun-if-changed={head_path}");
+        if let Some(ref_rel) = head.trim().strip_prefix("ref: ") {
+            let ref_path = format!("{git_dir}/{ref_rel}");
+            if std::path::Path::new(&ref_path).exists() {
+                println!("cargo:rerun-if-changed={ref_path}");
+            }
+        }
+    }
+    let hash = Command::new("git")
+        .args(["-C", &format!("{dir}/.."), "rev-parse", "--short=7", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    println!("cargo:rustc-env=FERRITE_GIT_HASH={hash}");
 }
 
 /// Compile nvdriver's nv-rs-abi and nv-rs-core (#![no_std], no dependencies)

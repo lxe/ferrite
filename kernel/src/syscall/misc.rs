@@ -7,13 +7,14 @@ use crate::task::{self, current, current_arc, signal};
 use super::R;
 
 pub const RELEASE: &str = "7.3.6-ferrite";
+pub const VERSION: &str = concat!("#1 SMP PREEMPT_DYNAMIC ferrite ", env!("FERRITE_GIT_HASH"));
 static HOSTNAME: SpinLock<Vec<u8>> = SpinLock::new(Vec::new());
 static DOMAIN: SpinLock<Vec<u8>> = SpinLock::new(Vec::new());
 pub fn hostname() -> Vec<u8> { let h = HOSTNAME.lock(); if h.is_empty() { b"(none)".to_vec() } else { h.clone() } }
 
 pub fn sys_uname(buf: u64) -> R {
     let mut u = [0u8; 65 * 6];
-    let fields: [&[u8]; 6] = [b"Linux", &hostname(), RELEASE.as_bytes(), b"#1 SMP PREEMPT_DYNAMIC ferrite", b"x86_64", &{ let d = DOMAIN.lock(); if d.is_empty() { b"(none)".to_vec() } else { d.clone() } }];
+    let fields: [&[u8]; 6] = [b"Linux", &hostname(), RELEASE.as_bytes(), VERSION.as_bytes(), b"x86_64", &{ let d = DOMAIN.lock(); if d.is_empty() { b"(none)".to_vec() } else { d.clone() } }];
     for (i, f) in fields.iter().enumerate() { let n = f.len().min(64); u[i * 65..i * 65 + n].copy_from_slice(&f[..n]); }
     uaccess::copy_to_user(buf, &u)?;
     Ok(0)

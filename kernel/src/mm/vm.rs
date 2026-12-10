@@ -1582,6 +1582,15 @@ pub fn page_fault(f: &mut TrapFrame) {
             f.rip = crate::mm::uaccess::fixup_for(f.rip).unwrap();
             return;
         }
+        if r == Err(ENOMEM) {
+            let cur = crate::task::current();
+            let raw = *cur.comm.lock();
+            let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            let comm = core::str::from_utf8(&raw[..len]).unwrap_or("?");
+            crate::println!("oom: killed process {} ({}) at {:#x} (out of memory)", cur.proc.pid, comm, addr);
+            crate::task::signal::force(f, crate::task::signal::SIGKILL, 0, addr);
+            return;
+        }
         if r == Err(ENXIO) {
             crate::task::signal::force(f, crate::task::signal::SIGBUS, 2, addr);
             return;

@@ -6,7 +6,7 @@
 //! in the interrupt handler itself (see docs/research/net-plan.md).
 use alloc::{collections::{BTreeMap, VecDeque}, sync::{Arc, Weak}, vec, vec::Vec};
 use core::any::Any;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{dhcpv4, tcp, udp};
@@ -184,12 +184,21 @@ const LOOP_FREE_MAX: usize = 64;
 /// Largest frame on the loop path: a 64 KiB TCP segment plus headers.
 const LOOP_FRAME: usize = 65536 + 14;
 
+static LO_BYTES: AtomicU64 = AtomicU64::new(0);
+static LO_PKTS: AtomicU64 = AtomicU64::new(0);
+static ETH_RX_BYTES: AtomicU64 = AtomicU64::new(0);
+static ETH_RX_PKTS: AtomicU64 = AtomicU64::new(0);
+static ETH_TX_BYTES: AtomicU64 = AtomicU64::new(0);
+static ETH_TX_PKTS: AtomicU64 = AtomicU64::new(0);
+
 enum Rx { Nic(&'static dyn Nic), Loop(Vec<u8>, Arc<SpinLock<Loop>>) }
 struct Tx { nic: Option<&'static dyn Nic>, loop_q: Arc<SpinLock<Loop>>, gso: Option<u16>, local: bool }
 impl RxToken for Rx {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
         match self {
             Rx::Loop(b, lq) => {
+                LO_BYTES.fetch_add(b.len() as u64, Ordering::Relaxed);
+                LO_PKTS.fetch_add(1, Ordering::Relaxed);
                 let r = { let _s = crate::prof::span(crate::prof::P::LoopRx); f(&b) };
                 let mut l = lq.lock();
                 if l.free.len() < LOOP_FREE_MAX { l.free.push(b); }
@@ -198,7 +207,12 @@ impl RxToken for Rx {
             Rx::Nic(d) => {
                 let mut f = Some(f);
                 let mut out = None;
-                d.recv(&mut |b| { crate::prof::add(crate::prof::P::NicRx, b.len() as u64); out = Some((f.take().unwrap())(b)) });
+                d.recv(&mut |b| {
+                    ETH_RX_BYTES.fetch_add(b.len() as u64, Ordering::Relaxed);
+                    ETH_RX_PKTS.fetch_add(1, Ordering::Relaxed);
+                    crate::prof::add(crate::prof::P::NicRx, b.len() as u64);
+                    out = Some((f.take().unwrap())(b));
+                });
                 out.expect("rx token without a frame")
             }
         }
@@ -214,6 +228,8 @@ impl TxToken for Tx {
             return r;
         }
         let d = self.nic.unwrap();
+        ETH_TX_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+        ETH_TX_PKTS.fetch_add(1, Ordering::Relaxed);
         crate::prof::add(crate::prof::P::NicTx, len as u64);
         let mut f = Some(f);
         let mut out = None;
@@ -334,6 +350,49 @@ impl Inode for PnpFile {
     }
     fn read_at(&self, off: u64, buf: &mut IoBuf, _f: Option<&File>) -> KResult<usize> {
         let (data, _) = pnp_snapshot();
+        if off >= data.len() as u64 { return Ok(0) }
+        let n = buf.len().min(data.len() - off as usize);
+        buf.put(0, &data[off as usize..off as usize + n])?;
+        Ok(n)
+    }
+    fn as_any(&self) -> &dyn Any { self }
+    fn fs_magic(&self) -> u64 { 0x9fa0 }
+}
+
+struct NetDevFile { ino: u64 }
+impl NetDevFile {
+    fn snapshot() -> Vec<u8> {
+        let lo_b = LO_BYTES.load(Ordering::Relaxed);
+        let lo_p = LO_PKTS.load(Ordering::Relaxed);
+        let mut s = alloc::format!(
+            "Inter-|   Receive                                                |  Transmit\n\
+             \x20face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n\
+             \x20   lo: {:>7} {:>7}    0    0    0     0          0         0 {:>8} {:>7}    0    0    0     0       0          0\n",
+            lo_b, lo_p, lo_b, lo_p
+        );
+        let netns = crate::task::current().ns().net_ns.clone();
+        if netns.is_init && interface_snapshot().0.is_some() {
+            let rx_b = ETH_RX_BYTES.load(Ordering::Relaxed);
+            let rx_p = ETH_RX_PKTS.load(Ordering::Relaxed);
+            let tx_b = ETH_TX_BYTES.load(Ordering::Relaxed);
+            let tx_p = ETH_TX_PKTS.load(Ordering::Relaxed);
+            s.push_str(&alloc::format!(
+                "  eth0: {:>7} {:>7}    0    0    0     0          0         0 {:>8} {:>7}    0    0    0     0       0          0\n",
+                rx_b, rx_p, tx_b, tx_p
+            ));
+        }
+        s.into_bytes()
+    }
+}
+impl Inode for NetDevFile {
+    fn stat(&self) -> Stat {
+        Stat {
+            dev: 3, ino: self.ino, mode: crate::fs::S_IFREG | 0o444, nlink: 1,
+            size: 0, blksize: 1024, ..Default::default()
+        }
+    }
+    fn read_at(&self, off: u64, buf: &mut IoBuf, _f: Option<&File>) -> KResult<usize> {
+        let data = Self::snapshot();
         if off >= data.len() as u64 { return Ok(0) }
         let n = buf.len().min(data.len() - off as usize);
         buf.put(0, &data[off as usize..off as usize + n])?;
@@ -601,9 +660,10 @@ pub fn init(cmdline: &str) {
     } else {
         iface.update_ip_addrs(|a| { let _ = a.push(lo); });
     }
-    // Expose `/proc/net/pnp` (Linux ipconfig.c standard) for DNS consumers
+    // Expose `/proc/net/pnp` (Linux ipconfig.c standard) and `/proc/net/dev`
     let net_dir = crate::fs::tmpfs::TmpDir::new_root_mode(0o555);
     net_dir.insert(b"pnp", Arc::new(PnpFile { ino: crate::fs::alloc_ino() }));
+    net_dir.insert(b"dev", Arc::new(NetDevFile { ino: crate::fs::alloc_ino() }));
     crate::fs::proc::register_root_entry("net", net_dir);
 
     let mut net = Net { iface, dev: virt, set, dhcp, dhcp_configured: false, netconsole: None, orphans: Vec::new(), next_port: 49152 + (rand64() % 8192) as u16, deadline: u64::MAX, tcp_pool: Vec::new(), lis_pool: Vec::new() };
@@ -1064,20 +1124,75 @@ impl Inode for Sock {
                 uaccess::write(arg, &(n as i32))?;
                 Ok(0)
             }
+            0x8910 => { // SIOCGIFNAME
+                let mut ifr = [0u8; 40];
+                uaccess::copy_from_user(&mut ifr, arg)?;
+                let idx = i32::from_ne_bytes([ifr[16], ifr[17], ifr[18], ifr[19]]);
+                let has_eth0 = self.netns.is_init && interface_snapshot().0.is_some();
+                let name: &[u8] = match idx {
+                    1 => b"lo\0",
+                    2 if has_eth0 => b"eth0\0",
+                    _ => return Err(ENODEV),
+                };
+                ifr[..16].fill(0);
+                ifr[..name.len()].copy_from_slice(name);
+                uaccess::copy_to_user(arg, &ifr)?;
+                Ok(0)
+            }
+            0x8912 => { // SIOCGIFCONF
+                let mut ifc = [0u8; 16];
+                uaccess::copy_from_user(&mut ifc, arg)?;
+                let buf_len = i32::from_ne_bytes([ifc[0], ifc[1], ifc[2], ifc[3]]);
+                let buf_ptr = u64::from_ne_bytes([ifc[8], ifc[9], ifc[10], ifc[11], ifc[12], ifc[13], ifc[14], ifc[15]]);
+                let mut entries: Vec<([u8; 16], [u8; 4])> = Vec::new();
+                if self.netns.lo_up.load(Ordering::Acquire) {
+                    let mut n = [0u8; 16];
+                    n[..2].copy_from_slice(b"lo");
+                    entries.push((n, [127, 0, 0, 1]));
+                }
+                if self.netns.is_init {
+                    if let (_, Some((ip, _)), _) = interface_snapshot() {
+                        let mut n = [0u8; 16];
+                        n[..4].copy_from_slice(b"eth0");
+                        entries.push((n, ip));
+                    }
+                }
+                let total_bytes = (entries.len() * 40) as i32;
+                if buf_ptr == 0 {
+                    ifc[0..4].copy_from_slice(&total_bytes.to_ne_bytes());
+                    uaccess::copy_to_user(arg, &ifc)?;
+                    return Ok(0);
+                }
+                if buf_len < 0 { return Err(EINVAL) }
+                let max_entries = (buf_len as usize) / 40;
+                let count = entries.len().min(max_entries);
+                for (i, (name, ip)) in entries.into_iter().take(count).enumerate() {
+                    let mut ifr = [0u8; 40];
+                    ifr[0..16].copy_from_slice(&name);
+                    ifr[16..18].copy_from_slice(&AF_INET.to_ne_bytes());
+                    ifr[20..24].copy_from_slice(&ip);
+                    uaccess::copy_to_user(buf_ptr + (i * 40) as u64, &ifr)?;
+                }
+                let written = (count * 40) as i32;
+                ifc[0..4].copy_from_slice(&written.to_ne_bytes());
+                uaccess::copy_to_user(arg, &ifc)?;
+                Ok(0)
+            }
             0x8913 => { // SIOCGIFFLAGS
                 let mut ifr = [0u8; 40];
                 uaccess::copy_from_user(&mut ifr, arg)?;
                 let nlen = ifr[..16].iter().position(|&b| b == 0).unwrap_or(16);
                 let name = &ifr[..nlen];
-                if name == b"lo" {
-                    let up = self.netns.lo_up.load(Ordering::Acquire);
-                    let flags: i16 = if up { 0x1 | 0x8 | 0x40 } else { 0x8 }; // IFF_UP | IFF_LOOPBACK | IFF_RUNNING
-                    ifr[16..18].copy_from_slice(&flags.to_ne_bytes());
-                    uaccess::copy_to_user(arg, &ifr)?;
-                    Ok(0)
+                let flags: i16 = if name == b"lo" {
+                    if self.netns.lo_up.load(Ordering::Acquire) { 0x1 | 0x8 | 0x40 } else { 0x8 }
+                } else if name == b"eth0" && self.netns.is_init && interface_snapshot().0.is_some() {
+                    0x1 | 0x2 | 0x40 | 0x1000 // IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST
                 } else {
-                    Err(ENODEV)
-                }
+                    return Err(ENODEV);
+                };
+                ifr[16..18].copy_from_slice(&flags.to_ne_bytes());
+                uaccess::copy_to_user(arg, &ifr)?;
+                Ok(0)
             }
             0x8914 => { // SIOCSIFFLAGS
                 let cur = crate::task::current();
@@ -1088,25 +1203,118 @@ impl Inode for Sock {
                 let mut ifr = [0u8; 40];
                 uaccess::copy_from_user(&mut ifr, arg)?;
                 let nlen = ifr[..16].iter().position(|&b| b == 0).unwrap_or(16);
-                if &ifr[..nlen] == b"lo" {
+                let name = &ifr[..nlen];
+                if name == b"lo" {
                     let flags = i16::from_ne_bytes([ifr[16], ifr[17]]);
                     self.netns.lo_up.store((flags & 1) != 0, Ordering::Release);
+                    Ok(0)
+                } else if name == b"eth0" && self.netns.is_init && interface_snapshot().0.is_some() {
                     Ok(0)
                 } else {
                     Err(ENODEV)
                 }
             }
+            0x8915 | 0x8919 | 0x891b => { // SIOCGIFADDR | SIOCGIFBRDADDR | SIOCGIFNETMASK
+                let mut ifr = [0u8; 40];
+                uaccess::copy_from_user(&mut ifr, arg)?;
+                let nlen = ifr[..16].iter().position(|&b| b == 0).unwrap_or(16);
+                let name = &ifr[..nlen];
+                let (ip, pfx) = if name == b"lo" {
+                    if cmd == 0x8919 { return Err(EADDRNOTAVAIL) }
+                    ([127, 0, 0, 1], 8u8)
+                } else if name == b"eth0" && self.netns.is_init {
+                    let (mac, ipv4, _) = interface_snapshot();
+                    if mac.is_none() { return Err(ENODEV) }
+                    ipv4.ok_or(EADDRNOTAVAIL)?
+                } else {
+                    return Err(ENODEV);
+                };
+                let mask_u32 = if pfx == 0 { 0u32 } else if pfx >= 32 { !0u32 } else { !0u32 << (32 - pfx) };
+                let out_ip = match cmd {
+                    0x8915 => ip,
+                    0x891b => mask_u32.to_be_bytes(),
+                    _ => (u32::from_be_bytes(ip) | !mask_u32).to_be_bytes(),
+                };
+                ifr[16..40].fill(0);
+                ifr[16..18].copy_from_slice(&AF_INET.to_ne_bytes());
+                ifr[20..24].copy_from_slice(&out_ip);
+                uaccess::copy_to_user(arg, &ifr)?;
+                Ok(0)
+            }
+            0x891d => { // SIOCGIFMETRIC
+                let mut ifr = [0u8; 40];
+                uaccess::copy_from_user(&mut ifr, arg)?;
+                let nlen = ifr[..16].iter().position(|&b| b == 0).unwrap_or(16);
+                let name = &ifr[..nlen];
+                if name != b"lo" && !(name == b"eth0" && self.netns.is_init && interface_snapshot().0.is_some()) {
+                    return Err(ENODEV);
+                }
+                ifr[16..20].copy_from_slice(&0i32.to_ne_bytes());
+                uaccess::copy_to_user(arg, &ifr)?;
+                Ok(0)
+            }
+            0x8921 => { // SIOCGIFMTU
+                let mut ifr = [0u8; 40];
+                uaccess::copy_from_user(&mut ifr, arg)?;
+                let nlen = ifr[..16].iter().position(|&b| b == 0).unwrap_or(16);
+                let name = &ifr[..nlen];
+                let mtu: i32 = if name == b"lo" {
+                    65536
+                } else if name == b"eth0" && self.netns.is_init && interface_snapshot().0.is_some() {
+                    1500
+                } else {
+                    return Err(ENODEV);
+                };
+                ifr[16..20].copy_from_slice(&mtu.to_ne_bytes());
+                uaccess::copy_to_user(arg, &ifr)?;
+                Ok(0)
+            }
+            0x8927 => { // SIOCGIFHWADDR
+                let mut ifr = [0u8; 40];
+                uaccess::copy_from_user(&mut ifr, arg)?;
+                let nlen = ifr[..16].iter().position(|&b| b == 0).unwrap_or(16);
+                let is_lo = &ifr[..nlen] == b"lo";
+                let is_eth0 = &ifr[..nlen] == b"eth0" && self.netns.is_init;
+                ifr[16..40].fill(0);
+                if is_lo {
+                    ifr[16..18].copy_from_slice(&772u16.to_ne_bytes()); // ARPHRD_LOOPBACK
+                } else if is_eth0 {
+                    let mac = interface_snapshot().0.ok_or(ENODEV)?;
+                    ifr[16..18].copy_from_slice(&1u16.to_ne_bytes()); // ARPHRD_ETHER
+                    ifr[18..24].copy_from_slice(&mac);
+                } else {
+                    return Err(ENODEV);
+                }
+                uaccess::copy_to_user(arg, &ifr)?;
+                Ok(0)
+            }
             0x8933 => { // SIOCGIFINDEX
                 let mut ifr = [0u8; 40];
                 uaccess::copy_from_user(&mut ifr, arg)?;
                 let nlen = ifr[..16].iter().position(|&b| b == 0).unwrap_or(16);
-                if &ifr[..nlen] == b"lo" {
-                    ifr[16..20].copy_from_slice(&1i32.to_ne_bytes());
-                    uaccess::copy_to_user(arg, &ifr)?;
-                    Ok(0)
+                let name = &ifr[..nlen];
+                let idx: i32 = if name == b"lo" {
+                    1
+                } else if name == b"eth0" && self.netns.is_init && interface_snapshot().0.is_some() {
+                    2
                 } else {
-                    Err(ENODEV)
+                    return Err(ENODEV);
+                };
+                ifr[16..20].copy_from_slice(&idx.to_ne_bytes());
+                uaccess::copy_to_user(arg, &ifr)?;
+                Ok(0)
+            }
+            0x8942 => { // SIOCGIFTXQLEN
+                let mut ifr = [0u8; 40];
+                uaccess::copy_from_user(&mut ifr, arg)?;
+                let nlen = ifr[..16].iter().position(|&b| b == 0).unwrap_or(16);
+                let name = &ifr[..nlen];
+                if name != b"lo" && !(name == b"eth0" && self.netns.is_init && interface_snapshot().0.is_some()) {
+                    return Err(ENODEV);
                 }
+                ifr[16..20].copy_from_slice(&1000i32.to_ne_bytes());
+                uaccess::copy_to_user(arg, &ifr)?;
+                Ok(0)
             }
             _ => Err(ENOTTY),
         }
