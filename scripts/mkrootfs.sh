@@ -34,6 +34,17 @@ fi
 sudo install -m 755 user/rootfs/init "$D/init"
 sudo install -m 644 user/rootfs/motd "$D/etc/motd"
 sudo install -m 755 user/rootfs/desktop user/rootfs/ferrite-status "$D/usr/local/bin/"
+cc -O2 -Wall -Wextra user/rootfs/powerctl.c -o "$T/poweroff"
+sudo install -D -m 755 "$T/poweroff" "$D/usr/local/sbin/poweroff"
+rm -f "$T/poweroff"
+for cmd in reboot halt shutdown; do
+  sudo ln -sf poweroff "$D/usr/local/sbin/$cmd"
+done
+# Ensure `sudo poweroff/reboot/shutdown` resolves /usr/local/sbin ahead of /usr/bin (systemctl)
+sudo install -d -m 750 "$D/etc/sudoers.d"
+printf 'Defaults secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n' \
+  | sudo tee "$D/etc/sudoers.d/ferrite-path" >/dev/null
+sudo chmod 440 "$D/etc/sudoers.d/ferrite-path"
 sudo rm -f "$D/usr/local/bin/inputbridge"
 sudo install -D -m 644 user/rootfs/zshrc "$D/root/.zshrc"
 # system-wide, so every user gets the current version (per-user copies would go stale)

@@ -6,4 +6,4 @@ zsh tmux neovim btop htop fastfetch busybox
 # hardware
 pciutils usbutils alsa-utils evtest
 # desktop: Sway on /dev/dri/card0, foot terminal, fuzzel launcher
-sway swaybg swayidle foot fuzzel grim ttf-jetbrains-mono ttf-dejavu
+sway swaybg swayidle foot fuzzel grim ttf-iosevkaterm-nerd ttf-jetbrains-mono ttf-dejavu

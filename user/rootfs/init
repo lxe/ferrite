@@ -57,7 +57,7 @@ mkdir -p /var/log
     fi
   fi
   # a test boot entry (the RTX 5090 GSP boot test) only wants this log: power off
-  grep -qw ferrite.poweroff /proc/cmdline && busybox poweroff -f
+  grep -qw ferrite.poweroff /proc/cmdline && { poweroff -f 2>/dev/null || busybox poweroff -f; }
 ) &
 # Start standalone udevd (eudev or systemd-udevd) if present so libinput/wlroots
 # discover input, DRM, and hotplug devices natively via sysfs + kobject_uevent.
