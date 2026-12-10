@@ -69,4 +69,10 @@
   <mouse>
     <default/>
   </mouse>
+  <libinput>
+    <device category="default">
+      <accelProfile>flat</accelProfile>
+      <pointerSpeed>0.0</pointerSpeed>
+    </device>
+  </libinput>
 </labwc_config>

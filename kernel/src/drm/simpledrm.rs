@@ -286,7 +286,7 @@ impl DrmFile {
                 p32(b, 56, 1);
                 p32(b, 60, 1); // connected
                 p32(b, 64, 0); p32(b, 68, 0);
-                p32(b, 72, 1); // subpixel unknown
+                p32(b, 72, 5); // DRM_MODE_SUBPIXEL_NONE (prevents RGB LCD color fringing)
             }
             0xAA => get_property(b, SIMPLE_PROPS)?, // GETPROPERTY
             0xAB | 0xBA => { // SETPROPERTY (connector) / OBJ_SETPROPERTY
