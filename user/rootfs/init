@@ -74,13 +74,16 @@ if [ -n "$UDEVD" ]; then
   {
     "$UDEVD" --daemon
     if command -v udevadm >/dev/null 2>&1; then
-      udevadm trigger --action=add
-      udevadm settle --timeout=5
+      # Prioritize input + drm so the Wayland compositor can launch immediately;
+      # trigger remaining subsystems asynchronously in the background.
+      udevadm trigger --action=add --subsystem-match=input --subsystem-match=drm
+      udevadm settle --timeout=2
+      (udevadm trigger --action=add --subsystem-nomatch=input --subsystem-nomatch=drm >/dev/null 2>&1 || true) &
     fi
   } > /var/log/ferrite-udev.log 2>&1
 fi
-# Select ALSA playback and capture by PCM capabilities, preferring USB
-# audio and dedicated capture devices. Use plug for channel/rate conversion.
+# Select ALSA playback and capture in background so desktop startup isn't delayed.
+(
 if [ -r /proc/asound/cards ] && [ -r /proc/asound/pcm ] && [ -w /etc ]; then
   _t=0
   while [ "$_t" -lt 2 ] && ! grep -qE "USB Audio|USB-Audio" /proc/asound/cards 2>/dev/null; do
@@ -136,23 +139,30 @@ ctl.!default {
 ASOUND_EOF
   fi
 fi
+) &
 [ -x /etc/rc.local ] && /etc/rc.local
-ROOT_DEV=$(awk '$2 == "/" {print $1}' /proc/mounts)
-ROOT_FREE=$(df -h / | awk 'NR == 2 {print $4}')
-FB_SZ=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || echo "")
-if [ -n "$FB_SZ" ]; then
-  FB_W=${FB_SZ%,*}; FB_H=${FB_SZ#*,}
-  DISP_STR="${FB_W}x${FB_H} framebuffer"
-else
-  DISP_STR="serial"
+QUIET_DESKTOP=0
+if grep -qw quiet /proc/cmdline && grep -qw ferrite.desktop /proc/cmdline; then
+  QUIET_DESKTOP=1
 fi
-DNS_STR=$(awk '$1 == "nameserver" {printf "%s%s", (n++ ? ", " : ""), $2}' /proc/net/pnp 2>/dev/null || true)
-printf '\033[1;36m=== Ferrite OS %s ===\033[0m\n' "$(uname -r)"
-printf '  Root: %s (%s free)  |  Display: %s  |  DNS: %s\n\n' "$ROOT_DEV" "$ROOT_FREE" "$DISP_STR" "${DNS_STR:-pending}"
-if [ -r /etc/motd ]; then
-  cat /etc/motd
-else
-  echo "Type 'desktop' for Sway."
+if [ "$QUIET_DESKTOP" -eq 0 ]; then
+  ROOT_DEV=$(awk '$2 == "/" {print $1}' /proc/mounts)
+  ROOT_FREE=$(df -h / | awk 'NR == 2 {print $4}')
+  FB_SZ=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || echo "")
+  if [ -n "$FB_SZ" ]; then
+    FB_W=${FB_SZ%,*}; FB_H=${FB_SZ#*,}
+    DISP_STR="${FB_W}x${FB_H} framebuffer"
+  else
+    DISP_STR="serial"
+  fi
+  DNS_STR=$(awk '$1 == "nameserver" {printf "%s%s", (n++ ? ", " : ""), $2}' /proc/net/pnp 2>/dev/null || true)
+  printf '\033[1;36m=== Ferrite OS %s ===\033[0m\n' "$(uname -r)"
+  printf '  Root: %s (%s free)  |  Display: %s  |  DNS: %s\n\n' "$ROOT_DEV" "$ROOT_FREE" "$DISP_STR" "${DNS_STR:-pending}"
+  if [ -r /etc/motd ]; then
+    cat /etc/motd
+  else
+    echo "Type 'desktop' for Sway."
+  fi
 fi
 # Use the account's actual primary GID, home and shell rather than assuming a
 # same-name group or a particular distro's shell path. GNU chroot initializes
@@ -180,8 +190,7 @@ EOF
       "$@"
   }
   if grep -qw ferrite.desktop /proc/cmdline && ! grep -qw ferrite.poweroff /proc/cmdline; then
-    printf 'Starting desktop session as %s...\n' "$DEF_USER"
-    sync
+    [ "$QUIET_DESKTOP" -eq 0 ] && printf 'Starting desktop session as %s...\n' "$DEF_USER"
     login_as_user /usr/local/bin/desktop </dev/ttyS0 >/var/log/ferrite-desktop.log 2>&1 || true
     sync
   fi

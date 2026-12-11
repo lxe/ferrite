@@ -221,7 +221,7 @@ pub fn write_plain_and_styled(plain: &str, styled_fbcon: &str) {
         let n = bytes.len().min(rem);
         g.buf[len..len + n].copy_from_slice(&bytes[..n]);
         g.len = len + n;
-    } else if crate::fb::fbcon_active() {
+    } else if crate::fb::fbcon_active() && (!crate::klog::is_quiet() || PANIC_MODE.load(Ordering::Relaxed)) {
         // Flush any partial buffered line before emitting a section header
         if g.fb_line_len > 0 {
             let n = g.fb_line_len;

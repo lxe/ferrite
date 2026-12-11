@@ -263,15 +263,17 @@ pub fn detach() {
 pub fn reattach(id: &str, va: u64, width: u32, height: u32, stride_bytes: u32) {
     let mut con = FbCon::new(va, width, height, stride_bytes);
     let (rows, cols) = (con.rows as u16, con.cols as u16);
-    let banner = crate::klog::format_banner(id, width, height, cols, rows);
-    con.write_bytes(banner.as_bytes());
-    let kmsg = crate::console::kmsg_snapshot();
-    if let Ok(s) = core::str::from_utf8(&kmsg) {
-        for line in s.split('\n') {
-            let l = line.trim_end_matches('\r');
-            if l.is_empty() { continue }
-            if let Some(styled) = crate::klog::render_fbcon_line(l) {
-                con.write_bytes(styled.as_bytes());
+    if !crate::klog::is_quiet() {
+        let banner = crate::klog::format_banner(id, width, height, cols, rows);
+        con.write_bytes(banner.as_bytes());
+        let kmsg = crate::console::kmsg_snapshot();
+        if let Ok(s) = core::str::from_utf8(&kmsg) {
+            for line in s.split('\n') {
+                let l = line.trim_end_matches('\r');
+                if l.is_empty() { continue }
+                if let Some(styled) = crate::klog::render_fbcon_line(l) {
+                    con.write_bytes(styled.as_bytes());
+                }
             }
         }
     }
@@ -963,20 +965,24 @@ pub fn init(cmdline: &str) {
     if enable_con {
         let mut con = FbCon::new(va, width, height, stride_bytes);
         let (rows, cols) = (con.rows as u16, con.cols as u16);
-        let banner = crate::klog::format_banner(id, width, height, cols, rows);
-        con.write_bytes(banner.as_bytes());
+        if !crate::klog::is_quiet() {
+            let banner = crate::klog::format_banner(id, width, height, cols, rows);
+            con.write_bytes(banner.as_bytes());
+        }
         if !prev_panic.is_empty() {
             con.write_bytes(b"\r\n  \x1b[48;2;54;16;26m\x1b[38;2;255;107;138m PREV PANIC \x1b[0m \x1b[38;2;255;107;138mRecovered from RAM log ring:\x1b[0m\r\n");
             con.write_bytes(&prev_panic);
             con.write_bytes(b"\r\n  \x1b[38;2;114;104;138m------------------------------------------------------------\x1b[0m\r\n");
         }
-        // Replay early boot lines through structured klog formatter (filters noisy ram/pci dumps unless verbose)
-        if let Ok(early_str) = core::str::from_utf8(&early) {
-            for line in early_str.split('\n') {
-                let l = line.trim_end_matches('\r');
-                if l.is_empty() { continue }
-                if let Some(styled) = crate::klog::render_fbcon_line(l) {
-                    con.write_bytes(styled.as_bytes());
+        if !crate::klog::is_quiet() {
+            // Replay early boot lines through structured klog formatter (filters noisy ram/pci dumps unless verbose)
+            if let Ok(early_str) = core::str::from_utf8(&early) {
+                for line in early_str.split('\n') {
+                    let l = line.trim_end_matches('\r');
+                    if l.is_empty() { continue }
+                    if let Some(styled) = crate::klog::render_fbcon_line(l) {
+                        con.write_bytes(styled.as_bytes());
+                    }
                 }
             }
         }

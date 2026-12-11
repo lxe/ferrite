@@ -564,7 +564,7 @@ impl NvDrmFile {
                 let cid = g32(b, 12);
                 let fb_id = g32(b, 16);
                 let mode_valid = g32(b, 32) != 0;
-                let (head, dpys, mode, fb) = {
+                let (head, dpys, mode, fb, hw_same) = {
                     let mut k = d.kms.lock();
                     let fb = if mode_valid {
                         if fb_id == u32::MAX {
@@ -581,12 +581,29 @@ impl NvDrmFile {
                     } else { None };
                     let dpys: Vec<u32> = k.connectors.iter().filter(|c| c.connected).map(|c| c.dpy_handle).collect();
                     let cr = k.crtcs.iter_mut().find(|c| c.id == cid).ok_or(ENOENT)?;
+                    let hw_same = cr.hw_active && mode_valid
+                        && cr.hw_dpys == dpys
+                        && match (&cr.hw_mode, &req_mode) {
+                            (Some(a), Some(b)) => a.raw_kapi == b.raw_kapi,
+                            _ => false,
+                        };
                     cr.active = mode_valid;
                     cr.cur_mode = req_mode.clone();
                     cr.fb_id = fb.as_ref().map(|f| f.id).unwrap_or(0);
-                    (cr.head, dpys, req_mode, fb)
+                    cr.hw_active = mode_valid;
+                    cr.hw_dpys = if mode_valid { dpys.clone() } else { Vec::new() };
+                    cr.hw_mode = if mode_valid { req_mode.clone() } else { None };
+                    cr.hw_has_fb = mode_valid && fb.is_some();
+                    (cr.head, dpys, req_mode, fb, hw_same)
                 };
-                self.apply_head_commit(cid, head, mode_valid, &dpys, mode.as_ref(), fb.as_ref(), None, None, 0x07, false, None, false)?;
+                let flags = if hw_same { 0 } else { 0x07 };
+                if let Err(e) = self.apply_head_commit(cid, head, mode_valid, &dpys, mode.as_ref(), fb.as_ref(), None, None, flags, false, None, false) {
+                    if hw_same && e == EINVAL {
+                        self.apply_head_commit(cid, head, mode_valid, &dpys, mode.as_ref(), fb.as_ref(), None, None, 0x07, false, None, false)?;
+                    } else {
+                        return Err(e);
+                    }
+                }
             }
             0xA3 | 0xBB => return Err(ENXIO), // CURSOR / CURSOR2
             0xA6 => { // GETENCODER
@@ -749,17 +766,30 @@ impl NvDrmFile {
                 let mut out_fence_ptrs: Vec<u64> = Vec::new();
 
                 #[derive(Clone)]
-                struct PropCrtc { id: u32, head: u32, active: bool, mode_blob_id: u32, cur_mode: Option<NvMode>, fb_id: u32 }
+                struct PropCrtc {
+                    id: u32,
+                    head: u32,
+                    active: bool,
+                    mode_blob_id: u32,
+                    cur_mode: Option<NvMode>,
+                    fb_id: u32,
+                    hw_active: bool,
+                    hw_dpys: Vec<u32>,
+                    hw_mode: Option<NvMode>,
+                    hw_has_fb: bool,
+                }
                 #[derive(Clone)]
                 struct PropPlane { id: u32, head: u32, plane_type: u64, crtc_id: u32, fb_id: u32, src_x: u64, src_y: u64, src_w: u64, src_h: u64, crtc_x: i32, crtc_y: i32, crtc_w: u32, crtc_h: u32 }
                 #[derive(Clone)]
                 struct PropConn { id: u32, dpy_handle: u32, connected: bool, crtc_id: u32 }
 
-                let (orig_crtcs, orig_conns, mut prop_crtcs, mut prop_planes, mut prop_conns, fbs_snap, blobs_snap, all_modes) = {
+                let (orig_crtcs, mut prop_crtcs, mut prop_planes, mut prop_conns, fbs_snap, blobs_snap, all_modes) = {
                     let k = d.kms.lock();
                     let crtcs: Vec<PropCrtc> = k.crtcs.iter().map(|c| PropCrtc {
                         id: c.id, head: c.head, active: c.active, mode_blob_id: c.mode_blob_id,
                         cur_mode: c.cur_mode.clone(), fb_id: c.fb_id,
+                        hw_active: c.hw_active, hw_dpys: c.hw_dpys.clone(),
+                        hw_mode: c.hw_mode.clone(), hw_has_fb: c.hw_has_fb,
                     }).collect();
                     let planes: Vec<PropPlane> = k.planes.iter().map(|p| PropPlane {
                         id: p.id, head: p.head, plane_type: p.plane_type, crtc_id: p.crtc_id, fb_id: p.fb_id,
@@ -770,7 +800,7 @@ impl NvDrmFile {
                         id: c.id, dpy_handle: c.dpy_handle, connected: c.connected, crtc_id: c.crtc_id,
                     }).collect();
                     let modes: Vec<NvMode> = k.connectors.iter().flat_map(|c| c.modes.iter().cloned()).collect();
-                    (crtcs.clone(), conns.clone(), crtcs, planes, conns, k.fbs.clone(), k.blobs.clone(), modes)
+                    (crtcs.clone(), crtcs, planes, conns, k.fbs.clone(), k.blobs.clone(), modes)
                 };
 
                 let mut cursor = 0usize;
@@ -874,18 +904,8 @@ impl NvDrmFile {
                     if busy { return Err(EBUSY) }
                 }
                 for &head in &touched_heads {
-                    let cr = prop_crtcs.iter().find(|c| c.head == head).ok_or(ENOENT)?;
+                    let cr = prop_crtcs.iter().find(|c| c.head == head).ok_or(ENOENT)?.clone();
                     let old_cr = orig_crtcs.iter().find(|c| c.head == head).ok_or(ENOENT)?;
-                    let mut old_dpys: Vec<u32> = orig_conns.iter()
-                        .filter(|c| c.connected && c.crtc_id == old_cr.id)
-                        .map(|c| c.dpy_handle)
-                        .collect();
-                    if old_dpys.is_empty() && head == 0 && old_cr.active {
-                        old_dpys = orig_conns.iter()
-                            .filter(|c| c.connected && c.crtc_id == 0)
-                            .map(|c| c.dpy_handle)
-                            .collect();
-                    }
                     let mut dpys: Vec<u32> = prop_conns.iter()
                         .filter(|c| c.connected && c.crtc_id == cr.id)
                         .map(|c| c.dpy_handle)
@@ -900,15 +920,31 @@ impl NvDrmFile {
                     if !old_cr.active && !cr.active {
                         continue;
                     }
+                    let hw_mode_matches = match (&old_cr.hw_mode, &cr.cur_mode) {
+                        (Some(a), Some(b)) => a.raw_kapi == b.raw_kapi,
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    // Seamless fastset: if NVKMS already has this head scanning out the
+                    // identical display(s) and hardware timing (e.g. from boot `fbdev`),
+                    // strip ACTIVE/DISPLAYS/MODE_CHANGED to a pure `SURFACE_CHANGED` flip
+                    // so the monitor never blanks or re-trains HDMI 2.1 DSC / audio!
+                    let fastset = old_cr.hw_active
+                        && cr.active
+                        && !dpys.is_empty()
+                        && dpys == old_cr.hw_dpys
+                        && hw_mode_matches;
                     let mut mode_flags = 0u16;
-                    if cr.active != old_cr.active { mode_flags |= NVKMS_HEAD_FLAG_ACTIVE_CHANGED; }
-                    if dpys != old_dpys || (allow_modeset && cr.active != old_cr.active) {
-                        mode_flags |= NVKMS_HEAD_FLAG_DISPLAYS_CHANGED;
+                    if !fastset {
+                        if cr.active != old_cr.hw_active { mode_flags |= NVKMS_HEAD_FLAG_ACTIVE_CHANGED; }
+                        if dpys != old_cr.hw_dpys || (allow_modeset && cr.active != old_cr.hw_active) {
+                            mode_flags |= NVKMS_HEAD_FLAG_DISPLAYS_CHANGED;
+                        }
+                        if !hw_mode_matches || (allow_modeset && cr.active && !old_cr.hw_active) {
+                            mode_flags |= NVKMS_HEAD_FLAG_MODE_CHANGED;
+                        }
                     }
-                    if cr.mode_blob_id != old_cr.mode_blob_id || (allow_modeset && cr.active && !old_cr.active) {
-                        mode_flags |= NVKMS_HEAD_FLAG_MODE_CHANGED;
-                    }
-                    let hw_ev = old_cr.active && old_cr.fb_id != 0 && cr.active;
+                    let hw_ev = old_cr.hw_active && old_cr.hw_has_fb && cr.active;
                     let fb = if cr.active { fbs_snap.get(&cr.fb_id).cloned() } else { None };
                     let rect = prop_planes.iter()
                         .find(|p| p.head == head && p.plane_type == 1)
@@ -922,7 +958,22 @@ impl NvDrmFile {
                             p.crtc_w as u16,
                             p.crtc_h as u16,
                         ));
-                    self.apply_head_commit(cr.id, head, cr.active, &dpys, cr.cur_mode.as_ref(), fb.as_ref(), rect, in_fence.clone(), mode_flags, hw_ev, want_ev, test_only)?;
+                    let res = self.apply_head_commit(cr.id, head, cr.active, &dpys, cr.cur_mode.as_ref(), fb.as_ref(), rect, in_fence.clone(), mode_flags, hw_ev, want_ev, test_only);
+                    if let Err(e) = res {
+                        if fastset && e == EINVAL {
+                            let full_flags = NVKMS_HEAD_FLAG_ACTIVE_CHANGED | NVKMS_HEAD_FLAG_DISPLAYS_CHANGED | NVKMS_HEAD_FLAG_MODE_CHANGED;
+                            self.apply_head_commit(cr.id, head, cr.active, &dpys, cr.cur_mode.as_ref(), fb.as_ref(), rect, in_fence.clone(), full_flags, false, want_ev, test_only)?;
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                    // Record updated hardware state for this head in `prop_crtcs`
+                    if let Some(pcr) = prop_crtcs.iter_mut().find(|c| c.id == cr.id) {
+                        pcr.hw_active = cr.active;
+                        pcr.hw_dpys = if cr.active { dpys } else { Vec::new() };
+                        pcr.hw_mode = if cr.active { cr.cur_mode.clone() } else { None };
+                        pcr.hw_has_fb = cr.active && fb.is_some();
+                    }
                 }
                 if !test_only {
                     let mut k = d.kms.lock();
@@ -932,6 +983,10 @@ impl NvDrmFile {
                             cr.mode_blob_id = pc.mode_blob_id;
                             cr.cur_mode = pc.cur_mode;
                             cr.fb_id = pc.fb_id;
+                            cr.hw_active = pc.hw_active;
+                            cr.hw_dpys = pc.hw_dpys;
+                            cr.hw_mode = pc.hw_mode;
+                            cr.hw_has_fb = pc.hw_has_fb;
                         }
                     }
                     for pp in prop_planes {

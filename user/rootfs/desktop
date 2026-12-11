@@ -93,20 +93,21 @@ if [ -e /dev/nvidia0 ] && [ -e /dev/dri/renderD128 ]; then
   apply_hinting "$SCALE"
   export FERRITE_ACTIVE_SCALE="$SCALE"
   export FERRITE_ACTIVE_MODE="$REQ_MODE"
+  LABWC_DBG=""
+  grep -qw ferrite.verbose /proc/cmdline 2>/dev/null && LABWC_DBG="-d"
   if [ "$WM" = labwc ]; then
     if [ "$WLR_RENDERER" = pixman ]; then
       unset WLR_RENDER_DRM_DEVICE GBM_BACKEND __GLX_VENDOR_LIBRARY_NAME __EGL_VENDOR_LIBRARY_FILENAMES
-      exec labwc -d -C /etc/xdg/labwc "$@" 2>"$SWAY_LOG"
+      exec labwc $LABWC_DBG -C /etc/xdg/labwc "$@" 2>"$SWAY_LOG"
     fi
     # Clean any stale Wayland sockets before launching so readiness checks this instance.
     rm -f "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null || true
     echo "=== desktop launching labwc renderer=$WLR_RENDERER uid=$USER_ID groups=$(id -Gn 2>/dev/null || true) ===" > "$SWAY_LOG"
-    sync
-    labwc -d -C /etc/xdg/labwc "$@" 2>>"$SWAY_LOG" &
+    labwc $LABWC_DBG -C /etc/xdg/labwc "$@" 2>>"$SWAY_LOG" &
     LABWC_PID=$!
     READY=0
     TICKS=0
-    while [ "$TICKS" -lt 32 ]; do
+    while [ "$TICKS" -lt 40 ]; do
       for sock in "$XDG_RUNTIME_DIR"/wayland-[0-9]*; do
         [ -S "$sock" ] || continue
         if WAYLAND_DISPLAY=$(basename "$sock") timeout 0.2 wlr-randr >/dev/null 2>&1; then
@@ -117,15 +118,12 @@ if [ -e /dev/nvidia0 ] && [ -e /dev/dri/renderD128 ]; then
       if ! kill -0 "$LABWC_PID" 2>/dev/null; then
         break
       fi
-      [ "$TICKS" -eq 8 ] && sync
-      sleep 0.25
+      sleep 0.15
       TICKS=$((TICKS + 1))
     done
     if [ "$READY" -eq 1 ]; then
-      sync
       wait "$LABWC_PID"
       RC=$?
-      sync
       [ "$RC" -eq 0 ] && exit 0
     else
       if kill -0 "$LABWC_PID" 2>/dev/null; then

@@ -13,15 +13,23 @@ use alloc::{format, string::String};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 static VERBOSE: AtomicBool = AtomicBool::new(false);
+static QUIET: AtomicBool = AtomicBool::new(false);
 
 pub fn init_from_cmdline(cmdline: &str) {
     let v = cmdline.split(' ').any(|a| a == "ferrite.verbose" || a == "verbose");
+    let q = !v && cmdline.split(' ').any(|a| a == "quiet" || a == "ferrite.quiet");
     VERBOSE.store(v, Ordering::Release);
+    QUIET.store(q, Ordering::Release);
 }
 
 #[inline]
 pub fn is_verbose() -> bool {
     VERBOSE.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn is_quiet() -> bool {
+    QUIET.load(Ordering::Relaxed)
 }
 
 // Truecolor ANSI helpers matched to Ferrite's Sway/foot theme (#08050e / #e5e0ef / #f59fff)
@@ -147,6 +155,9 @@ fn subsys_color(subsys: &str) -> &'static str {
 pub fn should_hide_on_fbcon(line: &str) -> bool {
     if is_verbose() {
         return false;
+    }
+    if is_quiet() {
+        return true;
     }
     if line.starts_with("ram: 0x") {
         return true;

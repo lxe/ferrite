@@ -140,6 +140,13 @@ struct NvCrtc {
     mode_blob_id: u32,
     cur_mode: Option<NvMode>,
     fb_id: u32,
+    /// Actual hardware scanout state currently programmed into NVKMS (including
+    /// `fbdev` handoff), enabling zero-blank `fastset` page-flip transitions
+    /// when a Wayland compositor commits the exact same display + mode.
+    hw_active: bool,
+    hw_dpys: Vec<u32>,
+    hw_mode: Option<NvMode>,
+    hw_has_fb: bool,
     /// Pending hardware flip completions: `(event_queue, user_data, submitted_ns)`.
     pending_flips: VecDeque<(Weak<EventQ>, u64, u64)>,
 }
@@ -244,48 +251,69 @@ impl NvDrmDev {
     fn present_fbdev(&self) -> bool {
         let Some(fb) = self.fbdev.as_ref() else { return false };
         self.grab_ownership();
-        let mut req = vec![0u8; NVKMS_REQ_CFG_SIZE];
-        let mut reply = vec![0u8; NVKMS_REPLY_CFG_SIZE];
-        NVKMS_REQ_CFG_HEADS_MASK.set(&mut req, 1u32);
-        let hc = &mut req[NVKMS_REQ_CFG_HEADS..][..NVKMS_HEAD_CFG_SIZE];
-        NVKMS_HEAD_OLUT_SCALE.set(hc, NVKMS_OLUT_FP_NORM_SCALE_DEFAULT);
-        NVKMS_HEAD_COLOR_FMT.set(hc, NV_KMS_REQUESTED_COLOR_FORMAT_UNKNOWN);
-        NVKMS_HEAD_ACTIVE.set(hc, 1);
-        NVKMS_HEAD_NUM_DPY.set(hc, 1);
-        NVKMS_HEAD_DPY0.set(hc, fb.dpy);
-        hc[NVKMS_HEAD_MODE..NVKMS_HEAD_MODE + NVKMS_DPY_MODE_SIZE].copy_from_slice(&fb.mode.raw_kapi);
-        NVKMS_HEAD_CFG_FLAGS.set(
-            hc,
-            NVKMS_HEAD_FLAG_ACTIVE_CHANGED | NVKMS_HEAD_FLAG_DISPLAYS_CHANGED | NVKMS_HEAD_FLAG_MODE_CHANGED,
-        );
-        let lc = &mut hc[NVKMS_HEAD_LAYER0..];
-        NVKMS_LAYER_CSC_M00.set(lc, 0x0001_0000);
-        NVKMS_LAYER_CSC_M11.set(lc, 0x0001_0000);
-        NVKMS_LAYER_CSC_M22.set(lc, 0x0001_0000);
-        NVKMS_LAYER_SURFACE.set(lc, fb.surface);
-        NVKMS_LAYER_MIN_PRESENT.set(lc, 1);
-        NVKMS_LAYER_TEARING.set(lc, 0);
-        NVKMS_LAYER_SRCX.set(lc, 0);
-        NVKMS_LAYER_SRCY.set(lc, 0);
-        NVKMS_LAYER_SRCW.set(lc, fb.w as u16);
-        NVKMS_LAYER_SRCH.set(lc, fb.h as u16);
-        NVKMS_LAYER_DSTX.set(lc, 0);
-        NVKMS_LAYER_DSTY.set(lc, 0);
-        NVKMS_LAYER_DSTW.set(lc, fb.w as u16);
-        NVKMS_LAYER_DSTH.set(lc, fb.h as u16);
-        NVKMS_LAYER_FLAGS.set(
-            lc,
-            NVKMS_LAYER_FLAG_SURFACE_CHANGED
-                | NVKMS_LAYER_FLAG_SRC_XY_CHANGED
-                | NVKMS_LAYER_FLAG_SRC_WH_CHANGED
-                | NVKMS_LAYER_FLAG_DST_XY_CHANGED
-                | NVKMS_LAYER_FLAG_DST_WH_CHANGED,
-        );
-        unsafe { core::arch::asm!("sfence") };
-        let apply: FnApplyCfg = self.kapi.fn_ptr(NVKMS_KAPI_FN_APPLY_MODESET);
-        let ok = apply(self.p_dev, req.as_ptr(), reply.as_mut_ptr(), 1) != 0;
-        if !ok {
-            let flip_res = NVKMS_REPLY_FLIP_RESULT.get(&reply);
+        let can_fastset = {
+            let k = self.kms.lock();
+            k.crtcs.iter().find(|c| c.head == 0).map(|c| {
+                c.hw_active
+                    && c.hw_dpys.as_slice() == [fb.dpy]
+                    && c.hw_mode.as_ref().map(|m| m.raw_kapi == fb.mode.raw_kapi).unwrap_or(false)
+            }).unwrap_or(false)
+        };
+        let submit = |mode_flags: u16| -> (bool, u32) {
+            let mut req = vec![0u8; NVKMS_REQ_CFG_SIZE];
+            let mut reply = vec![0u8; NVKMS_REPLY_CFG_SIZE];
+            NVKMS_REQ_CFG_HEADS_MASK.set(&mut req, 1u32);
+            let hc = &mut req[NVKMS_REQ_CFG_HEADS..][..NVKMS_HEAD_CFG_SIZE];
+            NVKMS_HEAD_OLUT_SCALE.set(hc, NVKMS_OLUT_FP_NORM_SCALE_DEFAULT);
+            NVKMS_HEAD_COLOR_FMT.set(hc, NV_KMS_REQUESTED_COLOR_FORMAT_UNKNOWN);
+            NVKMS_HEAD_ACTIVE.set(hc, 1);
+            NVKMS_HEAD_NUM_DPY.set(hc, 1);
+            NVKMS_HEAD_DPY0.set(hc, fb.dpy);
+            hc[NVKMS_HEAD_MODE..NVKMS_HEAD_MODE + NVKMS_DPY_MODE_SIZE].copy_from_slice(&fb.mode.raw_kapi);
+            NVKMS_HEAD_CFG_FLAGS.set(hc, mode_flags);
+            let lc = &mut hc[NVKMS_HEAD_LAYER0..];
+            NVKMS_LAYER_CSC_M00.set(lc, 0x0001_0000);
+            NVKMS_LAYER_CSC_M11.set(lc, 0x0001_0000);
+            NVKMS_LAYER_CSC_M22.set(lc, 0x0001_0000);
+            NVKMS_LAYER_SURFACE.set(lc, fb.surface);
+            NVKMS_LAYER_MIN_PRESENT.set(lc, 1);
+            NVKMS_LAYER_TEARING.set(lc, 0);
+            NVKMS_LAYER_SRCX.set(lc, 0);
+            NVKMS_LAYER_SRCY.set(lc, 0);
+            NVKMS_LAYER_SRCW.set(lc, fb.w as u16);
+            NVKMS_LAYER_SRCH.set(lc, fb.h as u16);
+            NVKMS_LAYER_DSTX.set(lc, 0);
+            NVKMS_LAYER_DSTY.set(lc, 0);
+            NVKMS_LAYER_DSTW.set(lc, fb.w as u16);
+            NVKMS_LAYER_DSTH.set(lc, fb.h as u16);
+            NVKMS_LAYER_FLAGS.set(
+                lc,
+                NVKMS_LAYER_FLAG_SURFACE_CHANGED
+                    | NVKMS_LAYER_FLAG_SRC_XY_CHANGED
+                    | NVKMS_LAYER_FLAG_SRC_WH_CHANGED
+                    | NVKMS_LAYER_FLAG_DST_XY_CHANGED
+                    | NVKMS_LAYER_FLAG_DST_WH_CHANGED,
+            );
+            unsafe { core::arch::asm!("sfence") };
+            let apply: FnApplyCfg = self.kapi.fn_ptr(NVKMS_KAPI_FN_APPLY_MODESET);
+            let ok = apply(self.p_dev, req.as_ptr(), reply.as_mut_ptr(), 1) != 0;
+            (ok, NVKMS_REPLY_FLIP_RESULT.get(&reply))
+        };
+        let full_flags = NVKMS_HEAD_FLAG_ACTIVE_CHANGED | NVKMS_HEAD_FLAG_DISPLAYS_CHANGED | NVKMS_HEAD_FLAG_MODE_CHANGED;
+        let (mut ok, mut flip_res) = submit(if can_fastset { 0 } else { full_flags });
+        if !ok && can_fastset {
+            (ok, flip_res) = submit(full_flags);
+        }
+        if ok {
+            let mut k = self.kms.lock();
+            if let Some(cr) = k.crtcs.iter_mut().find(|c| c.head == 0) {
+                cr.hw_active = true;
+                cr.hw_dpys.clear();
+                cr.hw_dpys.push(fb.dpy);
+                cr.hw_mode = Some(fb.mode.clone());
+                cr.hw_has_fb = true;
+            }
+        } else {
             crate::println!(
                 "nvidia-drm: fbdev modeset FAILED dpy={:#x} mode={}x{}@{}Hz flipResult={}",
                 fb.dpy, fb.w, fb.h, fb.mode.hz, flip_res
@@ -685,6 +713,7 @@ pub fn init() {
         crtcs.push(NvCrtc {
             id: crtc_id, head: h,
             active: false, mode_blob_id: 0, cur_mode: None, fb_id: 0,
+            hw_active: false, hw_dpys: Vec::new(), hw_mode: None, hw_has_fb: false,
             pending_flips: VecDeque::new(),
         });
     }
