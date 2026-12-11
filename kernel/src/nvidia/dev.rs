@@ -343,7 +343,7 @@ impl NvFile {
             }
             NV_ESC_ATTACH_GPUS_TO_FD => {
                 ctl_only()?;
-                let ids: Vec<u32> = a.chunks_exact(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap())).collect();
+                let ids: Vec<u32> = a.chunks_exact(4).map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect();
                 if ids.is_empty() { return Err(EINVAL) }
                 let mut att = self.attached_gpus.lock();
                 if !att.is_empty() { return Err(EINVAL) }
@@ -366,7 +366,7 @@ impl NvFile {
             }
             NV_ESC_SYS_PARAMS => {
                 ctl_only()?;
-                let m = u64::from_ne_bytes(a[0..8].try_into().unwrap());
+                let m = u64::from_ne_bytes(a.get(0..8).and_then(|s| <[u8; 8]>::try_from(s).ok()).ok_or(EINVAL)?);
                 match dev.numa_memblock_size.compare_exchange(0, m, Ordering::AcqRel, Ordering::Acquire) {
                     Ok(_) => Ok(()),
                     Err(cur) => if cur == m { Ok(()) } else { Err(EBUSY) },
@@ -403,7 +403,7 @@ impl NvFile {
 
 pub static TRACE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 fn trace(nr: u32, a: &[u8], r: &KResult<()>) {
-    let w = |o: usize| a.get(o..o + 4).map(|b| u32::from_ne_bytes(b.try_into().unwrap())).unwrap_or(0);
+    let w = |o: usize| a.get(o..o + 4).and_then(|b| <[u8; 4]>::try_from(b).ok()).map(u32::from_ne_bytes).unwrap_or(0);
     match nr {
         0x2b => crate::println!("nvidia: ioctl RM_ALLOC class {:#x} -> status {:#x}", w(12), w(if a.len() == 0x30 { 0x28 } else { 0x1c })),
         0x2a => crate::println!("nvidia: ioctl RM_CONTROL cmd {:#x} -> status {:#x}", w(8), w(0x1c)),

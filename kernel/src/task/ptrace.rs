@@ -985,9 +985,9 @@ pub fn sys_ptrace(request: u64, pid: i32, addr: u64, data: u64) -> KResult<i64> 
             let mut raw = [0u8; 128];
             uaccess::copy_from_user(&mut raw, data)?;
             let mut si = SigInfo::default();
-            si.signo = i32::from_ne_bytes(raw[0..4].try_into().unwrap());
-            si.errno = i32::from_ne_bytes(raw[4..8].try_into().unwrap());
-            si.code = i32::from_ne_bytes(raw[8..12].try_into().unwrap());
+            si.signo = i32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            si.errno = i32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]);
+            si.code = i32::from_ne_bytes([raw[8], raw[9], raw[10], raw[11]]);
             let mut pg = t.ptrace.lock();
             if let Some(ref mut ps) = *pg {
                 ps.stop_siginfo = si;

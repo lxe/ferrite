@@ -94,10 +94,11 @@ impl WaitQueue {
         }
         if len == 1 {
             // Keep VecDeque heap capacity alive across ping-pong wakeups (zero malloc/free)
-            let t = q.pop_front().unwrap();
-            self.waiters.store(0, Ordering::Release);
-            drop(q);
-            sched::wake(&t);
+            if let Some(t) = q.pop_front() {
+                self.waiters.store(0, Ordering::Release);
+                drop(q);
+                sched::wake(&t);
+            }
             return;
         }
         let v: VecDeque<Arc<Task>> = core::mem::take(&mut *q);
@@ -132,12 +133,19 @@ pub fn wait_until<R>(wqs: &[&WaitQueue], deadline: Option<u64>, mut cond: impl F
     // Fast path: condition already satisfied — skip Arc refcount, timer, and WaitQueue locks.
     if let Some(r) = cond() { return Ok(r) }
     let cur = current_arc();
-    let timed_out = deadline.map(|_| Arc::new(core::sync::atomic::AtomicBool::new(false)));
-    let timer = deadline.map(|d| {
-        let t = cur.clone();
-        let flag = timed_out.clone().unwrap();
-        crate::time::add_timer(d, alloc::boxed::Box::new(move || { flag.store(true, core::sync::atomic::Ordering::Release); sched::wake(&t); }))
-    });
+    let (timed_out, timer) = match deadline {
+        Some(d) => {
+            let flag = Arc::new(core::sync::atomic::AtomicBool::new(false));
+            let flag_cb = flag.clone();
+            let t = cur.clone();
+            let key = crate::time::add_timer(d, alloc::boxed::Box::new(move || {
+                flag_cb.store(true, core::sync::atomic::Ordering::Release);
+                sched::wake(&t);
+            }));
+            (Some(flag), Some(key))
+        }
+        None => (None, None),
+    };
     let mut spins = 0;
     let r = loop {
         if spins > 0 { crate::prof::add(crate::prof::P::Respin, 0); }

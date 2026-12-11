@@ -104,10 +104,11 @@ impl Inode for PgoFile {
     fn stat(&self) -> Stat { Stat { dev: 3, ino: self.ino, mode: S_IFREG | 0o666, nlink: 1, blksize: 4096, ..Default::default() } }
     fn read_at(&self, off: u64, buf: &mut IoBuf, _f: Option<&File>) -> KResult<usize> {
         let mut guard = self.cached.lock();
-        if off == 0 || guard.is_none() {
-            *guard = Some(crate::pgo::snapshot());
-        }
-        let data = guard.as_ref().unwrap();
+        let data = if off == 0 {
+            guard.insert(crate::pgo::snapshot())
+        } else {
+            guard.get_or_insert_with(crate::pgo::snapshot)
+        };
         if off >= data.len() as u64 { return Ok(0) }
         let n = buf.len().min(data.len() - off as usize);
         let chunk = data[off as usize..off as usize + n].to_vec();

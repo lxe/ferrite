@@ -148,7 +148,7 @@ pub(super) fn runs_punch(runs: &mut BTreeMap<u64, RunSlice>, cut_s: u64, cut_len
     if keys.is_empty() { return 0; }
     let mut removed = 0usize;
     for s in keys {
-        let rs = runs.remove(&s).unwrap();
+        let Some(rs) = runs.remove(&s) else { continue };
         let e = s + rs.len as u64;
         let ov_s = s.max(cut_s);
         let ov_e = e.min(cut_e);

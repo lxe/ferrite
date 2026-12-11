@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 #![allow(dead_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 
 extern crate alloc;
 
@@ -207,7 +208,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
 
     // tasks: the boot context becomes the idle task (and APs get their own idle tasks)
     ns::init();
-    let kmm = mm::vm::Mm::new().expect("kernel mm");
+    let Ok(kmm) = mm::vm::Mm::new() else { panic!("kernel mm") };
     task::process::KERNEL_MM.set(kmm.clone());
     let idle_proc = task::process::Process::new(0, alloc::sync::Weak::new(), 0, 0);
     let idle_fs = Arc::new(sync::SpinLock::new(task::FsCtx::new_root(fs::root())));
@@ -262,8 +263,13 @@ fn start_init(path: &[u8]) {
         let files = t.files();
         let mut ft = files.lock();
         for _ in 0..3 {
-            let con = fs::File::new(con_ino.clone(), fs::O_RDWR, b"/dev/console".to_vec()).unwrap();
-            ft.alloc(con, false).unwrap();
+            let con = match fs::File::new(con_ino.clone(), fs::O_RDWR, b"/dev/console".to_vec()) {
+                Ok(f) => f,
+                Err(e) => panic!("cannot open /dev/console for init: {:?}", e),
+            };
+            if let Err(e) = ft.alloc(con, false) {
+                panic!("cannot allocate init stdio fd: {:?}", e);
+            }
         }
     }
     let mut frame = arch::trap::TrapFrame::default();

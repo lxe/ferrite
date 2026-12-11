@@ -98,7 +98,7 @@ pub fn set_range_lock(inode_key: usize, owner: Owner, pid: i32, ltype: u16, star
     let r = if blocking {
         wait_until(&[&LOCK_WQ], None, try_acquire)?
     } else {
-        try_acquire().unwrap()
+        try_acquire().unwrap_or(Err(EAGAIN))
     };
     if r.is_ok() { LOCK_WQ.wake_all(); }
     r
@@ -159,7 +159,7 @@ pub fn do_flock(inode_key: usize, file_id: usize, op: u32) -> KResult<()> {
         Some(Ok(()))
     };
     let r = if nonblock {
-        try_acquire().unwrap()
+        try_acquire().unwrap_or(Err(EAGAIN))
     } else {
         wait_until(&[&LOCK_WQ], None, try_acquire)?
     };

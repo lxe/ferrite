@@ -222,8 +222,8 @@ impl Interval {
         b[8..12].copy_from_slice(&fl.to_le_bytes());
     }
     fn from_bytes(b: &[u8]) -> Interval {
-        let fl = u32::from_le_bytes(b[8..12].try_into().unwrap());
-        Interval { min: u32::from_le_bytes(b[0..4].try_into().unwrap()), max: u32::from_le_bytes(b[4..8].try_into().unwrap()),
+        let fl = rd32(b, 8);
+        Interval { min: rd32(b, 0), max: rd32(b, 4),
             openmin: fl & 1 != 0, openmax: fl & 2 != 0, integer: fl & 4 != 0, empty: fl & 8 != 0 }
     }
 }
@@ -310,7 +310,12 @@ pub struct HwParams {
     pub sync: [u8; 16],
     raw: [u8; HW_PARAMS_SIZE],
 }
-fn rd32(b: &[u8], o: usize) -> u32 { u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) }
+fn rd32(b: &[u8], o: usize) -> u32 {
+    b.get(o..o + 4).and_then(|s| <[u8; 4]>::try_from(s).ok()).map(u32::from_le_bytes).unwrap_or(0)
+}
+fn rd64(b: &[u8], o: usize) -> u64 {
+    b.get(o..o + 8).and_then(|s| <[u8; 8]>::try_from(s).ok()).map(u64::from_le_bytes).unwrap_or(0)
+}
 impl HwParams {
     pub fn from_bytes(b: &[u8; HW_PARAMS_SIZE]) -> HwParams {
         let mut masks = [Mask::none(); NMASK];
@@ -319,8 +324,8 @@ impl HwParams {
         for (k, i) in intervals.iter_mut().enumerate() { *i = Interval::from_bytes(&b[OFF_INTERVALS + k * 12..]) }
         HwParams { flags: rd32(b, 0), masks, intervals, rmask: rd32(b, OFF_RMASK), cmask: rd32(b, OFF_CMASK), info: rd32(b, OFF_INFO),
             msbits: rd32(b, OFF_MSBITS), rate_num: rd32(b, OFF_RATE_NUM), rate_den: rd32(b, OFF_RATE_DEN),
-            fifo_size: u64::from_le_bytes(b[OFF_FIFO..OFF_FIFO + 8].try_into().unwrap()),
-            sync: b[OFF_SYNC..OFF_SYNC + 16].try_into().unwrap(), raw: *b }
+            fifo_size: rd64(b, OFF_FIFO),
+            sync: b.get(OFF_SYNC..OFF_SYNC + 16).and_then(|s| <[u8; 16]>::try_from(s).ok()).unwrap_or_default(), raw: *b }
     }
     pub fn to_bytes(&self) -> [u8; HW_PARAMS_SIZE] {
         let mut b = self.raw;

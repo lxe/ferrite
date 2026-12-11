@@ -747,8 +747,8 @@ impl Substream {
     fn sw_params(&self, arg: u64) -> KResult<i64> {
         let mut b = [0u8; 136];
         uaccess::copy_from_user(&mut b, arg)?;
-        let r32 = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
-        let r64 = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        let r32 = |o: usize| b.get(o..o + 4).and_then(|s| <[u8; 4]>::try_from(s).ok()).map(u32::from_le_bytes).unwrap_or(0);
+        let r64 = |o: usize| b.get(o..o + 8).and_then(|s| <[u8; 8]>::try_from(s).ok()).map(u64::from_le_bytes).unwrap_or(0);
         let (tstamp_mode, period_step, avail_min, start_threshold, stop_threshold, silence_threshold, silence_size, proto, tstamp_type) =
             (r32(0) as i32, r32(4), r64(16), r64(32), r64(40), r64(48), r64(56), r32(72), r32(76));
         let mut rt = self.lock();

@@ -92,7 +92,7 @@ impl NvFile {
 
     /// `NV_ESC_RM_ALLOC`/`CONTROL`/`FREE`: the nested parameter block in and out around `transport::dispatch`.
     fn rm(&self, nr: u32, top: &mut [u8]) -> KResult<i32> {
-        let class = if top.len() >= 16 { u32::from_le_bytes(top[12..16].try_into().unwrap()) } else { 0 };
+        let class = top.get(12..16).and_then(|s| <[u8; 4]>::try_from(s).ok()).map(u32::from_le_bytes).unwrap_or(0);
         if let escape::Route::Fail(_) = escape::route(nr, top.len(), self.control(), class) { return Err(EINVAL) }
         let (ptr, len) = match nr {
             escape::RM_CONTROL => {

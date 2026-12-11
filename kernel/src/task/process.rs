@@ -759,7 +759,9 @@ pub fn wait(target: WaitTarget, options: u32) -> KResult<(i32, i32, Option<(u64,
             if options & WALL == 0 && ((options & WCLONE != 0) != (es != 17)) { continue }
             found_any = true;
             let mut ci = c.inner.lock();
-            if ci.exit_status.is_some() && ci.threads.is_empty() && options & WEXITED != 0 { idx = Some(i); break }
+            if let Some(st) = ci.exit_status {
+                if ci.threads.is_empty() && options & WEXITED != 0 { idx = Some((i, st)); break }
+            }
             if let Some(st) = ci.stop_report {
                 let is_cont = st == 0xffff;
                 if (is_cont && options & WCONTINUED != 0) || (!is_cont && options & WUNTRACED != 0) {
@@ -770,7 +772,7 @@ pub fn wait(target: WaitTarget, options: u32) -> KResult<(i32, i32, Option<(u64,
             }
         }
         if let Some((pid, st)) = report { return Some(Ok((pid, st, None))) }
-        if let Some(i) = idx {
+        if let Some((i, st)) = idx {
             let c = if options & WNOWAIT != 0 {
                 mi.children[i].clone()
             } else {
@@ -778,7 +780,6 @@ pub fn wait(target: WaitTarget, options: u32) -> KResult<(i32, i32, Option<(u64,
                 PROCS.lock().remove(&c.pid);
                 c
             };
-            let st = c.inner.lock().exit_status.unwrap();
             let cut = c.inner.lock().cutime;
             mi.cutime += cut;
             return Some(Ok((c.pid_in_ns(&me.pid_ns), st, Some((cut, 0)))));

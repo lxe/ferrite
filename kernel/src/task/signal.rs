@@ -512,7 +512,12 @@ pub fn sigreturn(f: &mut TrapFrame) -> KResult<u64> {
     let frame = f.rsp - 8;
     let mut b = [0u8; 440];
     uaccess::copy_from_user(&mut b, frame)?;
-    let get = |off: usize| u64::from_ne_bytes(b[off..off + 8].try_into().unwrap());
+    let get = |off: usize| {
+        b.get(off..off + 8)
+            .and_then(|s| s.try_into().ok())
+            .map(u64::from_ne_bytes)
+            .unwrap_or(0)
+    };
     let sc = 8 + 40;
     f.r8 = get(sc); f.r9 = get(sc + 8); f.r10 = get(sc + 16); f.r11 = get(sc + 24);
     f.r12 = get(sc + 32); f.r13 = get(sc + 40); f.r14 = get(sc + 48); f.r15 = get(sc + 56);
@@ -529,16 +534,16 @@ pub fn sigreturn(f: &mut TrapFrame) -> KResult<u64> {
         let mut area = core::mem::MaybeUninit::<FpuArea>::uninit();
         let area = unsafe { &mut *area.as_mut_ptr() };
         uaccess::copy_from_user(&mut area.0[..xs], fp)?;
-        let magic1 = u32::from_ne_bytes(area.0[464..468].try_into().unwrap());
+        let magic1 = area.0.get(464..468).and_then(|s| s.try_into().ok()).map(u32::from_ne_bytes).unwrap_or(0);
         if magic1 != FP_XSTATE_MAGIC1 {
             // legacy-only image: mark x87+SSE present, AVX in init state
             area.0[512..xs].fill(0);
             area.0[512..520].copy_from_slice(&3u64.to_ne_bytes());
         }
         // sanitize: MXCSR reserved bits, XSAVE header (xstate_bv within XCR0, no compaction, reserved zero)
-        let mx = u32::from_ne_bytes(area.0[24..28].try_into().unwrap()) & 0xffff;
+        let mx = area.0.get(24..28).and_then(|s| s.try_into().ok()).map(u32::from_ne_bytes).unwrap_or(0) & 0xffff;
         area.0[24..28].copy_from_slice(&mx.to_ne_bytes());
-        let bv = u64::from_ne_bytes(area.0[512..520].try_into().unwrap()) & super::XCR0;
+        let bv = area.0.get(512..520).and_then(|s| s.try_into().ok()).map(u64::from_ne_bytes).unwrap_or(0) & super::XCR0;
         area.0[512..576].fill(0);
         area.0[512..520].copy_from_slice(&bv.to_ne_bytes());
         area.0[464..512].fill(0);

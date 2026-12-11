@@ -173,7 +173,7 @@ impl Inode for InotifyFd {
                 let mut bytes = Vec::new();
                 while let Some(ev) = s.queue.front() {
                     if bytes.len() + ev.wire_len() > cap { break }
-                    let ev = s.queue.pop_front().unwrap();
+                    let Some(ev) = s.queue.pop_front() else { break };
                     s.queued_bytes = s.queued_bytes.saturating_sub(ev.wire_len());
                     ev.encode(&mut bytes);
                 }
@@ -282,7 +282,7 @@ pub fn sys_inotify_add_watch(fd: i32, pathname: u64, mask: u32) -> KResult<i64> 
     let mut s = inotify.st.lock();
     let (wd, new_mask, is_new) = if let Some(&existing_wd) = s.key_to_wd.get(&key) {
         if (mask & IN_MASK_CREATE) != 0 { return Err(EEXIST) }
-        let entry = s.watches.get_mut(&existing_wd).unwrap();
+        let entry = s.watches.get_mut(&existing_wd).ok_or(ENOENT)?;
         let m = if (mask & IN_MASK_ADD) != 0 { entry.1 | mask } else { mask };
         entry.1 = m;
         (existing_wd, m, false)

@@ -106,9 +106,9 @@ impl Inode for CtlFile {
             PCM_INFO => {
                 let mut hdr = [0u8; 12];
                 uaccess::copy_from_user(&mut hdr, arg)?;
-                let dev = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
-                let sub = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
-                let stream = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                let dev = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                let sub = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+                let stream = i32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
                 if !(0..=1).contains(&stream) { return Err(EINVAL) }
                 let p = self.card.pcms.iter().find(|p| p.device == dev).ok_or(ENXIO)?;
                 let s = p.streams[stream as usize].as_ref().ok_or(ENOENT)?;

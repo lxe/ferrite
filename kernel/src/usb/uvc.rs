@@ -764,8 +764,8 @@ impl Inode for UvcFile {
             VIDIOC_ENUM_FMT => {
                 let mut desc = [0u8; 64];
                 uaccess::copy_from_user(&mut desc, arg)?;
-                let idx = u32::from_le_bytes(desc[0..4].try_into().unwrap()) as usize;
-                let typ = u32::from_le_bytes(desc[4..8].try_into().unwrap());
+                let idx = rd_u32(&desc[0..4]) as usize;
+                let typ = rd_u32(&desc[4..8]);
                 if typ != V4L2_BUF_TYPE_VIDEO_CAPTURE { return Err(EINVAL) }
                 let fmt = self.dev.formats.get(idx).ok_or(EINVAL)?;
                 let flags = if fmt.compressed { V4L2_FMT_FLAG_COMPRESSED } else { 0 };
@@ -778,8 +778,8 @@ impl Inode for UvcFile {
             VIDIOC_ENUM_FRAMESIZES => {
                 let mut fs = [0u8; 44];
                 uaccess::copy_from_user(&mut fs, arg)?;
-                let idx = u32::from_le_bytes(fs[0..4].try_into().unwrap()) as usize;
-                let pixfmt = u32::from_le_bytes(fs[4..8].try_into().unwrap());
+                let idx = rd_u32(&fs[0..4]) as usize;
+                let pixfmt = rd_u32(&fs[4..8]);
                 let fmt = self.dev.formats.iter().find(|f| f.fourcc == pixfmt).ok_or(EINVAL)?;
                 let frm = fmt.frames.get(idx).ok_or(EINVAL)?;
                 fs[8..12].copy_from_slice(&V4L2_FRMSIZE_TYPE_DISCRETE.to_le_bytes());
@@ -791,10 +791,10 @@ impl Inode for UvcFile {
             VIDIOC_ENUM_FRAMEINTERVALS => {
                 let mut fi = [0u8; 52];
                 uaccess::copy_from_user(&mut fi, arg)?;
-                let idx = u32::from_le_bytes(fi[0..4].try_into().unwrap()) as usize;
-                let pixfmt = u32::from_le_bytes(fi[4..8].try_into().unwrap());
-                let w = u32::from_le_bytes(fi[8..12].try_into().unwrap()) as u16;
-                let h = u32::from_le_bytes(fi[12..16].try_into().unwrap()) as u16;
+                let idx = rd_u32(&fi[0..4]) as usize;
+                let pixfmt = rd_u32(&fi[4..8]);
+                let w = rd_u32(&fi[8..12]) as u16;
+                let h = rd_u32(&fi[12..16]) as u16;
                 let fmt = self.dev.formats.iter().find(|f| f.fourcc == pixfmt).ok_or(EINVAL)?;
                 let frm = fmt.frames.iter().find(|fr| fr.width == w && fr.height == h).ok_or(EINVAL)?;
                 let ival = *frm.intervals.get(idx).ok_or(EINVAL)?;
@@ -809,7 +809,7 @@ impl Inode for UvcFile {
             VIDIOC_G_FMT => {
                 let mut raw = [0u8; 208];
                 uaccess::copy_from_user(&mut raw, arg)?;
-                let typ = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+                let typ = rd_u32(&raw[0..4]);
                 if typ != V4L2_BUF_TYPE_VIDEO_CAPTURE { return Err(EINVAL) }
                 let st = self.dev.st.lock();
                 let (fmt, frm) = self.dev.current_fmt_frame(&st);
@@ -821,11 +821,11 @@ impl Inode for UvcFile {
             VIDIOC_TRY_FMT | VIDIOC_S_FMT => {
                 let mut raw = [0u8; 208];
                 uaccess::copy_from_user(&mut raw, arg)?;
-                let typ = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+                let typ = rd_u32(&raw[0..4]);
                 if typ != V4L2_BUF_TYPE_VIDEO_CAPTURE { return Err(EINVAL) }
-                let req_w = u32::from_le_bytes(raw[8..12].try_into().unwrap());
-                let req_h = u32::from_le_bytes(raw[12..16].try_into().unwrap());
-                let req_fcc = u32::from_le_bytes(raw[16..20].try_into().unwrap());
+                let req_w = rd_u32(&raw[8..12]);
+                let req_h = rd_u32(&raw[12..16]);
+                let req_fcc = rd_u32(&raw[16..20]);
                 let (fi, fri) = self.dev.match_format(req_fcc, req_w, req_h);
                 if cmd == VIDIOC_S_FMT {
                     let mut st = self.dev.st.lock();
@@ -843,12 +843,12 @@ impl Inode for UvcFile {
             VIDIOC_G_PARM | VIDIOC_S_PARM => {
                 let mut sp = [0u8; 204];
                 uaccess::copy_from_user(&mut sp, arg)?;
-                let typ = u32::from_le_bytes(sp[0..4].try_into().unwrap());
+                let typ = rd_u32(&sp[0..4]);
                 if typ != V4L2_BUF_TYPE_VIDEO_CAPTURE { return Err(EINVAL) }
                 let mut st = self.dev.st.lock();
                 if cmd == VIDIOC_S_PARM {
-                    let num = u32::from_le_bytes(sp[12..16].try_into().unwrap());
-                    let den = u32::from_le_bytes(sp[16..20].try_into().unwrap());
+                    let num = rd_u32(&sp[12..16]);
+                    let den = rd_u32(&sp[16..20]);
                     if num > 0 && den > 0 {
                         let req_ival = ((num as u64) * 10_000_000 / (den as u64)) as u32;
                         let (_, frm) = self.dev.current_fmt_frame(&st);
@@ -869,9 +869,9 @@ impl Inode for UvcFile {
             VIDIOC_REQBUFS => {
                 let mut rb = [0u8; 20];
                 uaccess::copy_from_user(&mut rb, arg)?;
-                let count = u32::from_le_bytes(rb[0..4].try_into().unwrap());
-                let typ = u32::from_le_bytes(rb[4..8].try_into().unwrap());
-                let mem = u32::from_le_bytes(rb[8..12].try_into().unwrap());
+                let count = rd_u32(&rb[0..4]);
+                let typ = rd_u32(&rb[4..8]);
+                let mem = rd_u32(&rb[8..12]);
                 if typ != V4L2_BUF_TYPE_VIDEO_CAPTURE || mem != V4L2_MEMORY_MMAP { return Err(EINVAL) }
                 let mut st = self.dev.st.lock();
                 if st.streaming { return Err(EBUSY) }
@@ -905,7 +905,7 @@ impl Inode for UvcFile {
             VIDIOC_QUERYBUF => {
                 let mut raw = [0u8; 88];
                 uaccess::copy_from_user(&mut raw, arg)?;
-                let idx = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+                let idx = rd_u32(&raw[0..4]) as usize;
                 let st = self.dev.st.lock();
                 let b = st.buffers.get(idx).ok_or(EINVAL)?;
                 write_v4l2_buf(&mut raw, b);
@@ -916,7 +916,7 @@ impl Inode for UvcFile {
             VIDIOC_QBUF => {
                 let mut raw = [0u8; 88];
                 uaccess::copy_from_user(&mut raw, arg)?;
-                let idx = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+                let idx = rd_u32(&raw[0..4]) as usize;
                 let mut st = self.dev.st.lock();
                 let b = st.buffers.get_mut(idx).ok_or(EINVAL)?;
                 if (b.flags & V4L2_BUF_FLAG_QUEUED) != 0 { return Err(EINVAL) }
@@ -982,7 +982,7 @@ impl Inode for UvcFile {
             VIDIOC_ENUMINPUT => {
                 let mut inp = [0u8; 80];
                 uaccess::copy_from_user(&mut inp, arg)?;
-                let idx = u32::from_le_bytes(inp[0..4].try_into().unwrap());
+                let idx = rd_u32(&inp[0..4]);
                 if idx != 0 { return Err(EINVAL) }
                 put_cstr(&mut inp[4..36], "Camera 1");
                 inp[36..40].copy_from_slice(&V4L2_INPUT_TYPE_CAMERA.to_le_bytes());
@@ -1006,6 +1006,9 @@ impl Inode for UvcFile {
 
     fn as_any(&self) -> &dyn Any { self }
 }
+
+#[inline]
+fn rd_u32(b: &[u8]) -> u32 { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) }
 
 fn interval_to_fract(ival_100ns: u32) -> (u32, u32) {
     let iv = ival_100ns.max(1);

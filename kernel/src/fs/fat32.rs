@@ -552,14 +552,15 @@ impl Inode for Fat32Inode {
             }
             off += 32;
         }
-        if run < need_slots {
+        let base_off = if let Some(off) = start_off.filter(|_| run >= need_slots) {
+            off
+        } else {
             let new_c = self.fs.alloc_cluster(chain.last().copied(), true)?;
             chain.push(new_c);
             let old_len = data.len();
             data.resize(old_len + self.fs.clus_bytes, 0);
-            start_off = Some(old_len);
-        }
-        let base_off = start_off.unwrap();
+            old_len
+        };
 
         let first_clus = if is_dir {
             let c = self.fs.alloc_cluster(None, true)?;

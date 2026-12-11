@@ -168,7 +168,14 @@ pub fn root() -> Arc<dyn Inode> { ROOT.get().clone() }
 pub fn mkdirs(path: &str) -> Arc<dyn Inode> {
     let mut d = root();
     for c in path.split('/').filter(|c| !c.is_empty()) {
-        d = d.lookup(c.as_bytes()).or_else(|_| d.create(c.as_bytes(), S_IFDIR | 0o755, 0)).unwrap();
+        let next = d
+            .lookup(c.as_bytes())
+            .or_else(|_| d.create(c.as_bytes(), S_IFDIR | 0o755, 0))
+            .or_else(|_| d.lookup(c.as_bytes()));
+        match next {
+            Ok(dir) => d = dir,
+            Err(_) => break,
+        }
     }
     d
 }

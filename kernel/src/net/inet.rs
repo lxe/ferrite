@@ -150,7 +150,7 @@ fn loop_listener_find_in(ns: &crate::ns::NetNs, addr: Ipv4Address, port: u16) ->
     let mut ls = if ns.is_init {
         LOOP_LISTENERS.lock()
     } else {
-        ns.inet.as_ref().unwrap().loop_listeners.lock()
+        ns.inet.as_ref()?.loop_listeners.lock()
     };
     let mut found = None;
     ls.retain(|(ep, w)| {
@@ -217,39 +217,52 @@ impl RxToken for Rx {
                     ETH_RX_BYTES.fetch_add(b.len() as u64, Ordering::Relaxed);
                     ETH_RX_PKTS.fetch_add(1, Ordering::Relaxed);
                     crate::prof::add(crate::prof::P::NicRx, b.len() as u64);
-                    out = Some((f.take().unwrap())(b));
+                    if let Some(cb) = f.take() {
+                        out = Some(cb(b));
+                    }
                 });
                 // A NIC driver may drop corrupted/fragmented frames inside recv() and find
                 // no valid frame remaining; smoltcp treats an empty slice as a cleanly dropped packet.
-                out.unwrap_or_else(|| (f.take().unwrap())(&[]))
+                match (out, f) {
+                    (Some(r), _) => r,
+                    (None, Some(cb)) => cb(&[]),
+                    (None, None) => unreachable!(),
+                }
             }
         }
     }
 }
 impl TxToken for Tx {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        if self.local || self.nic.is_none() {
-            let mut b = self.loop_q.lock().free.pop().unwrap_or_default();
-            b.resize(len, 0);
-            let r = { let _s = crate::prof::span(crate::prof::P::LoopTx); f(&mut b) };
-            if self.local { self.loop_q.lock().q.push_back(b); }
-            return r;
-        }
-        let d = self.nic.unwrap();
+        let d = match self.nic {
+            Some(d) if !self.local => d,
+            _ => {
+                let mut b = self.loop_q.lock().free.pop().unwrap_or_default();
+                b.resize(len, 0);
+                let r = { let _s = crate::prof::span(crate::prof::P::LoopTx); f(&mut b) };
+                if self.local { self.loop_q.lock().q.push_back(b); }
+                return r;
+            }
+        };
         ETH_TX_BYTES.fetch_add(len as u64, Ordering::Relaxed);
         ETH_TX_PKTS.fetch_add(1, Ordering::Relaxed);
         crate::prof::add(crate::prof::P::NicTx, len as u64);
         let mut f = Some(f);
         let mut out = None;
-        if !d.send(len, self.gso, &mut |b| out = Some((f.take().unwrap())(b))) {
-            // ring full after all: build into scratch and drop the frame
-            let mut s = vec![0u8; len];
-            return (f.take().unwrap())(&mut s);
+        d.send(len, self.gso, &mut |b| {
+            if let Some(cb) = f.take() {
+                out = Some(cb(b));
+            }
+        });
+        match (out, f) {
+            (Some(r), _) => r,
+            (None, Some(cb)) => {
+                // ring full after all: build into scratch and drop the frame
+                let mut s = vec![0u8; len];
+                cb(&mut s)
+            }
+            (None, None) => unreachable!(),
         }
-        out.unwrap_or_else(|| {
-            let mut s = vec![0u8; len];
-            (f.take().unwrap())(&mut s)
-        })
     }
     fn set_meta(&mut self, meta: smoltcp::phy::PacketMeta) {
         self.gso = meta.segmentation_offload_size.map(|n| n.get());
@@ -860,7 +873,7 @@ impl Sock {
         if self.netns.is_init {
             with(f)
         } else {
-            Ok(self.netns.inet.as_ref().unwrap().with(f))
+            Ok(self.netns.inet.as_ref().ok_or(ENETUNREACH)?.with(f))
         }
     }
 
@@ -868,8 +881,8 @@ impl Sock {
     fn flush_net(&self) {
         if self.netns.is_init {
             poll();
-        } else {
-            self.netns.inet.as_ref().unwrap().poll();
+        } else if let Some(inet) = self.netns.inet.as_ref() {
+            inet.poll();
         }
     }
 
@@ -894,7 +907,7 @@ impl Sock {
             netns,
         })
     }
-    fn arc(&self) -> Arc<Sock> { self.me.upgrade().unwrap() }
+    fn arc(&self) -> Option<Arc<Sock>> { self.me.upgrade() }
 
     /// Make smoltcp wake this socket's queue when the handle's state changes.
     fn register(&self, n: &mut Net, h: SocketHandle) {
@@ -921,11 +934,14 @@ impl Sock {
     /// Give a UDP socket a local port if it has none yet.
     fn udp_bind(&self, st: &mut St) -> KResult<SocketHandle> {
         let h = self.udp_handle(st)?;
-        if st.local.is_none() {
-            let ep = self.with_net(|n| IpListenEndpoint { addr: None, port: ephemeral(n) })?;
-            st.local = Some(ep);
-        }
-        let ep = st.local.unwrap();
+        let ep = match st.local {
+            Some(ep) => ep,
+            None => {
+                let ep = self.with_net(|n| IpListenEndpoint { addr: None, port: ephemeral(n) })?;
+                st.local = Some(ep);
+                ep
+            }
+        };
         self.with_net(|n| {
             let s = n.set.get_mut::<udp::Socket>(h);
             if !s.is_open() { s.bind(ep).map_err(|_| EADDRINUSE) } else { Ok(()) }
@@ -990,9 +1006,11 @@ impl Sock {
         if self.netns.is_init {
             let g = NET.lock();
             match g.as_ref() { Some(n) => poll_smol(n, &mut st), None => POLLOUT }
-        } else {
-            let g = self.netns.inet.as_ref().unwrap().net.lock();
+        } else if let Some(inet) = self.netns.inet.as_ref() {
+            let g = inet.net.lock();
             match g.as_ref() { Some(n) => poll_smol(n, &mut st), None => POLLOUT }
+        } else {
+            POLLOUT
         }
     }
 
@@ -1040,8 +1058,8 @@ impl Drop for Sock {
         if st.listening {
             if self.netns.is_init {
                 LOOP_LISTENERS.lock().retain(|(_, w)| w.as_ptr() != me_ptr && w.strong_count() > 0);
-            } else {
-                self.netns.inet.as_ref().unwrap().loop_listeners.lock().retain(|(_, w)| w.as_ptr() != me_ptr && w.strong_count() > 0);
+            } else if let Some(inet) = self.netns.inet.as_ref() {
+                inet.loop_listeners.lock().retain(|(_, w)| w.as_ptr() != me_ptr && w.strong_count() > 0);
             }
             for (le, _) in st.loop_accept.drain(..) {
                 le.tx.st.lock().wr_closed = true;
@@ -1068,8 +1086,8 @@ impl Drop for Sock {
             if let Some(n) = g.as_mut() { cleanup(n); }
             drop(g);
             PENDING.store(true, Ordering::Release);
-        } else {
-            let mut g = self.netns.inet.as_ref().unwrap().net.lock();
+        } else if let Some(inet) = self.netns.inet.as_ref() {
+            let mut g = inet.net.lock();
             if let Some(n) = g.as_mut() { cleanup(n); }
         }
     }
@@ -1487,11 +1505,17 @@ impl Sock {
         if self.ty != SOCK_STREAM { return Err(EOPNOTSUPP) }
         let mut st = self.st.lock();
         if st.h.is_some() || st.loop_end.is_some() { return Err(EINVAL) }
-        if st.local.is_none() { st.local = Some(IpListenEndpoint { addr: None, port: self.with_net(ephemeral)? }); }
+        let ep = match st.local {
+            Some(ep) => ep,
+            None => {
+                let ep = IpListenEndpoint { addr: None, port: self.with_net(ephemeral)? };
+                st.local = Some(ep);
+                ep
+            }
+        };
         st.listening = true;
         st.loop_backlog = backlog.clamp(1, 128) as usize;
         let want = (backlog.clamp(1, LISTEN_POOL as i32)) as usize;
-        let ep = st.local.unwrap();
         while st.listen.len() < want {
             let h = self.with_net(|n| -> KResult<SocketHandle> {
                 let mut s = tcp_new(n, LISTEN_BUF, LISTEN_BUF);
@@ -1508,7 +1532,7 @@ impl Sock {
         let mut ls = if self.netns.is_init {
             LOOP_LISTENERS.lock()
         } else {
-            self.netns.inet.as_ref().unwrap().loop_listeners.lock()
+            self.netns.inet.as_ref().ok_or(ENETUNREACH)?.loop_listeners.lock()
         };
         if !ls.iter().any(|(_, w)| w.as_ptr() == me_ptr) {
             ls.push((ep, self.me.clone()));
@@ -1554,15 +1578,16 @@ impl Sock {
         // refill the pool
         {
             let mut st = self.st.lock();
-            let ep = st.local.unwrap();
-            if let Ok(Ok(nh)) = self.with_net(|n| -> KResult<SocketHandle> {
-                let mut s = tcp_new(n, LISTEN_BUF, LISTEN_BUF);
-                s.set_window_capacity(TCP_RCVBUF);
-                s.listen(ep).map_err(|_| EADDRINUSE)?;
-                let h = n.set.add(s);
-                self.register(n, h);
-                Ok(h)
-            }) { st.listen.push(nh); }
+            if let Some(ep) = st.local {
+                if let Ok(Ok(nh)) = self.with_net(|n| -> KResult<SocketHandle> {
+                    let mut s = tcp_new(n, LISTEN_BUF, LISTEN_BUF);
+                    s.set_window_capacity(TCP_RCVBUF);
+                    s.listen(ep).map_err(|_| EADDRINUSE)?;
+                    let h = n.set.add(s);
+                    self.register(n, h);
+                    Ok(h)
+                }) { st.listen.push(nh); }
+            }
         }
         let c = Sock::new_in(self.v6, SOCK_STREAM, Arc::new(WaitQueue::new()), self.netns.clone());
         // lock order is socket state, then NET: read the listener's options first
@@ -2086,7 +2111,7 @@ impl Sock {
     }
 
     fn setsockopt(&self, level: i32, opt: i32, val: &[u8]) -> KResult<()> {
-        let int = || -> KResult<i32> { if val.len() < 4 { return Err(EINVAL) } Ok(i32::from_ne_bytes(val[..4].try_into().unwrap())) };
+        let int = || -> KResult<i32> { if val.len() < 4 { return Err(EINVAL) } Ok(rd_i32_ne(&val[..4])) };
         let mut st = self.st.lock();
         match (level, opt) {
             (1, 7) => { st.sndbuf = (int()?.max(2304) as usize * 2).min(1 << 24) as i32; st.sndbuf_set = true; } // SO_SNDBUF
@@ -2100,8 +2125,8 @@ impl Sock {
             }
             (1, 20) | (1, 21) => {                                                           // SO_RCVTIMEO / SO_SNDTIMEO
                 if val.len() < 16 { return Err(EINVAL) }
-                let s = i64::from_ne_bytes(val[..8].try_into().unwrap());
-                let us = i64::from_ne_bytes(val[8..16].try_into().unwrap());
+                let s = rd_i64_ne(&val[..8]);
+                let us = rd_i64_ne(&val[8..16]);
                 if !(0..1_000_000).contains(&us) { return Err(EDOM) }
                 let ns = (s.max(0) as u64).saturating_mul(1_000_000_000).saturating_add(us as u64 * 1000);
                 if opt == 20 { st.rcvtimeo = ns } else { st.sndtimeo = ns }
@@ -2250,6 +2275,13 @@ fn install(s: Arc<Sock>, flags: u32) -> KResult<i32> {
 }
 pub fn install_new(s: Arc<Sock>, flags: u32) -> KResult<i32> { install(s, flags) }
 
+#[inline]
+fn rd_i32_ne(b: &[u8]) -> i32 { i32::from_ne_bytes([b[0], b[1], b[2], b[3]]) }
+#[inline]
+fn rd_i64_ne(b: &[u8]) -> i64 { i64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) }
+#[inline]
+fn rd_u64_ne(b: &[u8]) -> u64 { u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) }
+
 fn parse_udp_gso_cmsg(ctl_ptr: u64, ctl_len: usize) -> KResult<Option<u16>> {
     if ctl_ptr == 0 || ctl_len < 16 { return Ok(None) }
     let cap = ctl_len.min(4096);
@@ -2265,10 +2297,10 @@ fn parse_udp_gso_cmsg(ctl_ptr: u64, ctl_len: usize) -> KResult<Option<u16>> {
     let mut off = 0usize;
     let mut gso = None;
     while off + 16 <= slice.len() {
-        let cmsg_len = usize::from_ne_bytes(slice[off..off + 8].try_into().unwrap());
+        let cmsg_len = rd_u64_ne(&slice[off..off + 8]) as usize;
         if cmsg_len < 16 || off + cmsg_len > slice.len() { break }
-        let level = i32::from_ne_bytes(slice[off + 8..off + 12].try_into().unwrap());
-        let ty = i32::from_ne_bytes(slice[off + 12..off + 16].try_into().unwrap());
+        let level = rd_i32_ne(&slice[off + 8..off + 12]);
+        let ty = rd_i32_ne(&slice[off + 12..off + 16]);
         if level == 17 && ty == 103 && cmsg_len >= 18 { // SOL_UDP, UDP_SEGMENT
             gso = Some(u16::from_ne_bytes([slice[off + 16], slice[off + 17]]));
         }

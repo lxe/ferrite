@@ -115,7 +115,7 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
         let mut inner = mm.inner.write();
         let free = inner.vmas.range(old + old_len..old + new_len).next().is_none() && old + new_len <= crate::mm::USER_END;
         if free && vma.end == old + old_len {
-            inner.vmas.get_mut(&vma.start).unwrap().end = old + new_len;
+            inner.vmas.get_mut(&vma.start).ok_or(EFAULT)?.end = old + new_len;
             return Ok(old as i64);
         }
     }

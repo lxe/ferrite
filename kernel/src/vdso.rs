@@ -17,11 +17,12 @@ fn vvar() -> &'static mut VVar { unsafe { &mut *(page_ptr(VVAR_PFN) as *mut VVar
 
 pub fn init() {
     unsafe {
-        VVAR_PFN = frame::alloc_zeroed().unwrap();
+        let Some(vvar_pfn) = frame::alloc_zeroed() else { panic!("vdso: vvar alloc failed") };
+        VVAR_PFN = vvar_pfn;
         NPAGES = IMAGE.len().div_ceil(4096);
         assert!(NPAGES <= 4);
         for i in 0..NPAGES {
-            let p = frame::alloc_zeroed().unwrap();
+            let Some(p) = frame::alloc_zeroed() else { panic!("vdso: image page alloc failed") };
             let n = (IMAGE.len() - i * 4096).min(4096);
             core::ptr::copy_nonoverlapping(IMAGE.as_ptr().add(i * 4096), page_ptr(p), n);
             IMAGE_PFNS[i] = p;

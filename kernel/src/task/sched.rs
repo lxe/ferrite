@@ -229,7 +229,7 @@ fn rq_pop_best(rq: &mut RunQueue, my_bit: u64) -> Option<Arc<Task>> {
             best_idx = Some(i);
         }
     }
-    best_idx.map(|i| rq.q.remove(i).unwrap())
+    best_idx.and_then(|i| rq.q.remove(i))
 }
 
 /// Non-blocking work-stealing from busy peer CPUs (uses `try_lock`, zero deadlock).
@@ -613,7 +613,7 @@ pub fn schedule() {
                 best_vr = vr; best_idx = Some(i);
             }
         }
-        best_idx.map(|i| rq.q.remove(i).unwrap())
+        best_idx.and_then(|i| rq.q.remove(i))
     } else if !is_smp {
         if rq.q.len() <= 1 {
             rq.q.pop_front()

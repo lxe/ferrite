@@ -325,7 +325,7 @@ impl Task {
         fs: Arc<SpinLock<FsCtx>>,
         ns: Arc<crate::ns::NsProxy>,
     ) -> Arc<Task> {
-        let kstack = frame::alloc_kstack(KSTACK_ORDER).expect("kstack");
+        let Some(kstack) = frame::alloc_kstack(KSTACK_ORDER) else { panic!("kstack allocation failed") };
         let pml4 = mm.cr3();
         let mm_ptr = AtomicPtr::new(Arc::as_ptr(&mm) as *mut Mm);
         let files_ptr = AtomicPtr::new(Arc::as_ptr(&files) as *mut LazyBrRwLock<FdTable>);

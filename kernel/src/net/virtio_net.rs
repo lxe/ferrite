@@ -160,7 +160,7 @@ pub fn probe(cmdline: &str) {
     let spare = if gtso { alloc_bufs(SPARES, rxsz).map(|b| b.pa).unwrap_or_default() } else { Vec::new() };
     // fill the RX ring before DRIVER_OK; descriptor id == buffer index on an empty ring
     for i in 0..rx.size() as usize {
-        let id = rx.push(&[], &[(rxb.pa[i], rxsz as u32)]).unwrap();
+        let Some(id) = rx.push(&[], &[(rxb.pa[i], rxsz as u32)]) else { return };
         debug_assert_eq!(id as usize, i);
     }
     t.ready();
@@ -217,13 +217,14 @@ impl NetDev {
         let spare = CUR_SPARE.swap(0, Ordering::Relaxed);
         let mut g = self.inner.lock();
         let pa = if spare != 0 { g.rxb.pa[id as usize] = spare; spare } else { pa };
-        let nid = g.rx.push(&[], &[(pa, size as u32)]).unwrap();
-        // descriptor ids and buffers need not match after reordering: remap
-        if nid != id { g.rxb.pa.swap(nid as usize, id as usize); }
-        g.rx_unkicked += 1;
-        // refilled buffers reach the device in batches of 8; holding them for
-        // a whole poll starved the ring and the host dropped packets
-        if g.rx_unkicked >= 8 { g.rx.kick(); g.rx_unkicked = 0; }
+        if let Some(nid) = g.rx.push(&[], &[(pa, size as u32)]) {
+            // descriptor ids and buffers need not match after reordering: remap
+            if nid != id { g.rxb.pa.swap(nid as usize, id as usize); }
+            g.rx_unkicked += 1;
+            // refilled buffers reach the device in batches of 8; holding them for
+            // a whole poll starved the ring and the host dropped packets
+            if g.rx_unkicked >= 8 { g.rx.kick(); g.rx_unkicked = 0; }
+        }
         Some(r)
     }
 
@@ -240,7 +241,7 @@ impl NetDev {
         let (hdr, frame) = buf.split_at_mut(HDR);
         let r = f(frame);
         if self.csum { offload_header(hdr, frame, gso) } else { hdr.fill(0) }
-        let got = g.tx.push(&[(pa, (HDR + len) as u32)], &[]).unwrap();
+        let got = g.tx.push(&[(pa, (HDR + len) as u32)], &[])?;
         debug_assert_eq!(got, id);
         g.tx_unkicked += 1;
         if g.tx_unkicked >= 32 { g.tx.kick(); g.tx_unkicked = 0; }

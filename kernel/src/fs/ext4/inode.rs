@@ -2019,12 +2019,7 @@ impl Inode for Ext4Inode {
         if !self.is_dir() { return Err(ENOTDIR); }
         let entries = self.scan_dir()?;
         let idx = pos as usize;
-        if idx >= entries.len() {
-            Ok(None)
-        } else {
-            let e = entries.into_iter().nth(idx).unwrap();
-            Ok(Some((e, pos + 1)))
-        }
+        Ok(entries.into_iter().nth(idx).map(|e| (e, pos + 1)))
     }
 
     fn readdir_batch(&self, pos: u64, is64: bool, dst: &mut [u8]) -> Option<KResult<(usize, u64)>> {

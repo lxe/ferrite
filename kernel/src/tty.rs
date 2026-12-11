@@ -471,8 +471,7 @@ impl Inode for PtyMaster {
             let mut st = self.0.inner.lock();
             if !st.to_master.is_empty() {
                 let n = want.min(st.to_master.len());
-                let mut out = alloc::vec::Vec::with_capacity(n);
-                for _ in 0..n { out.push(st.to_master.pop_front().unwrap()); }
+                let out: alloc::vec::Vec<u8> = st.to_master.drain(..n).collect();
                 return Some(Ok(out));
             }
             if self.0.slave_seen.load(Ordering::Acquire) && self.0.slave_opens.load(Ordering::Acquire) == 0 {

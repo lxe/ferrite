@@ -70,8 +70,14 @@ fn overlaps_any(lo: u64, hi: u64, ranges: &[(u64, u64)]) -> bool {
 ///   so there are ZERO WB-over-MMIO cacheability aliases on bare metal.
 /// - At/above 4 GiB: 1 GiB pages ONLY for GiB slots overlapping actual RAM/ACPI/initrd
 ///   (never covering 64-bit PCI BARs such as RTX 5090 BAR1).
+#[inline]
+fn alloc_pt_pa(what: &str) -> u64 {
+    let Some(pfn) = frame::alloc_zeroed() else { panic!("paging: out of memory allocating {}", what) };
+    (pfn as u64) * 4096
+}
+
 pub fn init(max_phys: u64, ram: &[(u64, u64)], acpi: &[(u64, u64)], initrd: (u64, u64), rsdp: u64) {
-    let pml4 = frame::alloc_zeroed().expect("pml4") as u64 * 4096;
+    let pml4 = alloc_pt_pa("pml4");
     let t = table(pml4);
     let boot = unsafe { &boot_pml4 };
     t[511] = boot[511];
@@ -80,12 +86,12 @@ pub fn init(max_phys: u64, ram: &[(u64, u64)], acpi: &[(u64, u64)], initrd: (u64
     let extra = [kr, (initrd.0, initrd.0.saturating_add(initrd.1)), rsdp_range];
     let gib = max_phys.max(4 << 30).div_ceil(1 << 30);
     assert!(gib <= 512);
-    let pdpt = frame::alloc_zeroed().unwrap() as u64 * 4096;
+    let pdpt = alloc_pt_pa("pdpt");
     let pt = table(pdpt);
 
     // 0..4 GiB: 2 MiB granularity to skip PCI MMIO holes cleanly
     for g in 0..4usize {
-        let pd_pa = frame::alloc_zeroed().unwrap() as u64 * 4096;
+        let pd_pa = alloc_pt_pa("pd");
         let pd = table(pd_pa);
         for m in 0..512usize {
             let lo = ((g as u64) << 30) + ((m as u64) << 21);
@@ -111,7 +117,7 @@ pub fn init(max_phys: u64, ram: &[(u64, u64)], acpi: &[(u64, u64)], initrd: (u64
     t[256] = pdpt | P | W;
     // pre-create the remaining kernel PDPTs so every user PML4 can share them
     for i in 257..511 {
-        let p = frame::alloc_zeroed().unwrap() as u64 * 4096;
+        let p = alloc_pt_pa("kernel pdpt");
         t[i] = p | P | W;
     }
     unsafe {
@@ -256,7 +262,7 @@ fn walk_kernel_locked(va: u64) -> &'static mut u64 {
     for level in (1..4).rev() {
         let idx = ((va >> (12 + 9 * level)) & 511) as usize;
         if t[idx] & P == 0 {
-            let n = frame::alloc_zeroed().unwrap() as u64 * 4096;
+            let n = alloc_pt_pa("kernel pt");
             t[idx] = n | P | W;
         }
         t = table(t[idx] & ADDR_MASK);

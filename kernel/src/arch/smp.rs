@@ -323,9 +323,9 @@ pub fn init(madt_apic_ids: &[u32]) {
     // Start each AP sequentially with its own PerCpu, 64 KiB boot stack, and IST stacks.
     for (idx, &apic_id) in aps[..nap].iter().enumerate() {
         let cpu_id = (idx + 1) as u32;
-        let stack_pfn = frame::alloc_pages(4).expect("ap stack"); // 64 KiB
+        let Some(stack_pfn) = frame::alloc_pages(4) else { panic!("ap stack") }; // 64 KiB
         let stack_top = p2v((stack_pfn as u64) << 12) + 65536;
-        let ist_pfn = frame::alloc_pages(4).expect("ap ist stacks"); // 3 x 16 KiB inside 64 KiB
+        let Some(ist_pfn) = frame::alloc_pages(4) else { panic!("ap ist stacks") }; // 3 x 16 KiB inside 64 KiB
         let ist_base = p2v((ist_pfn as u64) << 12);
         let pc_ptr = Box::into_raw(Box::new(gdt::PerCpu::new()));
         CPUS[cpu_id as usize].store(pc_ptr, Ordering::Release);

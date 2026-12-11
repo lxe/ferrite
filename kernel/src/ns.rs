@@ -293,7 +293,9 @@ impl UserNs {
         let Some(extents) = g.as_ref() else {
             return Vec::new();
         };
-        let parent = self.parent.as_ref().unwrap();
+        let Some(parent) = self.parent.as_ref() else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
         for e in extents {
             let outside = if is_gid { parent.from_kgid(e.host_id) } else { parent.from_kuid(e.host_id) };

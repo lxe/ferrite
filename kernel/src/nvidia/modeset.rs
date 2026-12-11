@@ -259,9 +259,9 @@ impl Inode for NvModesetFile {
         // struct NvKmsIoctlParams { NvU32 cmd; NvU32 size; NvU64 address; }
         let mut hdr = [0u8; 16];
         uaccess::copy_from_user(&mut hdr, arg)?;
-        let nvkms_cmd = u32::from_ne_bytes(hdr[0..4].try_into().unwrap());
-        let nvkms_size = u32::from_ne_bytes(hdr[4..8].try_into().unwrap()) as usize;
-        let nvkms_addr = u64::from_ne_bytes(hdr[8..16].try_into().unwrap());
+        let nvkms_cmd = u32::from_ne_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let nvkms_size = u32::from_ne_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        let nvkms_addr = u64::from_ne_bytes([hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15]]);
         let data = self.popen.data.load(Ordering::Acquire);
         if data.is_null() { return Err(EIO) }
         NVKMS_PM_LOCK.read_lock();

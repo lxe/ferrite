@@ -849,7 +849,7 @@ fn init_one(ctrl_idx: usize, pci: &crate::pci::Dev) {
         return;
     }
     let serial = String::from(core::str::from_utf8(&id_buf[4..24]).unwrap_or("").trim());
-    let rtd3e_us = u32::from_le_bytes(id_buf[88..92].try_into().unwrap()) as u64;
+    let rtd3e_us = id_buf.get(88..92).and_then(|s| s.try_into().ok()).map(u32::from_le_bytes).unwrap_or(0) as u64;
     let model = core::str::from_utf8(&id_buf[24..64]).unwrap_or("NVMe").trim();
     let model_str = if model.is_empty() { format!("NVMe-{}", ctrl_idx) } else { String::from(model) };
     let mdts = id_buf[77];
@@ -861,10 +861,10 @@ fn init_one(ctrl_idx: usize, pci: &crate::pci::Dev) {
         frame::free_pages(id_pfn, 0);
         return;
     }
-    let nsze = u64::from_le_bytes(id_buf[0..8].try_into().unwrap());
+    let nsze = id_buf.get(0..8).and_then(|s| s.try_into().ok()).map(u64::from_le_bytes).unwrap_or(0);
     let flbas = (id_buf[26] & 0x0f) as usize;
     let lbaf_off = 128 + flbas * 4;
-    let lbaf = u32::from_le_bytes(id_buf[lbaf_off..lbaf_off + 4].try_into().unwrap());
+    let lbaf = id_buf.get(lbaf_off..lbaf_off + 4).and_then(|s| s.try_into().ok()).map(u32::from_le_bytes).unwrap_or(0);
     let lbads = ((lbaf >> 16) & 0xff) as u32;
     let block_size = 1u32 << lbads.clamp(9, 12);
     frame::free_pages(id_pfn, 0);

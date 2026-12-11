@@ -375,7 +375,7 @@ impl TmpDir {
             me: me.clone(),
         })
     }
-    fn arc(&self) -> Arc<TmpDir> { self.me.upgrade().unwrap() }
+    fn arc(&self) -> KResult<Arc<TmpDir>> { self.me.upgrade().ok_or(ENOENT) }
     #[inline] unsafe fn entries_ref(&self) -> &TmpDirEntries { unsafe { &*self.entries.get() } }
     #[inline] unsafe fn entries_mut(&self) -> &mut TmpDirEntries { unsafe { &mut *self.entries.get() } }
     /// Insert an arbitrary inode (device nodes, mount helpers).
@@ -446,7 +446,7 @@ impl Inode for TmpDir {
             if e.contains_key(name) { return Err(EEXIST) }
             let (dev, magic) = { let pm = self.meta.read(); (pm.dev, pm.magic) };
             let i: Arc<dyn Inode> = match mode & S_IFMT {
-                S_IFDIR => { self.meta.write().nlink += 1; TmpDir::new_child(&self.arc(), mode) }
+                S_IFDIR => { let me = self.arc()?; self.meta.write().nlink += 1; TmpDir::new_child(&me, mode) }
                 S_IFREG | 0 => TmpFile::new_fs(mode, dev, magic),
                 S_IFCHR | S_IFBLK => Arc::new(DevNode { meta: RawRwLock::new(Meta { rdev, ..Meta::new_fs(mode, dev, magic) }) }),
                 S_IFIFO => super::pipe::Fifo::new(mode),
@@ -563,7 +563,7 @@ impl Inode for TmpDir {
                     }
                 }
                 if let Some(db) = b.as_any().downcast_ref::<TmpDir>() {
-                    let mut p: Option<Arc<dyn Inode>> = Some(self.arc() as Arc<dyn Inode>);
+                    let mut p: Option<Arc<dyn Inode>> = Some(self.arc()? as Arc<dyn Inode>);
                     while let Some(x) = p {
                         if core::ptr::eq(Arc::as_ptr(&x) as *const u8, db as *const TmpDir as *const u8) { return Err(EINVAL) }
                         p = x.parent();
@@ -575,7 +575,7 @@ impl Inode for TmpDir {
                     nd.meta.write().nlink += 1;
                 }
                 if let Some(db) = b.as_any().downcast_ref::<TmpDir>() {
-                    let s_arc: Arc<dyn Inode> = self.arc();
+                    let s_arc: Arc<dyn Inode> = self.arc()?;
                     *db.parent.lock() = Arc::downgrade(&s_arc);
                     nd.meta.write().nlink -= 1;
                     self.meta.write().nlink += 1;

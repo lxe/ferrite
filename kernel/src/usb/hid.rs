@@ -547,14 +547,14 @@ pub fn attach(
                     let setup_proto = [0x21, 0x0B, 0x01, 0x00, iface_num, 0x00, 0x00, 0x00];
                     let _ = xhci.control_xfer(slot, setup_proto, false, &mut []);
                 }
-                let xf = layout.x.unwrap();
-                let yf = layout.y.unwrap();
-                crate::println!(
-                    "usb-hid: mouse \"{}\" if={} rid={:?} btns={} x=({},{}b) y=({},{}b) wheel={:?}",
-                    name, iface_num, layout.report_id, layout.n_buttons,
-                    xf.bit_off, xf.bit_len, yf.bit_off, yf.bit_len,
-                    layout.wheel.map(|w| (w.bit_off, w.bit_len))
-                );
+                if let (Some(xf), Some(yf)) = (layout.x, layout.y) {
+                    crate::println!(
+                        "usb-hid: mouse \"{}\" if={} rid={:?} btns={} x=({},{}b) y=({},{}b) wheel={:?}",
+                        name, iface_num, layout.report_id, layout.n_buttons,
+                        xf.bit_off, xf.bit_len, yf.bit_off, yf.bit_len,
+                        layout.wheel.map(|w| (w.bit_off, w.bit_len))
+                    );
+                }
                 Some(layout)
             }
             None if protocol == 2 => {
@@ -597,7 +597,7 @@ pub fn attach(
         }
         HidKind::Keyboard { prev: [0; 8], caps: false }
     } else {
-        let layout = mouse_layout.unwrap();
+        let Some(layout) = mouse_layout else { return };
         idev.ev_bits |= (1u64 << EV_KEY) | (1u64 << EV_REL);
         for bi in 0..8usize {
             if let Some((_, code)) = layout.buttons[bi] {

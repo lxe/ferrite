@@ -212,7 +212,10 @@ pub fn switch_to_kernel_mm() {
 }
 
 static ZERO_PFN: crate::sync::Once<usize> = crate::sync::Once::new();
-pub fn init() { ZERO_PFN.set(frame::alloc_zeroed().unwrap()); }
+pub fn init() {
+    let Some(pfn) = frame::alloc_zeroed() else { panic!("vm::init: zero page alloc failed") };
+    ZERO_PFN.set(pfn);
+}
 fn zero_pfn() -> usize { *ZERO_PFN.get() }
 
 #[inline]
@@ -503,12 +506,15 @@ impl Mm {
 
     /// Split VMAs at `a` (so a VMA starts exactly at `a` if one spans it).
     fn split_at(inner: &mut MmInner, a: u64) {
-        let Some((&s, v)) = inner.vmas.range(..a).next_back() else { return };
-        if v.end <= a { return }
-        let mut right = v.clone();
-        right.pgoff += (a - s) / 4096;
-        right.start = a;
-        inner.vmas.get_mut(&s).unwrap().end = a;
+        let right = {
+            let Some((&s, v)) = inner.vmas.range_mut(..a).next_back() else { return };
+            if v.end <= a { return }
+            let mut right = v.clone();
+            right.pgoff += (a - s) / 4096;
+            right.start = a;
+            v.end = a;
+            right
+        };
         inner.vmas.insert(a, right);
     }
 
@@ -591,10 +597,14 @@ impl Mm {
         if new_end > old_end {
             if !is_free(&inner.vmas, old_end, new_end) { return cur }
             // extend the heap VMA (or create it)
-            let heap = inner.vmas.values_mut().find(|v| v.name == VmaName::Heap && v.end == old_end).map(|v| v.start);
-            match heap {
-                Some(s) => inner.vmas.get_mut(&s).unwrap().end = new_end,
-                None => { inner.vmas.insert(old_end, Vma { start: old_end, end: new_end, prot: PROT_READ | PROT_WRITE, flags: MAP_PRIVATE, file: None, pgoff: 0, name: VmaName::Heap }); }
+            let extended = if let Some(v) = inner.vmas.values_mut().find(|v| v.name == VmaName::Heap && v.end == old_end) {
+                v.end = new_end;
+                true
+            } else {
+                false
+            };
+            if !extended {
+                inner.vmas.insert(old_end, Vma { start: old_end, end: new_end, prot: PROT_READ | PROT_WRITE, flags: MAP_PRIVATE, file: None, pgoff: 0, name: VmaName::Heap });
             }
         } else if new_end < old_end {
             self.unmap_locked(&mut inner, new_end, old_end - new_end);
@@ -1023,7 +1033,7 @@ impl Mm {
             nv.start = page;
             inner.vmas.insert(page, nv);
         }
-        let vma = find_vma(&inner.vmas, addr).unwrap();
+        let vma = find_vma(&inner.vmas, addr).ok_or(EFAULT)?;
         if write && vma.prot & PROT_WRITE == 0 { return Err(EACCES) }
         if exec && vma.prot & PROT_EXEC == 0 { return Err(EACCES) }
         if vma.prot == 0 { return Err(EACCES) }
@@ -1075,19 +1085,17 @@ impl Mm {
                 let cache = if wc { PWT } else { PCD | PWT };
                 (pa & ADDR_MASK) | pte_flags(vma.prot, true) | SW_MMIO | cache
             } else {
-                let fp = if prefetched
-                    .as_ref()
-                    .map(|(pf, pidx, _)| Arc::ptr_eq(pf, f) && *pidx == idx)
-                    .unwrap_or(false)
-                {
-                    prefetched.take().unwrap().2
-                } else {
-                    let mut one = [0usize; 1];
-                    if f.get_cached_pages(idx, 0, &mut one) == 0 {
-                        // Never sleep on ext4/NVMe while holding Mm::inner.write()!
-                        return Ok(Some((f.clone(), idx)));
+                let fp = match prefetched.take() {
+                    Some((pf, pidx, pfn)) if Arc::ptr_eq(&pf, f) && pidx == idx => pfn,
+                    other => {
+                        *prefetched = other;
+                        let mut one = [0usize; 1];
+                        if f.get_cached_pages(idx, 0, &mut one) == 0 {
+                            // Never sleep on ext4/NVMe while holding Mm::inner.write()!
+                            return Ok(Some((f.clone(), idx)));
+                        }
+                        one[0]
                     }
-                    one[0]
                 };
                 let cache = f.page_cache(idx);
                 if vma.shared() {
@@ -1690,7 +1698,8 @@ pub fn page_fault(f: &mut TrapFrame) {
             return;
         }
     }
-    if user || crate::mm::uaccess::fixup_for(f.rip).is_some() {
+    let fixup = if user { None } else { crate::mm::uaccess::fixup_for(f.rip) };
+    if user || fixup.is_some() {
         let irqs_were_on = f.rflags & (1 << 9) != 0;
         if irqs_were_on {
             cpu::irq_enable();
@@ -1703,8 +1712,8 @@ pub fn page_fault(f: &mut TrapFrame) {
         let r = if addr < USER_END { crate::task::current().mm_ref().fault(addr, write, exec) } else { Err(EFAULT) };
         cpu::irq_disable();
         if r.is_ok() { return }
-        if !user {
-            f.rip = crate::mm::uaccess::fixup_for(f.rip).unwrap();
+        if let Some(fix) = fixup {
+            f.rip = fix;
             return;
         }
         if r == Err(ENOMEM) {

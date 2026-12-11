@@ -236,9 +236,9 @@ pub fn sys_timer(nr: u64, a: [u64; 6]) -> R {
             if a[1] != 0 {
                 let mut sev = [0u8; 64];
                 uaccess::copy_from_user(&mut sev, a[1])?;
-                value = u64::from_ne_bytes(sev[0..8].try_into().unwrap());
-                signo = i32::from_ne_bytes(sev[8..12].try_into().unwrap()) as u32;
-                notify = i32::from_ne_bytes(sev[12..16].try_into().unwrap());
+                value = u64::from_ne_bytes([sev[0], sev[1], sev[2], sev[3], sev[4], sev[5], sev[6], sev[7]]);
+                signo = i32::from_ne_bytes([sev[8], sev[9], sev[10], sev[11]]) as u32;
+                notify = i32::from_ne_bytes([sev[12], sev[13], sev[14], sev[15]]);
                 if notify == 0 && (signo == 0 || signo > 64) { return Err(EINVAL) }
             }
             let tid = NEXT_TIMER_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);

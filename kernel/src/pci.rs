@@ -303,14 +303,17 @@ fn probe(cfg: u64, bus: u8, dev: u8, func: u8) -> Dev {
 /// /sys/bus/pci/devices/<name>/{vendor,device,class,...} and /sys/devices/pci0000:00/<name>.
 pub fn sysfs(root: &Arc<dyn crate::fs::Inode>) {
     use crate::fs::{proc::ProcFile, tmpfs::Symlink, Inode, S_IFDIR};
-    let mk = |dir: &Arc<dyn Inode>, name: &str| -> Arc<dyn Inode> {
-        dir.lookup(name.as_bytes()).or_else(|_| dir.create(name.as_bytes(), S_IFDIR | 0o755, 0)).unwrap()
+    let mk = |dir: &Arc<dyn Inode>, name: &str| -> Option<Arc<dyn Inode>> {
+        dir.lookup(name.as_bytes())
+            .or_else(|_| dir.create(name.as_bytes(), S_IFDIR | 0o755, 0))
+            .or_else(|_| dir.lookup(name.as_bytes()))
+            .ok()
     };
-    let bus = mk(&mk(&mk(root, "bus"), "pci"), "devices");
-    let top = mk(&mk(root, "devices"), "pci0000:00");
+    let Some(bus) = mk(root, "bus").and_then(|d| mk(&d, "pci")).and_then(|d| mk(&d, "devices")) else { return };
+    let Some(top) = mk(root, "devices").and_then(|d| mk(&d, "pci0000:00")) else { return };
     for d in devices() {
         let n = d.name();
-        let dir = mk(&top, &n);
+        let Some(dir) = mk(&top, &n) else { continue };
         let dd = d.clone();
         let file = |name: &str, f: alloc::boxed::Box<dyn Fn(&Dev) -> Vec<u8> + Send + Sync>| {
             let dd = dd.clone();
@@ -356,10 +359,14 @@ pub fn sysfs(root: &Arc<dyn crate::fs::Inode>) {
         if let Some(t) = dir.as_any().downcast_ref::<crate::fs::tmpfs::TmpDir>() {
             t.insert(b"subsystem", Symlink::new(b"../../../bus/pci"));
             if is_nv_gpu {
-                let drv = mk(&mk(&mk(root, "bus"), "pci"), "drivers");
-                let nv_drv = mk(&drv, "nvidia");
-                if let Some(dt) = nv_drv.as_any().downcast_ref::<crate::fs::tmpfs::TmpDir>() {
-                    dt.insert(n.as_bytes(), Symlink::new(format!("../../../../devices/pci0000:00/{n}").as_bytes()));
+                if let Some(nv_drv) = mk(root, "bus")
+                    .and_then(|d| mk(&d, "pci"))
+                    .and_then(|d| mk(&d, "drivers"))
+                    .and_then(|d| mk(&d, "nvidia"))
+                {
+                    if let Some(dt) = nv_drv.as_any().downcast_ref::<crate::fs::tmpfs::TmpDir>() {
+                        dt.insert(n.as_bytes(), Symlink::new(format!("../../../../devices/pci0000:00/{n}").as_bytes()));
+                    }
                 }
                 t.insert(b"driver", Symlink::new(b"../../../bus/pci/drivers/nvidia"));
             }

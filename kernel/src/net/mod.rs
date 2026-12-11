@@ -118,7 +118,7 @@ impl Socket {
             netns,
         })
     }
-    fn arc(&self) -> Arc<Socket> { self.me.upgrade().unwrap() }
+    fn arc(&self) -> Option<Arc<Socket>> { self.me.upgrade() }
     fn connection(&self) -> bool { self.ty != SOCK_DGRAM }
 
     fn mask(&self) -> u32 {
@@ -281,8 +281,9 @@ impl Socket {
                             break;
                         }
                         if n == avail && m.off == 0 {
-                            let m = i.rx.pop_front().unwrap();
-                            chunks.push(m.data);
+                            if let Some(m) = i.rx.pop_front() {
+                                chunks.push(m.data);
+                            }
                         } else {
                             chunks.push(m.data[m.off..m.off + n].to_vec());
                             m.off += n;
@@ -290,24 +291,32 @@ impl Socket {
                         }
                         i.rx_bytes -= n;
                     }
-                } else {
-                    let m = i.rx.front_mut().unwrap();
+                } else if peek {
+                    if let Some(m) = i.rx.front() {
+                        let mlen = m.data.len();
+                        let n = mlen.min(len);
+                        got.msg_len = mlen;
+                        if n < mlen { got.flags |= MSG_TRUNC; }
+                        got.from = m.from.clone();
+                        if passcred { got.cred = Some(m.cred); }
+                        chunks.push(m.data[..n].to_vec());
+                        got.fds = m.fds.clone();
+                    } else {
+                        continue;
+                    }
+                } else if let Some(mut m) = i.rx.pop_front() {
                     let mlen = m.data.len();
                     let n = mlen.min(len);
                     got.msg_len = mlen;
                     if n < mlen { got.flags |= MSG_TRUNC; }
                     got.from = m.from.clone();
                     if passcred { got.cred = Some(m.cred); }
-                    if peek {
-                        chunks.push(m.data[..n].to_vec());
-                        got.fds = m.fds.clone();
-                    } else {
-                        let mut m = i.rx.pop_front().unwrap();
-                        i.rx_bytes -= mlen;
-                        m.data.truncate(n);
-                        got.fds = core::mem::take(&mut m.fds);
-                        chunks.push(m.data);
-                    }
+                    i.rx_bytes -= mlen;
+                    m.data.truncate(n);
+                    got.fds = core::mem::take(&mut m.fds);
+                    chunks.push(m.data);
+                } else {
+                    continue;
                 }
             }
             if !peek {
@@ -526,7 +535,7 @@ pub(crate) fn put_addr(addr: u64, lenp: u64, a: &[u8]) -> KResult<()> {
 // ---- syscalls ----
 fn sock(fd: i32) -> KResult<(Arc<File>, Arc<Socket>)> {
     let f = crate::syscall::fs::file(fd)?;
-    let s = f.inode.as_any().downcast_ref::<Socket>().ok_or(ENOTSOCK)?.arc();
+    let s = f.inode.as_any().downcast_ref::<Socket>().ok_or(ENOTSOCK)?.arc().ok_or(EBADF)?;
     Ok((f, s))
 }
 fn install(s: Arc<Socket>, flags: u32) -> KResult<i32> {
@@ -657,16 +666,18 @@ fn sendmsg(fd: i32, mh: u64, flags: u32) -> KResult<usize> {
         if ctllen > 65536 { return Err(ENOBUFS) }
         let mut c = alloc::vec![0u8; ctllen];
         uaccess::copy_from_user(&mut c, ctl)?;
+        let rd_u64 = |b: &[u8]| u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let rd_i32 = |b: &[u8]| i32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
         let mut off = 0;
         while off + 16 <= ctllen {
-            let clen = u64::from_ne_bytes(c[off..off + 8].try_into().unwrap()) as usize;
-            let level = i32::from_ne_bytes(c[off + 8..off + 12].try_into().unwrap());
-            let ty = i32::from_ne_bytes(c[off + 12..off + 16].try_into().unwrap());
+            let clen = rd_u64(&c[off..off + 8]) as usize;
+            let level = rd_i32(&c[off + 8..off + 12]);
+            let ty = rd_i32(&c[off + 12..off + 16]);
             if clen < 16 || off + clen > ctllen { return Err(EINVAL) }
             if level == SOL_SOCKET && ty == SCM_RIGHTS {
                 for k in (off + 16..off + clen).step_by(4) {
                     if k + 4 > off + clen { break }
-                    let n = i32::from_ne_bytes(c[k..k + 4].try_into().unwrap());
+                    let n = rd_i32(&c[k..k + 4]);
                     fds.push(crate::syscall::fs::file(n)?);
                     if fds.len() > SCM_MAX_FD { return Err(EINVAL) }
                 }

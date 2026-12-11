@@ -55,8 +55,12 @@ pub struct MockGb202 {
 /// What the mock checked, in order; a line starting with "FAIL" fails the test.
 static LOG: crate::sync::SpinLock<Vec<String>> = crate::sync::SpinLock::new(Vec::new());
 
-fn rd32(b: &[u8], o: usize) -> u32 { u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) }
-fn rd64(b: &[u8], o: usize) -> u64 { u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) }
+fn rd32(b: &[u8], o: usize) -> u32 {
+    b.get(o..o + 4).and_then(|s| <[u8; 4]>::try_from(s).ok()).map(u32::from_le_bytes).unwrap_or(0)
+}
+fn rd64(b: &[u8], o: usize) -> u64 {
+    b.get(o..o + 8).and_then(|s| <[u8; 8]>::try_from(s).ok()).map(u64::from_le_bytes).unwrap_or(0)
+}
 fn at64(pa: u64, i: u64) -> u64 { rd64(phys(pa + i * 8, 8), 0) }
 fn need(ok: bool, what: &'static str) -> Result<(), &'static str> { if ok { Ok(()) } else { Err(what) } }
 

@@ -94,6 +94,13 @@ impl SyncFile {
     }
 }
 
+fn ne_u32(b: &[u8], o: usize) -> u32 {
+    b.get(o..o + 4).and_then(|s| <[u8; 4]>::try_from(s).ok()).map(u32::from_ne_bytes).unwrap_or(0)
+}
+fn ne_u64(b: &[u8], o: usize) -> u64 {
+    b.get(o..o + 8).and_then(|s| <[u8; 8]>::try_from(s).ok()).map(u64::from_ne_bytes).unwrap_or(0)
+}
+
 impl Inode for SyncFile {
     fn stat(&self) -> Stat { Stat { dev: 12, ino: self.ino, mode: S_IFREG | 0o600, nlink: 1, ..Default::default() } }
     fn seekable(&self) -> bool { false }
@@ -109,7 +116,7 @@ impl Inode for SyncFile {
                 // struct sync_merge_data { char name[32]; s32 fd2; s32 fence; u32 flags; u32 pad; }
                 let mut b = [0u8; 48];
                 uaccess::copy_from_user(&mut b, arg)?;
-                let fd2 = i32::from_ne_bytes(b[32..36].try_into().unwrap());
+                let fd2 = ne_u32(&b, 32) as i32;
                 let f2 = SyncFile::from_fd(fd2)?;
                 let merged = DrmFence::new(self.fence.is_signaled() && f2.is_signaled());
                 if !merged.is_signaled() {
@@ -136,9 +143,9 @@ impl Inode for SyncFile {
                 let status: i32 = if self.fence.is_signaled() { 1 } else { 0 };
                 b[32..36].copy_from_slice(&status.to_ne_bytes());
                 b[36..40].copy_from_slice(&0u32.to_ne_bytes());
-                let num_fences = u32::from_ne_bytes(b[40..44].try_into().unwrap());
+                let num_fences = ne_u32(&b, 40);
                 b[40..44].copy_from_slice(&1u32.to_ne_bytes());
-                let ptr = u64::from_ne_bytes(b[48..56].try_into().unwrap());
+                let ptr = ne_u64(&b, 48);
                 if num_fences >= 1 && ptr != 0 {
                     // struct sync_fence_info (linux/sync_file.h): 32+32+4+4+8 = 80 bytes!
                     let mut fi = [0u8; 80];
@@ -331,8 +338,8 @@ impl SyncObjTable {
 
     /// Dispatch `DRM_IOCTL_SYNCOBJ_*` (`nr = 0xBF..=0xC5 | 0xCA..=0xCD`).
     pub fn ioctl(&self, nr: u32, b: &mut [u8]) -> KResult<i64> {
-        let g32 = |o: usize| u32::from_ne_bytes(b[o..o + 4].try_into().unwrap());
-        let g64 = |o: usize| u64::from_ne_bytes(b[o..o + 8].try_into().unwrap());
+        let g32 = |o: usize| ne_u32(b, o);
+        let g64 = |o: usize| ne_u64(b, o);
         let p32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_ne_bytes());
         match nr {
             0xBF => { // DRM_IOCTL_SYNCOBJ_CREATE { u32 handle; u32 flags; }
@@ -385,7 +392,7 @@ impl SyncObjTable {
                 uaccess::copy_from_user(&mut hbytes, h_ptr)?;
                 let mut objs = Vec::with_capacity(count);
                 for c in hbytes.chunks_exact(4) {
-                    objs.push(self.get(u32::from_ne_bytes(c.try_into().unwrap()))?);
+                    objs.push(self.get(ne_u32(c, 0))?);
                 }
                 let first = wait_syncobjs(&objs, None, timeout, flags)?;
                 p32(b, 24, first);
@@ -396,7 +403,7 @@ impl SyncObjTable {
                 let mut hbytes = alloc::vec![0u8; count * 4];
                 uaccess::copy_from_user(&mut hbytes, g64(0))?;
                 for c in hbytes.chunks_exact(4) {
-                    self.get(u32::from_ne_bytes(c.try_into().unwrap()))?.reset();
+                    self.get(ne_u32(c, 0))?.reset();
                 }
             }
             0xC5 => { // DRM_IOCTL_SYNCOBJ_SIGNAL { u64 handles; u32 count_handles; u32 pad; }
@@ -405,7 +412,7 @@ impl SyncObjTable {
                 let mut hbytes = alloc::vec![0u8; count * 4];
                 uaccess::copy_from_user(&mut hbytes, g64(0))?;
                 for c in hbytes.chunks_exact(4) {
-                    self.get(u32::from_ne_bytes(c.try_into().unwrap()))?.signal_point(0);
+                    self.get(ne_u32(c, 0))?.signal_point(0);
                 }
             }
             0xCA => { // DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT { u64 handles; u64 points; s64 timeout_nsec; u32 count_handles; u32 flags; u32 first_signaled; u32 pad; [u64 deadline_nsec;] }
@@ -422,8 +429,8 @@ impl SyncObjTable {
                 let mut objs = Vec::with_capacity(count);
                 let mut pts = Vec::with_capacity(count);
                 for i in 0..count {
-                    objs.push(self.get(u32::from_ne_bytes(hbytes[i * 4..i * 4 + 4].try_into().unwrap()))?);
-                    pts.push(u64::from_ne_bytes(pbytes[i * 8..i * 8 + 8].try_into().unwrap()));
+                    objs.push(self.get(ne_u32(&hbytes, i * 4))?);
+                    pts.push(ne_u64(&pbytes, i * 8));
                 }
                 let first = wait_syncobjs(&objs, Some(&pts), timeout, flags)?;
                 p32(b, 32, first);
@@ -437,7 +444,7 @@ impl SyncObjTable {
                 let mut out = Vec::with_capacity(count * 8);
                 let last_sub = (flags & 1) != 0;
                 for c in hbytes.chunks_exact(4) {
-                    let pt = self.get(u32::from_ne_bytes(c.try_into().unwrap()))?.query_point(last_sub);
+                    let pt = self.get(ne_u32(c, 0))?.query_point(last_sub);
                     out.extend_from_slice(&pt.to_ne_bytes());
                 }
                 uaccess::copy_to_user(g64(8), &out)?;
@@ -458,8 +465,8 @@ impl SyncObjTable {
                 uaccess::copy_from_user(&mut hbytes, g64(0))?;
                 uaccess::copy_from_user(&mut pbytes, g64(8))?;
                 for i in 0..count {
-                    let obj = self.get(u32::from_ne_bytes(hbytes[i * 4..i * 4 + 4].try_into().unwrap()))?;
-                    let pt = u64::from_ne_bytes(pbytes[i * 8..i * 8 + 8].try_into().unwrap());
+                    let obj = self.get(ne_u32(&hbytes, i * 4))?;
+                    let pt = ne_u64(&pbytes, i * 8);
                     obj.signal_point(pt);
                 }
             }

@@ -62,8 +62,8 @@ fn do_poll(fds: u64, n: u32, deadline: Option<u64>) -> R {
         let mut cnt = 0i64;
         for i in 0..nu {
             let off = i * 8;
-            let fd = i32::from_ne_bytes(raw[off..off + 4].try_into().unwrap());
-            let ev = u16::from_ne_bytes(raw[off + 4..off + 6].try_into().unwrap()) as u32;
+            let fd = i32::from_ne_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+            let ev = u16::from_ne_bytes([raw[off + 4], raw[off + 5]]) as u32;
             let rev: u16 = if fd < 0 {
                 0
             } else {
@@ -88,8 +88,8 @@ fn do_poll(fds: u64, n: u32, deadline: Option<u64>) -> R {
         for i in 0..nu {
             let off = i * 8;
             ents.push((
-                i32::from_ne_bytes(raw[off..off + 4].try_into().unwrap()),
-                u16::from_ne_bytes(raw[off + 4..off + 6].try_into().unwrap()),
+                i32::from_ne_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]),
+                u16::from_ne_bytes([raw[off + 4], raw[off + 5]]),
                 0,
             ));
         }
@@ -281,7 +281,7 @@ fn epoll_would_loop(root_ino: u64, target: &Epoll, depth: u32) -> bool {
 
 pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, ev: u64) -> R {
     let ef = epoll_of(epfd)?;
-    let ep = ef.inode.as_any().downcast_ref::<Epoll>().unwrap();
+    let ep = ef.inode.as_any().downcast_ref::<Epoll>().ok_or(EINVAL)?;
     let target = file(fd)?;
     if fd == epfd || Arc::ptr_eq(&ef.inode, &target.inode) { return Err(EINVAL) }
     if target.inode.mode() & S_IFMT == S_IFREG || target.inode.is_dir() { return Err(EPERM) }
@@ -293,8 +293,8 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, ev: u64) -> R {
     match op {
         1 | 3 => {
             let e: [u8; 12] = uaccess::read(ev)?;
-            let events = u32::from_ne_bytes(e[0..4].try_into().unwrap());
-            let data = u64::from_ne_bytes(e[4..12].try_into().unwrap());
+            let events = u32::from_ne_bytes([e[0], e[1], e[2], e[3]]);
+            let data = u64::from_ne_bytes([e[4], e[5], e[6], e[7], e[8], e[9], e[10], e[11]]);
             let seen = target.inode.wait_queue().map(|w| w.generation().wrapping_sub(1)).unwrap_or(0);
             {
                 let mut st = ep.inner.lock();
@@ -534,7 +534,7 @@ fn epoll_wait_deadline(epfd: i32, evs: u64, max: i32, deadline: Option<u64>, mas
         if let Some(n) = fast { return Ok(n) }
     }
     let ef = epoll_of(epfd)?;
-    let ep = ef.inode.as_any().downcast_ref::<Epoll>().unwrap();
+    let ep = ef.inode.as_any().downcast_ref::<Epoll>().ok_or(EINVAL)?;
     let collect_vec = || -> Vec<(u32, u64)> {
         let mut buf = alloc::vec![(0u32, 0u64); maxu];
         let n = epoll_collect_into(ep, maxu, &mut buf);

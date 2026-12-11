@@ -748,7 +748,7 @@ impl NvDrmFile {
                 }
                 let mut total_props = 0usize;
                 for c in prop_cnts.chunks_exact(4) {
-                    total_props += u32::from_ne_bytes(c.try_into().unwrap()) as usize;
+                    total_props += g32(c, 0) as usize;
                 }
                 if total_props > 512 { return Err(EINVAL) }
                 let mut prop_ids = vec![0u8; total_props * 4];
@@ -805,11 +805,11 @@ impl NvDrmFile {
 
                 let mut cursor = 0usize;
                 for i in 0..count_objs {
-                    let oid = u32::from_ne_bytes(obj_ids[i * 4..i * 4 + 4].try_into().unwrap());
-                    let n = u32::from_ne_bytes(prop_cnts[i * 4..i * 4 + 4].try_into().unwrap()) as usize;
+                    let oid = g32(&obj_ids, i * 4);
+                    let n = g32(&prop_cnts, i * 4) as usize;
                     for j in 0..n {
-                        let pid = u32::from_ne_bytes(prop_ids[(cursor + j) * 4..(cursor + j) * 4 + 4].try_into().unwrap());
-                        let val = u64::from_ne_bytes(prop_vals[(cursor + j) * 8..(cursor + j) * 8 + 8].try_into().unwrap());
+                        let pid = g32(&prop_ids, (cursor + j) * 4);
+                        let val = g64(&prop_vals, (cursor + j) * 8);
                         if let Some(cr) = prop_crtcs.iter_mut().find(|c| c.id == oid) {
                             let head = cr.head;
                             if !touched_heads.contains(&head) { touched_heads.push(head); }

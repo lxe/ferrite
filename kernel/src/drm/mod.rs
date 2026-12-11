@@ -108,8 +108,12 @@ pub fn ioctl(cmd: u32, arg: u64, f: impl FnOnce(u32, &mut [u8]) -> KResult<i64>)
     Ok(0)
 }
 
-pub fn g32(b: &[u8], o: usize) -> u32 { u32::from_ne_bytes(b[o..o + 4].try_into().unwrap()) }
-pub fn g64(b: &[u8], o: usize) -> u64 { u64::from_ne_bytes(b[o..o + 8].try_into().unwrap()) }
+pub fn g32(b: &[u8], o: usize) -> u32 {
+    b.get(o..o + 4).and_then(|s| <[u8; 4]>::try_from(s).ok()).map(u32::from_ne_bytes).unwrap_or(0)
+}
+pub fn g64(b: &[u8], o: usize) -> u64 {
+    b.get(o..o + 8).and_then(|s| <[u8; 8]>::try_from(s).ok()).map(u64::from_ne_bytes).unwrap_or(0)
+}
 pub fn p32(b: &mut [u8], o: usize, v: u32) { b[o..o + 4].copy_from_slice(&v.to_ne_bytes()) }
 pub fn p64(b: &mut [u8], o: usize, v: u64) { b[o..o + 8].copy_from_slice(&v.to_ne_bytes()) }
 

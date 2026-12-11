@@ -99,6 +99,13 @@ struct Dev {
     streams: Once<Vec<Arc<VStream>>>,
 }
 
+fn le32(b: &[u8], o: usize) -> u32 {
+    b.get(o..o + 4).and_then(|s| <[u8; 4]>::try_from(s).ok()).map(u32::from_le_bytes).unwrap_or(0)
+}
+fn le64(b: &[u8], o: usize) -> u64 {
+    b.get(o..o + 8).and_then(|s| <[u8; 8]>::try_from(s).ok()).map(u64::from_le_bytes).unwrap_or(0)
+}
+
 static DEV: Once<Arc<Dev>> = Once::new();
 static BAD_COMPLETION: AtomicBool = AtomicBool::new(false);
 
@@ -131,13 +138,13 @@ impl Dev {
                 if c.sync_done { c.sync = None; break }
             }
             if crate::time::now() > deadline {
-                crate::println!("virtio-snd: control request {:#x} timed out", u32::from_le_bytes(req[0..4].try_into().unwrap()));
+                crate::println!("virtio-snd: control request {:#x} timed out", le32(req, 0));
                 return Err(EIO);
             }
             core::hint::spin_loop();
         }
         let resp = unsafe { core::slice::from_raw_parts((va + 2048) as *const u8, resp_len) }.to_vec();
-        match u32::from_le_bytes(resp[0..4].try_into().unwrap()) {
+        match le32(&resp, 0) {
             S_OK => Ok(resp),
             S_IO_ERR => Err(EIO),
             _ => Err(EINVAL),
@@ -373,8 +380,8 @@ fn irq() {
 /// virtsnd_pcm_build_hw. Formats with frames smaller than a byte (IMA ADPCM)
 /// are left out: the byte-addressed ring cannot hold them.
 fn build_hw(info: &[u8]) -> Option<Hw> {
-    let formats = u64::from_le_bytes(info[8..16].try_into().unwrap());
-    let rates = u64::from_le_bytes(info[16..24].try_into().unwrap());
+    let formats = le64(info, 8);
+    let rates = le64(info, 16);
     let (ch_min, ch_max) = (info[25] as u32, info[26] as u32);
     if ch_min == 0 || ch_min > ch_max { return None }
     let mut hw = Hw {
@@ -441,7 +448,7 @@ pub fn probe() {
     for i in 0..n {
         let inf = &info[4 + 32 * i..4 + 32 * (i + 1)];
         let Some(hw) = build_hw(inf) else { crate::println!("virtio-snd: SID {}: unusable stream", i); continue };
-        let nid = u32::from_le_bytes(inf[0..4].try_into().unwrap());
+        let nid = le32(inf, 0);
         if nid >= MAX_PCM_DEVICES { crate::println!("virtio-snd: SID {}: PCM device {} has no minor number", i, nid); continue }
         let dir = if inf[24] == 0 { PLAYBACK } else { CAPTURE };
         let Some(hpfn) = frame::alloc_zeroed() else { return };

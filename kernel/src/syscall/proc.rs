@@ -200,7 +200,13 @@ pub fn sys_rt_sigqueueinfo(pid: i32, sig: u32, info: u64) -> R {
     uaccess::copy_from_user(&mut b, info)?;
     let cur = current();
     let p = cur.proc.pid_ns.find_proc(pid).ok_or(ESRCH)?;
-    let si = SigInfo { signo: sig as i32, code: i32::from_ne_bytes(b[8..12].try_into().unwrap()), pid: i32::from_ne_bytes(b[16..20].try_into().unwrap()), value: u64::from_ne_bytes(b[24..32].try_into().unwrap()), ..Default::default() };
+    let si = SigInfo {
+        signo: sig as i32,
+        code: i32::from_ne_bytes([b[8], b[9], b[10], b[11]]),
+        pid: i32::from_ne_bytes([b[16], b[17], b[18], b[19]]),
+        value: u64::from_ne_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]),
+        ..Default::default()
+    };
     let from_anc = crate::ns::PidNs::is_ancestor_of(&cur.proc.pid_ns, &p.pid_ns);
     send_proc_ex(&p, sig, Some(si), from_anc);
     Ok(0)
