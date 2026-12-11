@@ -55,7 +55,7 @@ jobs:
           bash scripts/cpio/mk-release-initramfs.sh dist/initramfs.cpio
           tarname="dist/ferrite-${GITHUB_SHA::12}-x86_64.tar.gz"
           tar -C dist -czf "$tarname" ferrite initramfs.cpio README.txt
-          cd dist && sha1sum ferrite-*-x86_64.tar.gz > sha1sum.txt
+          cd dist && sha256sum ferrite-*-x86_64.tar.gz > SHA256SUMS.txt
 
       - name: Upload build package
         uses: actions/upload-artifact@v4
@@ -63,7 +63,7 @@ jobs:
           name: ferrite-x86_64
           path: |
             dist/ferrite-*-x86_64.tar.gz
-            dist/sha1sum.txt
+            dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14
 
@@ -75,4 +75,4 @@ jobs:
           generate_release_notes: true
           files: |
             dist/ferrite-*-x86_64.tar.gz
-            dist/SHA256SUMS
+            dist/SHA256SUMS.txt
