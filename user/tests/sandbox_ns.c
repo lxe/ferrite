@@ -156,6 +156,64 @@ static void *tsync_worker(void *arg) {
     return NULL;
 }
 
+#ifndef SECCOMP_FILTER_FLAG_TSYNC_ESRCH
+#define SECCOMP_FILTER_FLAG_TSYNC_ESRCH (1UL << 4)
+#endif
+
+static void *tsync_diverge_worker(void *arg) {
+    int *pipes = (int *)arg;
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    struct sock_filter flt[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_fchmod, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog fp = { .len = 4, .filter = flt };
+    long r = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &fp);
+    char c = (r == 0) ? 'R' : 'E';
+    if (write(pipes[1], &c, 1) != 1) return NULL;
+    if (read(pipes[2], &c, 1) != 1) return NULL;
+    errno = 0;
+    int fc = fchmod(-1, 07777);
+    printf("diverge worker fchmod(-1): r=%d err=%s\n", fc, errname(errno));
+    return NULL;
+}
+
+static volatile int tsync_race_go = 0;
+static volatile int tsync_race_stop = 0;
+
+static void *tsync_race_caller(void *arg) {
+    (void)arg;
+    while (!__atomic_load_n(&tsync_race_go, __ATOMIC_ACQUIRE)) {}
+    while (!__atomic_load_n(&tsync_race_stop, __ATOMIC_ACQUIRE)) {
+        (void)fchmod(-1, 07777);
+        (void)getpid();
+    }
+    return NULL;
+}
+
+static void *tsync_race_attacher(void *arg) {
+    (void)arg;
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    struct sock_filter flt[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_fchmod, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog fp = { .len = 4, .filter = flt };
+    while (!__atomic_load_n(&tsync_race_go, __ATOMIC_ACQUIRE)) {}
+    for (int i = 0; i < 8; i++) {
+        (void)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &fp);
+        (void)fchmod(-1, 07777);
+    }
+    // Own filter must still be active regardless of concurrent TSYNC outcomes.
+    errno = 0;
+    if (fchmod(-1, 07777) != -1 || errno != EPERM) _exit(71);
+    return NULL;
+}
+
 static void test_seccomp_tsync(void) {
     pid_t pid = fork();
     if (pid == 0) {
@@ -181,6 +239,65 @@ static void test_seccomp_tsync(void) {
     }
     int st = 0;
     waitpid(pid, &st, 0);
+
+    // Divergent sibling filter must cause TSYNC|TSYNC_ESRCH to fail with ESRCH
+    // without overwriting the sibling's filter chain.
+    pid = fork();
+    if (pid == 0) {
+        int p1[2], p2[2];
+        pipe(p1); pipe(p2);
+        int args[4] = { p1[0], p1[1], p2[0], p2[1] };
+        pthread_t th;
+        pthread_create(&th, NULL, tsync_diverge_worker, args);
+        char c;
+        read(p1[0], &c, 1);
+        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        struct sock_filter flt[] = {
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        struct sock_fprog fp = { .len = 1, .filter = flt };
+        errno = 0;
+        long r = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER,
+                         SECCOMP_FILTER_FLAG_TSYNC | SECCOMP_FILTER_FLAG_TSYNC_ESRCH, &fp);
+        printf("tsync divergent: r=%ld err=%s\n", r, errname(errno));
+        write(p2[1], "G", 1);
+        pthread_join(th, NULL);
+        _exit(0);
+    }
+    waitpid(pid, &st, 0);
+
+    // Concurrent TSYNC vs sibling attach_filter + slow-path syscall storm.
+    pid = fork();
+    if (pid == 0) {
+        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        pthread_t c1, c2, att;
+        __atomic_store_n(&tsync_race_go, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&tsync_race_stop, 0, __ATOMIC_RELAXED);
+        pthread_create(&c1, NULL, tsync_race_caller, NULL);
+        pthread_create(&c2, NULL, tsync_race_caller, NULL);
+        pthread_create(&att, NULL, tsync_race_attacher, NULL);
+        struct sock_filter flt[] = {
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_fchmod, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        struct sock_fprog fp = { .len = 4, .filter = flt };
+        __atomic_store_n(&tsync_race_go, 1, __ATOMIC_RELEASE);
+        for (int i = 0; i < 8; i++) {
+            long r = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER,
+                             SECCOMP_FILTER_FLAG_TSYNC | SECCOMP_FILTER_FLAG_TSYNC_ESRCH, &fp);
+            if (r != 0 && errno != ESRCH) _exit(72);
+        }
+        pthread_join(att, NULL);
+        __atomic_store_n(&tsync_race_stop, 1, __ATOMIC_RELEASE);
+        pthread_join(c1, NULL);
+        pthread_join(c2, NULL);
+        _exit(0);
+    }
+    st = 0;
+    waitpid(pid, &st, 0);
+    printf("tsync concurrent stress: exit=%d\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
 }
 
 static int chroot_helper(void *arg) {

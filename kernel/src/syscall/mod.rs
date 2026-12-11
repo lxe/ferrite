@@ -49,7 +49,7 @@ fn syscall_handler_traced(f: &mut TrapFrame, sw: u8) {
             };
             if !allowed {
                 crate::arch::cpu::irq_disable();
-                if !crate::seccomp::check_syscall_slow(f, ptr) {
+                if !crate::seccomp::check_syscall_slow(f) {
                     return;
                 }
                 crate::arch::cpu::irq_enable();
@@ -85,7 +85,7 @@ extern "C" fn syscall_handler(f: &mut TrapFrame) {
         };
         if allowed {
             crate::prof::add(crate::prof::P::SeccompFast, 1);
-        } else if !crate::seccomp::check_syscall_slow(f, ptr) {
+        } else if !crate::seccomp::check_syscall_slow(f) {
             return;
         }
     }

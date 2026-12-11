@@ -478,7 +478,7 @@ fn action_rank(ret: u32) -> i32 {
 /// avoids a redundant `sti`/`cli` roundtrip.
 #[cold]
 #[inline(never)]
-pub fn check_syscall_slow(f: &mut TrapFrame, mut head_ptr: *const SeccompFilter) -> bool {
+pub fn check_syscall_slow(f: &mut TrapFrame) -> bool {
     let _prof = crate::prof::span(crate::prof::P::SeccompSlow);
     let cur = current();
     let mode = cur.seccomp_mode.load(Ordering::Acquire);
@@ -495,64 +495,62 @@ pub fn check_syscall_slow(f: &mut TrapFrame, mut head_ptr: *const SeccompFilter)
         return true;
     }
 
-    if head_ptr.is_null() {
-        head_ptr = cur.seccomp_head.load(Ordering::Acquire);
-        if head_ptr.is_null() {
-            let g = cur.seccomp.lock();
-            head_ptr = g.as_ref().map_or(core::ptr::null(), |a| Arc::as_ptr(a));
-            if head_ptr.is_null() {
-                return true;
-            }
-        }
-    }
+    // Clone the head `Arc` into a tight scope so the filter chain stays safely
+    // referenced during evaluation and is dropped before any diverging action
+    // (`exit_group`/`exit_thread`/`exit_to_user_fast`).
+    let best = {
+        let Some(head) = cur.seccomp.lock().clone() else {
+            return true;
+        };
 
-    // Build 64-byte struct seccomp_data as 16 little-endian u32 words
-    let args = [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9];
-    let data: [u32; 16] = [
-        nr as u32,
-        AUDIT_ARCH_X86_64,
-        f.rip as u32,
-        (f.rip >> 32) as u32,
-        args[0] as u32,
-        (args[0] >> 32) as u32,
-        args[1] as u32,
-        (args[1] >> 32) as u32,
-        args[2] as u32,
-        (args[2] >> 32) as u32,
-        args[3] as u32,
-        (args[3] >> 32) as u32,
-        args[4] as u32,
-        (args[4] >> 32) as u32,
-        args[5] as u32,
-        (args[5] >> 32) as u32,
-    ];
+        // Build 64-byte struct seccomp_data as 16 little-endian u32 words
+        let args = [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9];
+        let data: [u32; 16] = [
+            nr as u32,
+            AUDIT_ARCH_X86_64,
+            f.rip as u32,
+            (f.rip >> 32) as u32,
+            args[0] as u32,
+            (args[0] >> 32) as u32,
+            args[1] as u32,
+            (args[1] >> 32) as u32,
+            args[2] as u32,
+            (args[2] >> 32) as u32,
+            args[3] as u32,
+            (args[3] >> 32) as u32,
+            args[4] as u32,
+            (args[4] >> 32) as u32,
+            args[5] as u32,
+            (args[5] >> 32) as u32,
+        ];
 
-    // Evaluate newest-to-oldest; lowest action rank wins, tie keeps newest filter's data.
-    // SAFETY: `head_ptr` and its `prev` chain stay alive until `cur` exits.
-    let mut best = SECCOMP_RET_ALLOW;
-    let mut best_rank = action_rank(best);
-    let mut node: Option<&SeccompFilter> = Some(unsafe { &*head_ptr });
-    let nr_word = (nr >> 6) as usize;
-    let nr_mask = 1u64 << (nr & 63);
-    while let Some(flt) = node {
-        // Skip any layer whose own nr-only bitmap unconditionally allows this syscall.
-        if nr >= 512 || (flt.self_allow_bitmap[nr_word] & nr_mask) == 0 {
-            let r = if flt.simple_only {
-                eval_bpf_fast(&flt.prog, &data)
-            } else {
-                eval_bpf(&flt.prog, &data)
-            };
-            let rk = action_rank(r);
-            if rk < best_rank {
-                best = r;
-                best_rank = rk;
-                if best_rank == i32::MIN {
-                    break;
+        // Evaluate newest-to-oldest; lowest action rank wins, tie keeps newest filter's data.
+        let mut best = SECCOMP_RET_ALLOW;
+        let mut best_rank = action_rank(best);
+        let mut node: Option<&SeccompFilter> = Some(head.as_ref());
+        let nr_word = (nr >> 6) as usize;
+        let nr_mask = 1u64 << (nr & 63);
+        while let Some(flt) = node {
+            // Skip any layer whose own nr-only bitmap unconditionally allows this syscall.
+            if nr >= 512 || (flt.self_allow_bitmap[nr_word] & nr_mask) == 0 {
+                let r = if flt.simple_only {
+                    eval_bpf_fast(&flt.prog, &data)
+                } else {
+                    eval_bpf(&flt.prog, &data)
+                };
+                let rk = action_rank(r);
+                if rk < best_rank {
+                    best = r;
+                    best_rank = rk;
+                    if best_rank == i32::MIN {
+                        break;
+                    }
                 }
             }
+            node = flt.prev.as_deref();
         }
-        node = flt.prev.as_deref();
-    }
+        best
+    };
 
     match best & SECCOMP_RET_ACTION_FULL {
         SECCOMP_RET_ALLOW | SECCOMP_RET_LOG => true,
@@ -642,33 +640,28 @@ pub fn attach_filter(fprog_ptr: u64, flags: u32) -> KResult<i64> {
         });
     }
     let simple_only = validate_bpf(&raw)?;
+    let self_allow_bitmap = build_allow_bitmap(&raw);
+    let prog = raw.into_boxed_slice();
 
+    // Serialize all per-process seccomp transitions under `proc.inner` (mirrors
+    // Linux's `sighand->siglock`). This guarantees that:
+    //  1. A concurrent `TSYNC` and sibling `attach_filter`/`set_mode_strict`/`clone`
+    //     cannot race between descendant validation and installation.
+    //  2. Every filter replacement strictly appends to each thread's existing chain
+    //     via `new_flt.prev`, keeping all previously published `seccomp_head`
+    //     pointers alive for the thread's lifetime (required for the lock-free
+    //     fast-path bitmap read in `syscall/mod.rs`).
+    let inner = cur.proc.inner.lock();
     let cur_mode = cur.seccomp_mode.load(Ordering::Acquire);
     if cur_mode == SECCOMP_MODE_STRICT {
         return Err(EINVAL);
     }
 
     let prev = cur.seccomp.lock().clone();
-    let self_allow_bitmap = build_allow_bitmap(&raw);
-    let mut allow_bitmap = self_allow_bitmap;
-    if let Some(ref p) = prev {
-        for w in 0..8 {
-            allow_bitmap[w] &= p.allow_bitmap[w];
-        }
-    }
-    let new_flt = Arc::new(SeccompFilter {
-        allow_bitmap,
-        self_allow_bitmap,
-        simple_only,
-        prog: raw.into_boxed_slice(),
-        prev: prev.clone(),
-    });
-    let new_ptr = Arc::as_ptr(&new_flt) as *mut SeccompFilter;
-
     if (flags & SECCOMP_FILTER_FLAG_TSYNC) != 0 {
-        let threads = cur.proc.inner.lock().threads.clone();
-        // Verify every sibling thread can be synced: must be mode 0 or descendant of our previous chain.
-        for t in &threads {
+        // Verify every sibling thread can be synced: must not be in STRICT mode
+        // and our `prev` chain must be a descendant of the sibling's current chain.
+        for t in &inner.threads {
             if t.tid == cur.tid {
                 continue;
             }
@@ -689,9 +682,28 @@ pub fn attach_filter(fprog_ptr: u64, flags: u32) -> KResult<i64> {
                 };
             }
         }
-        // Install on all sibling threads + self.
-        for t in &threads {
-            if has_nnp {
+    }
+
+    let mut allow_bitmap = self_allow_bitmap;
+    if let Some(ref p) = prev {
+        for w in 0..8 {
+            allow_bitmap[w] &= p.allow_bitmap[w];
+        }
+    }
+    let new_flt = Arc::new(SeccompFilter {
+        allow_bitmap,
+        self_allow_bitmap,
+        simple_only,
+        prog,
+        prev,
+    });
+    let new_ptr = Arc::as_ptr(&new_flt) as *mut SeccompFilter;
+
+    if (flags & SECCOMP_FILTER_FLAG_TSYNC) != 0 {
+        let propagate_nnp = has_nnp || cur.no_new_privs.load(Ordering::Acquire);
+        // Install on all sibling threads + self atomically under `proc.inner`.
+        for t in &inner.threads {
+            if propagate_nnp {
                 t.no_new_privs.store(true, Ordering::Release);
             }
             *t.seccomp.lock() = Some(new_flt.clone());
@@ -708,6 +720,7 @@ pub fn attach_filter(fprog_ptr: u64, flags: u32) -> KResult<i64> {
 
 pub fn set_mode_strict() -> KResult<i64> {
     let cur = current();
+    let _inner = cur.proc.inner.lock();
     let mode = cur.seccomp_mode.load(Ordering::Acquire);
     if mode != SECCOMP_MODE_DISABLED {
         return Err(EINVAL);

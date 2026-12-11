@@ -385,20 +385,6 @@ pub fn clone(f: &mut TrapFrame, a: CloneArgs) -> KResult<i32> {
     t.cpu_affinity.store(cur.cpu_affinity.load(Ordering::Relaxed), Ordering::Relaxed);
     if fl & CLONE_FILES != 0 { t.files_shared.store(true, Ordering::Release); }
     if fl & CLONE_FS != 0 { t.fs_shared.store(true, Ordering::Release); }
-    if cur.no_new_privs.load(Ordering::Acquire) {
-        t.no_new_privs.store(true, Ordering::Release);
-    }
-    let sm = cur.seccomp_mode.load(Ordering::Acquire);
-    if sm != 0 {
-        if sm == crate::seccomp::SECCOMP_MODE_FILTER {
-            let flt = cur.seccomp.lock().clone();
-            if let Some(ref f) = flt {
-                t.seccomp_head.store(Arc::as_ptr(f) as *mut _, Ordering::Release);
-            }
-            *t.seccomp.lock() = flt;
-        }
-        t.set_seccomp_mode(sm);
-    }
     {
         let cs = cur.sig.lock();
         let mut ns = t.sig.lock();
@@ -425,7 +411,36 @@ pub fn clone(f: &mut TrapFrame, a: CloneArgs) -> KResult<i32> {
         *t.vfork_done.lock() = Some(c.clone());
         Some(c)
     } else { None };
-    proc.inner.lock().threads.push(t.clone());
+    let copy_seccomp = |dst: &Task| {
+        if cur.no_new_privs.load(Ordering::Acquire) {
+            dst.no_new_privs.store(true, Ordering::Release);
+        }
+        let sm = cur.seccomp_mode.load(Ordering::Acquire);
+        if sm != 0 {
+            if sm == crate::seccomp::SECCOMP_MODE_FILTER {
+                let flt = cur.seccomp.lock().clone();
+                if let Some(ref f) = flt {
+                    dst.seccomp_head.store(Arc::as_ptr(f) as *mut _, Ordering::Release);
+                }
+                *dst.seccomp.lock() = flt;
+            }
+            dst.set_seccomp_mode(sm);
+        }
+    };
+    if fl & CLONE_THREAD != 0 {
+        // Inherit seccomp and publish `t` into `threads` atomically under
+        // `proc.inner` so a concurrent sibling `SECCOMP_FILTER_FLAG_TSYNC`
+        // cannot miss the newly created thread.
+        let mut pi = proc.inner.lock();
+        copy_seccomp(&t);
+        pi.threads.push(t.clone());
+    } else {
+        {
+            let _cur_pi = cur.proc.inner.lock();
+            copy_seccomp(&t);
+        }
+        proc.inner.lock().threads.push(t.clone());
+    }
     let ptrace_ev = ptrace::on_clone_attach(&cur, &t, fl);
     sched::wake(&t);
     if let Some((ev, child_tid)) = ptrace_ev {
