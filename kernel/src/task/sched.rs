@@ -792,6 +792,13 @@ fn adjust_halt_poll(poll_ns: u64, total_ns: u64, start_ns: u64, max_ns: u64) -> 
 /// and SMP (up to 50 us + `TIF_POLLING_NRFLAG` / bare-metal `MONITOR`/`MWAIT`),
 /// eliminating KVM `HLT` and APIC ICR VM-exits during active network / IPC
 /// traffic while decaying cleanly to 0 ns (`sti; hlt`) when quiet.
+/// Returns true if logical CPU `cpu` is currently parked in its idle loop.
+#[inline]
+pub fn is_cpu_idle(cpu: usize) -> bool {
+    if cpu >= 64 { return true }
+    (IDLE_CPUS.load(Ordering::Acquire) & (1u64 << cpu)) != 0
+}
+
 pub fn idle_loop() -> ! {
     let my_cpu = gdt::cpu_id() as usize;
     let my_bit = 1u64 << my_cpu;
@@ -845,12 +852,14 @@ pub fn idle_loop() -> ! {
         }
 
         if !RQS[my_cpu].0.lock().q.is_empty() {
+            pc.watchdog_ns.store(crate::time::now(), Ordering::Release);
             IDLE_CPUS.fetch_and(!my_bit, Ordering::AcqRel);
             cpu::irq_enable();
             schedule();
             continue;
         }
         if let Some(stolen) = try_steal(my_cpu) {
+            pc.watchdog_ns.store(crate::time::now(), Ordering::Release);
             IDLE_CPUS.fetch_and(!my_bit, Ordering::AcqRel);
             rq_push(my_cpu, stolen);
             cpu::irq_enable();
@@ -898,6 +907,7 @@ pub fn idle_loop() -> ! {
         }
 
         if woke || (my_cpu == 0 && crate::inet::pending()) {
+            pc.watchdog_ns.store(crate::time::now(), Ordering::Release);
             IDLE_CPUS.fetch_and(!my_bit, Ordering::AcqRel);
             cpu::irq_enable();
             if my_cpu == 0 && crate::inet::pending() { crate::inet::softirq(); }
@@ -911,6 +921,7 @@ pub fn idle_loop() -> ! {
         };
         if empty {
             unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack)) };
+            pc.watchdog_ns.store(crate::time::now(), Ordering::Release);
             IDLE_CPUS.fetch_and(!my_bit, Ordering::AcqRel);
             if !smp::has_mwait() {
                 let total_ns = crate::time::now().saturating_sub(t_start);

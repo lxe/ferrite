@@ -53,6 +53,7 @@ sudo install -D -m 644 user/rootfs/foot.ini "$D/etc/xdg/foot/foot.ini"
 sudo install -D -m 644 user/rootfs/labwc/rc.xml "$D/etc/xdg/labwc/rc.xml"
 sudo install -D -m 644 user/rootfs/labwc/menu.xml "$D/etc/xdg/labwc/menu.xml"
 sudo install -D -m 755 user/rootfs/labwc/autostart "$D/etc/xdg/labwc/autostart"
+sudo install -D -m 755 user/rootfs/labwc/ferrite-bar "$D/etc/xdg/labwc/ferrite-bar"
 sudo install -D -m 644 user/rootfs/labwc/themerc "$D/usr/share/themes/ferrite/openbox-3/themerc"
 sudo install -D -m 644 user/rootfs/fonts-local.conf "$D/etc/fonts/local.conf"
 sudo rm -f "$D/root/.config/sway/config" "$D/root/.config/foot/foot.ini" # where older versions put them

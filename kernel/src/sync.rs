@@ -6,17 +6,34 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
 use crate::arch::cpu;
 
-#[cfg(debug_assertions)]
 const UNHELD: u32 = u32::MAX;
-#[cfg(debug_assertions)]
-const SPIN_LIMIT: u32 = 200_000_000;
+const EARLY_SPIN_LIMIT: u32 = 200_000_000;
+/// Wall-clock spin threshold before assuming a spinlock deadlock (5 seconds).
+const DEADLOCK_TIMEOUT_MS: u64 = 5_000;
 
-#[cfg(debug_assertions)]
 #[cold]
 #[inline(never)]
-fn deadlock_panic(kind: &'static str, holder: u32) -> ! {
+fn deadlock_panic(kind: &'static str, holder: u32, lock_addr: usize) -> ! {
     let me = crate::arch::gdt::cpu_id_safe();
-    panic!("{} deadlock on CPU {} (held by CPU {})", kind, me, holder);
+    panic!("{} deadlock on CPU {} (held by CPU {}, lock={:#x})", kind, me, holder, lock_addr);
+}
+
+#[inline]
+fn check_spin_timeout(kind: &'static str, holder: u32, lock_addr: usize, spins: &mut u32, start_tsc: &mut u64) {
+    *spins = spins.wrapping_add(1);
+    if (*spins & 0x3ff) != 0 { return }
+    if crate::arch::smp::is_panicking() { return }
+    let khz = crate::time::tsc_khz();
+    if khz > 0 {
+        let now = cpu::rdtsc();
+        if *start_tsc == 0 {
+            *start_tsc = now;
+        } else if now.saturating_sub(*start_tsc) > khz.saturating_mul(DEADLOCK_TIMEOUT_MS) {
+            deadlock_panic(kind, holder, lock_addr);
+        }
+    } else if *spins >= EARLY_SPIN_LIMIT {
+        deadlock_panic(kind, holder, lock_addr);
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -28,7 +45,6 @@ fn irq_lock_panic() -> ! {
 
 pub struct SpinLock<T: ?Sized> {
     locked: AtomicBool,
-    #[cfg(debug_assertions)]
     holder: AtomicU32,
     data: UnsafeCell<T>,
 }
@@ -44,7 +60,6 @@ impl<T> SpinLock<T> {
     pub const fn new(v: T) -> Self {
         Self {
             locked: AtomicBool::new(false),
-            #[cfg(debug_assertions)]
             holder: AtomicU32::new(UNHELD),
             data: UnsafeCell::new(v),
         }
@@ -55,21 +70,17 @@ impl<T: ?Sized> SpinLock<T> {
     #[inline]
     pub fn lock(&self) -> SpinGuard<'_, T> {
         let irq = cpu::irq_save();
-        #[cfg(debug_assertions)]
-        let mut spins = 0u32;
-        while self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            while self.locked.load(Ordering::Relaxed) {
-                cpu::pause();
-                #[cfg(debug_assertions)]
-                {
-                    spins = spins.wrapping_add(1);
-                    if spins == SPIN_LIMIT {
-                        deadlock_panic("SpinLock", self.holder.load(Ordering::Relaxed));
-                    }
+        if self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            let mut spins = 0u32;
+            let mut start_tsc = 0u64;
+            let addr = self as *const Self as *const () as usize;
+            while self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+                while self.locked.load(Ordering::Relaxed) {
+                    cpu::pause();
+                    check_spin_timeout("SpinLock", self.holder.load(Ordering::Relaxed), addr, &mut spins, &mut start_tsc);
                 }
             }
         }
-        #[cfg(debug_assertions)]
         self.holder.store(crate::arch::gdt::cpu_id_safe(), Ordering::Relaxed);
         SpinGuard { lock: self, irq }
     }
@@ -77,14 +88,12 @@ impl<T: ?Sized> SpinLock<T> {
     pub fn try_lock(&self) -> Option<SpinGuard<'_, T>> {
         let irq = cpu::irq_save();
         if self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-            #[cfg(debug_assertions)]
             self.holder.store(crate::arch::gdt::cpu_id_safe(), Ordering::Relaxed);
             Some(SpinGuard { lock: self, irq })
         } else { cpu::irq_restore(irq); None }
     }
     /// Caller guarantees exclusive access (e.g. panic path).
     pub unsafe fn force_unlock(&self) {
-        #[cfg(debug_assertions)]
         self.holder.store(UNHELD, Ordering::Relaxed);
         self.locked.store(false, Ordering::Release);
     }
@@ -96,7 +105,6 @@ impl<T: ?Sized> DerefMut for SpinGuard<'_, T> { fn deref_mut(&mut self) -> &mut 
 impl<T: ?Sized> Drop for SpinGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        #[cfg(debug_assertions)]
         self.lock.holder.store(UNHELD, Ordering::Relaxed);
         self.lock.locked.store(false, Ordering::Release);
         cpu::irq_restore(self.irq);
@@ -106,10 +114,9 @@ impl<T: ?Sized> Drop for SpinGuard<'_, T> {
 /// Plain spinlock (no IRQ disable). Use ONLY for locks never acquired from
 /// hardware IRQ handlers (VFS, VM, etc.). Safe on UP (non-preemptible kernel)
 /// and SMP; saves ~40 cycles/lock of `pushfq; cli; sti` on the syscall hot path.
-/// Debug builds assert `!in_irq()` and detect deadlocks with holder CPU id.
+/// Deadlock detection with holder CPU id is active in both debug and release builds.
 pub struct RawSpinLock<T: ?Sized> {
     locked: AtomicBool,
-    #[cfg(debug_assertions)]
     holder: AtomicU32,
     data: UnsafeCell<T>,
 }
@@ -124,7 +131,6 @@ impl<T> RawSpinLock<T> {
     pub const fn new(v: T) -> Self {
         Self {
             locked: AtomicBool::new(false),
-            #[cfg(debug_assertions)]
             holder: AtomicU32::new(UNHELD),
             data: UnsafeCell::new(v),
         }
@@ -136,21 +142,17 @@ impl<T: ?Sized> RawSpinLock<T> {
     pub fn lock(&self) -> RawSpinGuard<'_, T> {
         #[cfg(debug_assertions)]
         if crate::arch::gdt::in_irq() { irq_lock_panic(); }
-        #[cfg(debug_assertions)]
-        let mut spins = 0u32;
-        while self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            while self.locked.load(Ordering::Relaxed) {
-                cpu::pause();
-                #[cfg(debug_assertions)]
-                {
-                    spins = spins.wrapping_add(1);
-                    if spins == SPIN_LIMIT {
-                        deadlock_panic("RawSpinLock", self.holder.load(Ordering::Relaxed));
-                    }
+        if self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            let mut spins = 0u32;
+            let mut start_tsc = 0u64;
+            let addr = self as *const Self as *const () as usize;
+            while self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+                while self.locked.load(Ordering::Relaxed) {
+                    cpu::pause();
+                    check_spin_timeout("RawSpinLock", self.holder.load(Ordering::Relaxed), addr, &mut spins, &mut start_tsc);
                 }
             }
         }
-        #[cfg(debug_assertions)]
         self.holder.store(crate::arch::gdt::cpu_id_safe(), Ordering::Relaxed);
         RawSpinGuard { lock: self }
     }
@@ -162,7 +164,6 @@ impl<T: ?Sized> DerefMut for RawSpinGuard<'_, T> { fn deref_mut(&mut self) -> &m
 impl<T: ?Sized> Drop for RawSpinGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        #[cfg(debug_assertions)]
         self.lock.holder.store(UNHELD, Ordering::Relaxed);
         self.lock.locked.store(false, Ordering::Release);
     }
@@ -206,23 +207,36 @@ impl<T: ?Sized> RawRwLock<T> {
     pub fn read(&self) -> RawRwReadGuard<'_, T> {
         #[cfg(debug_assertions)]
         if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        let mut spins = 0u32;
+        let mut start_tsc = 0u64;
+        let addr = self as *const Self as *const () as usize;
         loop {
             let s = self.state.load(Ordering::Relaxed);
             if s >= 0 && self.state.compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
                 return RawRwReadGuard { lock: self };
             }
             cpu::pause();
+            check_spin_timeout("RawRwLock::read", UNHELD, addr, &mut spins, &mut start_tsc);
         }
     }
     #[inline]
     pub fn write(&self) -> RawRwWriteGuard<'_, T> {
         #[cfg(debug_assertions)]
         if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        if self.state.compare_exchange_weak(0, -1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            return RawRwWriteGuard { lock: self };
+        }
+        let mut spins = 0u32;
+        let mut start_tsc = 0u64;
+        let addr = self as *const Self as *const () as usize;
         loop {
             if self.state.compare_exchange_weak(0, -1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
                 return RawRwWriteGuard { lock: self };
             }
-            while self.state.load(Ordering::Relaxed) != 0 { cpu::pause(); }
+            while self.state.load(Ordering::Relaxed) != 0 {
+                cpu::pause();
+                check_spin_timeout("RawRwLock::write", UNHELD, addr, &mut spins, &mut start_tsc);
+            }
         }
     }
 }
@@ -260,8 +274,14 @@ impl BrLock {
         #[cfg(debug_assertions)]
         if crate::arch::gdt::in_irq() { irq_lock_panic(); }
         let slot = (crate::arch::gdt::cpu_id_safe() as usize) & (BRLOCK_SLOTS - 1);
+        let mut spins = 0u32;
+        let mut start_tsc = 0u64;
+        let addr = self as *const Self as usize;
         loop {
-            while self.writer.0.load(Ordering::Acquire) != 0 { cpu::pause(); }
+            while self.writer.0.load(Ordering::Acquire) != 0 {
+                cpu::pause();
+                check_spin_timeout("BrLock::read", UNHELD, addr, &mut spins, &mut start_tsc);
+            }
             self.readers[slot].0.fetch_add(1, Ordering::SeqCst);
             if self.writer.0.load(Ordering::SeqCst) == 0 {
                 return BrReadGuard { lock: self, slot };
@@ -273,12 +293,21 @@ impl BrLock {
     pub fn write(&self) -> BrWriteGuard<'_> {
         #[cfg(debug_assertions)]
         if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        let mut spins = 0u32;
+        let mut start_tsc = 0u64;
+        let addr = self as *const Self as usize;
         while self.writer.0.compare_exchange_weak(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_err() {
-            while self.writer.0.load(Ordering::Relaxed) != 0 { cpu::pause(); }
+            while self.writer.0.load(Ordering::Relaxed) != 0 {
+                cpu::pause();
+                check_spin_timeout("BrLock::write", UNHELD, addr, &mut spins, &mut start_tsc);
+            }
         }
         let n = (crate::arch::smp::online_cpus() as usize).min(BRLOCK_SLOTS);
         for c in 0..n {
-            while self.readers[c].0.load(Ordering::SeqCst) != 0 { cpu::pause(); }
+            while self.readers[c].0.load(Ordering::SeqCst) != 0 {
+                cpu::pause();
+                check_spin_timeout("BrLock::write_drain", c as u32, addr, &mut spins, &mut start_tsc);
+            }
         }
         BrWriteGuard { lock: self }
     }
@@ -349,8 +378,14 @@ impl<T> LazyBrRwLock<T> {
         } else {
             &self.fallback_readers as *const AtomicU32
         };
+        let mut spins = 0u32;
+        let mut start_tsc = 0u64;
+        let addr = self as *const Self as usize;
         loop {
-            while self.writer.load(Ordering::Acquire) != 0 { cpu::pause(); }
+            while self.writer.load(Ordering::Acquire) != 0 {
+                cpu::pause();
+                check_spin_timeout("LazyBrRwLock::read", UNHELD, addr, &mut spins, &mut start_tsc);
+            }
             unsafe { (*counter).fetch_add(1, Ordering::SeqCst) };
             if self.writer.load(Ordering::SeqCst) == 0 {
                 return LazyBrReadGuard { lock: self, counter };
@@ -362,15 +397,27 @@ impl<T> LazyBrRwLock<T> {
     pub fn lock(&self) -> LazyBrWriteGuard<'_, T> {
         #[cfg(debug_assertions)]
         if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        let mut spins = 0u32;
+        let mut start_tsc = 0u64;
+        let addr = self as *const Self as usize;
         while self.writer.compare_exchange_weak(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_err() {
-            while self.writer.load(Ordering::Relaxed) != 0 { cpu::pause(); }
+            while self.writer.load(Ordering::Relaxed) != 0 {
+                cpu::pause();
+                check_spin_timeout("LazyBrRwLock::write", UNHELD, addr, &mut spins, &mut start_tsc);
+            }
         }
-        while self.fallback_readers.load(Ordering::SeqCst) != 0 { cpu::pause(); }
+        while self.fallback_readers.load(Ordering::SeqCst) != 0 {
+            cpu::pause();
+            check_spin_timeout("LazyBrRwLock::write_drain", UNHELD, addr, &mut spins, &mut start_tsc);
+        }
         let sp = self.slots.load(Ordering::SeqCst);
         if !sp.is_null() {
             let n = (crate::arch::smp::online_cpus() as usize).min(LAZY_BR_SLOTS);
             for c in 0..n {
-                while unsafe { (*sp)[c].0.load(Ordering::SeqCst) } != 0 { cpu::pause(); }
+                while unsafe { (*sp)[c].0.load(Ordering::SeqCst) } != 0 {
+                    cpu::pause();
+                    check_spin_timeout("LazyBrRwLock::write_slot", c as u32, addr, &mut spins, &mut start_tsc);
+                }
             }
         }
         LazyBrWriteGuard { lock: self }
@@ -424,6 +471,18 @@ impl<T> SleepMutex<T> {
     }
 }
 impl<T: ?Sized> SleepMutex<T> {
+    #[inline]
+    pub fn try_lock(&self) -> Option<SleepMutexGuard<'_, T>> {
+        if self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            Some(SleepMutexGuard { lock: self })
+        } else {
+            None
+        }
+    }
+    #[inline]
+    pub fn is_locked(&self) -> bool {
+        self.locked.load(Ordering::Acquire)
+    }
     #[inline]
     pub fn lock(&self) -> SleepMutexGuard<'_, T> {
         if self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {

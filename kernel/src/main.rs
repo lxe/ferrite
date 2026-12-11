@@ -214,6 +214,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     idle.set_state(task::State::Running);
     task::sched::init_idle(idle);
     task::sched::start_aps(idle_proc, idle_fs, kmm);
+    time::enable_watchdog();
     task::kthread::init();
     usb::start_async_probe();
 
@@ -279,8 +280,12 @@ fn start_init(path: &[u8]) {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
+    cpu::irq_disable();
     let depth = PANIC_DEPTH.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     console::port80(0xEE);
+    if depth == 0 {
+        arch::smp::stop_other_cpus();
+    }
     unsafe {
         console::force_unlock();
         fb::force_unlock_panic();
@@ -288,27 +293,42 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     let cpu = arch::gdt::cpu_id_safe();
     println!("\n================ KERNEL PANIC (CPU {}) ================", cpu);
     println!("{}", info);
+    // Print NMI watchdog capture (if triggered by hard lockup) and local stack backtrace
+    time::print_watchdog_snapshot();
+    let mut bp: u64;
+    unsafe { core::arch::asm!("mov {}, rbp", out(reg) bp, options(nomem, nostack)) };
+    for i in 0..16 {
+        if bp < mm::PHYS_OFFSET || (bp & 7) != 0 { break }
+        let ret = unsafe { *((bp + 8) as *const u64) };
+        let next = unsafe { *(bp as *const u64) };
+        println!("  bt #{}: {:#x}", i, ret);
+        if next <= bp || next - bp > 0x10000 { break }
+        bp = next;
+    }
     println!("=======================================================");
     if depth == 0 { inet::panic_netconsole(); }
-    if depth == 0 && ROOT_MOUNTED.load(core::sync::atomic::Ordering::Acquire) {
+    // Persist panic log to ext4 only if ext4 locks are unheld (never deadlock inside panic!)
+    if depth == 0 && ROOT_MOUNTED.load(core::sync::atomic::Ordering::Acquire) && fs::ext4::is_panic_safe() {
         let extra = alloc::format!("\n[KERNEL PANIC CPU {}] {}\n", cpu, info);
         persist_log(b"/var/log/ferrite-panic.log", &extra);
     }
-    cpu::irq_disable();
-    arch::smp::stop_other_cpus();
     console::mark_ram_ring_panic();
     power::mark_panic();
     // Instant exit under QEMU (`isa-debug-exit` is a no-op on bare metal).
     unsafe { cpu::outl(0xf4, 0x7f) };
-    // On bare metal, keep the panic visible instead of powering off immediately:
-    // diagnostic boots (`ferrite.poweroff`) wait 10 s then power off; interactive
-    // boots halt cleanly after parking NVMe so the screen stays readable.
-    if cmdline().split(' ').any(|a| a == "ferrite.poweroff") {
-        let deadline = time::now().saturating_add(10_000_000_000);
+    nvme::shutdown(true);
+    let cl = cmdline();
+    if cl.split(' ').any(|a| a == "ferrite.poweroff") {
+        let deadline = time::now().saturating_add(5_000_000_000);
         while time::now() < deadline { cpu::pause(); }
         power::poweroff(0x7f);
     }
-    nvme::shutdown(true);
-    println!("ferrite: HALTED after panic (log saved to /var/log/ferrite-panic.log; press power/reset to reboot)");
-    loop { cpu::halt() }
+    if cl.split(' ').any(|a| a == "ferrite.panic_halt") {
+        println!("ferrite: HALTED after panic (ferrite.panic_halt set)");
+        loop { cpu::halt() }
+    }
+    println!("ferrite: rebooting in 5s after panic (log saved to /var/log/ferrite-panic.log)...");
+    let deadline = time::now().saturating_add(5_000_000_000);
+    while time::now() < deadline { cpu::pause(); }
+    power::reboot();
 }

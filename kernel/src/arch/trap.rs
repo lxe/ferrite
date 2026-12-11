@@ -136,7 +136,7 @@ extern "C" fn trap_handler(f: &mut TrapFrame) {
     let from_user = f.from_user();
     match f.vector {
         2 => {
-            if super::smp::is_panicking() {
+            if super::smp::is_panicking() || crate::time::handle_watchdog_nmi(f) {
                 super::cpu::irq_disable();
                 loop { super::cpu::halt(); }
             }

@@ -78,6 +78,21 @@ const EXT4_MAX_INIT_EXTENT: u32 = 32768;
 /// hitting the lock-free per-CPU PCP cache and halving block cache RAM vs `Arc<[u8]>`.
 static MOUNTED_EXT4: SpinLock<Vec<Weak<Ext4Fs>>> = SpinLock::new(Vec::new());
 
+/// Returns true if no mounted ext4 filesystem currently has a held `meta_lock`
+/// or `MOUNTED_EXT4` spinlock, so panic-time log persistence can safely run
+/// without risk of deadlocking on a lock held by a halted CPU.
+pub fn is_panic_safe() -> bool {
+    let Some(m) = MOUNTED_EXT4.try_lock() else { return false };
+    for w in m.iter() {
+        if let Some(fs) = w.upgrade() {
+            if !fs.read_only && fs.meta_lock.is_locked() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Flush all mounted journaled ext4 filesystems (committing any open compound
 /// JBD2 transaction). When `clear_recover` is true (clean unmount / shutdown /
 /// reboot / kexec), also checkpoints the journal and clears `EXT4_INCOMPAT_RECOVER`

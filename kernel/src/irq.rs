@@ -152,6 +152,10 @@ pub fn send_nmi_others() {
     // Shorthand 0b11 = all excluding self, delivery mode 0b100 = NMI, level = assert
     unsafe { wrmsr(X2APIC_ICR, (0b11 << 18) | (0b100 << 8) | (1 << 14)) }
 }
+/// Send a targeted NMI to a specific CPU's APIC ID (used by the hard-lockup watchdog).
+pub fn send_nmi(apic_id: u32) {
+    unsafe { wrmsr(X2APIC_ICR, ((apic_id as u64) << 32) | (0b100 << 8) | (1 << 14)) }
+}
 
 unsafe fn ioapic_read(reg: u32) -> u32 {
     unsafe {

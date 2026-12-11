@@ -352,6 +352,7 @@ fn enumerate_device(
     // Walk interfaces & endpoints in config descriptor to bind class drivers (HID & MSC)
     let mut pos = 0usize;
     let mut cur_if: Option<(u8, u8, u8, u8)> = None; // (num, class, subclass, proto)
+    let mut cur_hid_rlen: u16 = 0;
     let mut msc_in: Option<(u8, u16)> = None;
     let mut msc_out: Option<(u8, u16)> = None;
     let mut hid_attached = false;
@@ -365,9 +366,20 @@ fn enumerate_device(
                 msc::attach(ctrl, slot, speed, display_name.clone(), ei, em, eo, om);
             }
             cur_if = Some((cfg_buf[pos + 2], cfg_buf[pos + 5], cfg_buf[pos + 6], cfg_buf[pos + 7]));
+            cur_hid_rlen = 0;
             msc_in = None;
             msc_out = None;
             hid_attached = false;
+        } else if dtype == 0x21 && dlen >= 9 {
+            // USB HID class descriptor: walk (bDescriptorType, wDescriptorLength) pairs
+            let n_desc = cfg_buf[pos + 5] as usize;
+            for k in 0..n_desc {
+                let off = pos + 6 + k * 3;
+                if off + 3 <= pos + dlen && cfg_buf[off] == 0x22 {
+                    cur_hid_rlen = u16::from_le_bytes([cfg_buf[off + 1], cfg_buf[off + 2]]);
+                    break;
+                }
+            }
         } else if dtype == 5 && dlen >= 7 {
             let ep_addr = cfg_buf[pos + 2];
             let attrs = cfg_buf[pos + 3] & 0x3;
@@ -375,7 +387,7 @@ fn enumerate_device(
             let interval = cfg_buf[pos + 6];
             if let Some((if_num, cls, sub, proto)) = cur_if {
                 if cls == 0x03 && !hid_attached && attrs == 3 && (ep_addr & 0x80) != 0 {
-                    hid::attach(ctrl, slot, root_port, speed, vid, pid, display_name.clone(), if_num, sub, proto, ep_addr, mps, interval);
+                    hid::attach(ctrl, slot, root_port, speed, vid, pid, display_name.clone(), if_num, sub, proto, cur_hid_rlen, ep_addr, mps, interval);
                     hid_attached = true;
                 }
                 if cls == 0x08 && sub == 0x06 && proto == 0x50 && attrs == 2 {

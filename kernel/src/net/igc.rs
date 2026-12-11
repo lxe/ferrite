@@ -615,10 +615,14 @@ impl Nic for Igc {
         // copy a cache miss (1.1 ns/byte measured).
         q.since_reclaim += 1;
         if big || q.since_reclaim >= 8 || q.small_free.is_empty() { q.reclaim(); q.since_reclaim = 0 }
-        let Some(slot) = (if big { q.big_free.pop() } else { q.small_free.pop() }) else { return false };
+        let Some(slot) = (if big { q.big_free.pop() } else { q.small_free.pop() }) else {
+            if q.unflushed > 0 { self.doorbell(&mut q) }
+            return false;
+        };
         let ndata = len.div_ceil(TXD_MAX).max(1);
         if q.free < ndata + 1 {
             if big { q.big_free.push(slot) } else { q.small_free.push(slot) }
+            if q.unflushed > 0 { self.doorbell(&mut q) }
             return false;
         }
         let pa = if big { q.big[slot as usize] } else { q.small[slot as usize] };
@@ -640,7 +644,7 @@ impl Nic for Igc {
             let iplen = (x.l4 - x.l3) as u16;
             match (gso, x.proto) {
                 // segment whenever the payload exceeds the peer's MSS, whatever the frame size
-                (Some(mss), 6) if len - x.hdr_len > mss as usize => {
+                (Some(mss), 6) if len > x.hdr_len && len - x.hdr_len > mss as usize && x.l4 + 18 <= frame.len() => {
                     // the card writes each segment's IP length (and IPv4 checksum) and TCP checksum
                     if x.v6 { frame[18] = 0; frame[19] = 0 } else { frame[16] = 0; frame[17] = 0 }
                     let p = crate::nic::pseudo(frame, 6, 0);
@@ -650,13 +654,14 @@ impl Nic for Igc {
                     cmd |= TXD_TSE;
                     olinfo = ((len - x.hdr_len) as u32) << 14 | POPTS_TXSM | if x.v6 { 0 } else { POPTS_IXSM };
                 }
-                _ => {
+                _ if x.l4 + x.csum_off + 2 <= frame.len() => {
                     let p = crate::nic::pseudo(frame, x.proto, x.l4_len);
                     let at = x.l4 + x.csum_off;
                     frame[at..at + 2].copy_from_slice(&p.to_be_bytes());
                     want = Some(Ctx { iplen, ipv4: !x.v6, tcp: x.proto == 6, tso: false, l4len: 0, mss: 0 });
                     olinfo |= POPTS_TXSM;
                 }
+                _ => {}
             }
         }
         let first = q.tail;
@@ -697,6 +702,7 @@ impl Nic for Igc {
     fn tso_v6(&self) -> bool { true }
 
     fn has_rx(&self) -> bool {
+        if self.dead.load(Ordering::Relaxed) { return false }
         self.link_poll();
         let q = self.rx.lock();
         if q.staterr(q.next) & RX_DD != 0 { return true }

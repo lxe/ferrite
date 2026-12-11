@@ -53,6 +53,7 @@ pub struct PerCpu {
     pub active_mm: u64,           // *const Mm (currently loaded in CR3 on this CPU; 0 = kernel_pml4)
     pub slice_end: AtomicU64,     // per-CPU preemption slice deadline (u64::MAX = none)
     pub timer_armed: AtomicU64,   // per-CPU LAPIC armed deadline in ns (u64::MAX = none)
+    pub watchdog_ns: AtomicU64,   // last timer/sched heartbeat in ns (0 = unarmed)
     pub pcid_gen: [u64; 64],      // direct-mapped (pcid << 48 | tlb_gen) cache for CR3_NOFLUSH
     pub gdt: [u64; 10],
     pub tss: Tss,
@@ -66,6 +67,7 @@ impl PerCpu {
             need_resched: AtomicBool::new(false), _pad: [0; 6],
             idle: 0, prev_drop: 0, fpu_owner: 0, base_owner: 0, active_mm: 0,
             slice_end: AtomicU64::new(u64::MAX), timer_armed: AtomicU64::new(u64::MAX),
+            watchdog_ns: AtomicU64::new(0),
             pcid_gen: [0; 64],
             gdt: [0; 10], tss: Tss::new(),
         }

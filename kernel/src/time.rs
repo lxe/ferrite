@@ -1,7 +1,7 @@
 //! Time: invariant TSC clocksource, CMOS wall clock at boot, tickless timers.
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::arch::cpu::{self, rdtsc};
 use crate::sync::SpinLock;
 
@@ -145,6 +145,121 @@ pub fn set_slice_end(ns: u64) {
     }
 }
 
+// ---- cross-CPU hard-lockup NMI watchdog ----
+
+const WATCHDOG_TICK_NS: u64 = 2_000_000_000;     // 2 s max LAPIC interval on watchers & busy CPUs
+const WATCHDOG_TIMEOUT_NS: u64 = 12_000_000_000; // 12 s without timer tick -> hard lockup
+const WATCHDOG_BT_DEPTH: usize = 12;
+
+static WATCHDOG_ENABLED: AtomicBool = AtomicBool::new(false);
+static WATCHDOG_TARGET_CPU: AtomicU32 = AtomicU32::new(u32::MAX);
+static WATCHDOG_DONE: AtomicBool = AtomicBool::new(false);
+static WATCHDOG_RIP: AtomicU64 = AtomicU64::new(0);
+static WATCHDOG_RSP: AtomicU64 = AtomicU64::new(0);
+static WATCHDOG_RBP: AtomicU64 = AtomicU64::new(0);
+static WATCHDOG_RFLAGS: AtomicU64 = AtomicU64::new(0);
+static WATCHDOG_BT: [AtomicU64; WATCHDOG_BT_DEPTH] = [const { AtomicU64::new(0) }; WATCHDOG_BT_DEPTH];
+
+/// Arm the cross-CPU hard-lockup watchdog once SMP APs are running.
+pub fn enable_watchdog() {
+    let t = now();
+    let n = crate::arch::smp::online_cpus() as usize;
+    for c in 0..n {
+        let p = crate::arch::smp::percpu_of(c);
+        if !p.is_null() {
+            unsafe { (*p).watchdog_ns.store(t, Ordering::Release); }
+        }
+    }
+    WATCHDOG_ENABLED.store(true, Ordering::Release);
+    reprogram_local();
+    // Kick CPU 1 once so its 2 s watchdog timer is armed and can detect a CPU 0 hard lockup.
+    if n > 1 {
+        crate::irq::send_ipi(crate::arch::smp::apic_id_of(1), crate::irq::TIMER_VEC);
+    }
+}
+
+/// Called from `#NMI` (IST2) on a CPU targeted by the hard-lockup watchdog.
+/// Captures the stuck register frame and frame-pointer backtrace lock-free,
+/// then halts this CPU while the detector CPU panics and reboots.
+pub fn handle_watchdog_nmi(f: &crate::arch::trap::TrapFrame) -> bool {
+    let target = WATCHDOG_TARGET_CPU.load(Ordering::Acquire);
+    if target == u32::MAX || target != crate::arch::gdt::cpu_id_safe() {
+        return false;
+    }
+    WATCHDOG_RIP.store(f.rip, Ordering::Relaxed);
+    WATCHDOG_RSP.store(f.rsp, Ordering::Relaxed);
+    WATCHDOG_RBP.store(f.rbp, Ordering::Relaxed);
+    WATCHDOG_RFLAGS.store(f.rflags, Ordering::Relaxed);
+    let mut bp = f.rbp;
+    for slot in &WATCHDOG_BT {
+        if bp < crate::mm::PHYS_OFFSET || (bp & 7) != 0 {
+            slot.store(0, Ordering::Relaxed);
+            break;
+        }
+        let ret = unsafe { *((bp + 8) as *const u64) };
+        let next = unsafe { *(bp as *const u64) };
+        slot.store(ret, Ordering::Relaxed);
+        if next <= bp || next - bp > 0x10000 { break }
+        bp = next;
+    }
+    WATCHDOG_DONE.store(true, Ordering::Release);
+    true
+}
+
+/// Print any NMI watchdog capture during `panic()`.
+pub fn print_watchdog_snapshot() {
+    let target = WATCHDOG_TARGET_CPU.load(Ordering::Acquire);
+    if target == u32::MAX || !WATCHDOG_DONE.load(Ordering::Acquire) { return }
+    crate::println!(
+        "watchdog NMI capture (CPU {}): rip={:#x} rsp={:#x} rbp={:#x} rflags={:#x}",
+        target,
+        WATCHDOG_RIP.load(Ordering::Relaxed),
+        WATCHDOG_RSP.load(Ordering::Relaxed),
+        WATCHDOG_RBP.load(Ordering::Relaxed),
+        WATCHDOG_RFLAGS.load(Ordering::Relaxed),
+    );
+    for (i, slot) in WATCHDOG_BT.iter().enumerate() {
+        let rip = slot.load(Ordering::Relaxed);
+        if rip == 0 { break }
+        crate::println!("  nmi #{}: {:#x}", i, rip);
+    }
+}
+
+fn watchdog_check(now_ns: u64, my_cpu: usize) {
+    if !WATCHDOG_ENABLED.load(Ordering::Relaxed) || crate::arch::smp::is_panicking() { return }
+    let n = crate::arch::smp::online_cpus() as usize;
+    if n <= 1 { return }
+    for c in 0..n {
+        if c == my_cpu { continue }
+        if crate::task::sched::is_cpu_idle(c) { continue }
+        let p = crate::arch::smp::percpu_of(c);
+        if p.is_null() { continue }
+        let last = unsafe { (*p).watchdog_ns.load(Ordering::Acquire) };
+        if last == 0 { continue }
+        let age = now_ns.saturating_sub(last);
+        if age > WATCHDOG_TIMEOUT_NS {
+            // Re-check idle after observing stale timestamp to rule out exit-idle race
+            if crate::task::sched::is_cpu_idle(c) { continue }
+            if WATCHDOG_TARGET_CPU.compare_exchange(u32::MAX, c as u32, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                WATCHDOG_DONE.store(false, Ordering::Release);
+                crate::irq::send_nmi(crate::arch::smp::apic_id_of(c));
+                let wait_end = now().saturating_add(100_000_000);
+                while !WATCHDOG_DONE.load(Ordering::Acquire) && now() < wait_end {
+                    cpu::pause();
+                }
+                let rip = WATCHDOG_RIP.load(Ordering::Relaxed);
+                let rsp = WATCHDOG_RSP.load(Ordering::Relaxed);
+                let rbp = WATCHDOG_RBP.load(Ordering::Relaxed);
+                panic!(
+                    "HARD LOCKUP: CPU {} unresponsive for {} ms (rip={:#x} rsp={:#x} rbp={:#x})",
+                    c, age / 1_000_000, rip, rsp, rbp
+                );
+            }
+            return;
+        }
+    }
+}
+
 /// Program this CPU's local LAPIC TSC-deadline timer only when an earlier expiry
 /// is needed. A later or absent deadline leaves the armed one in place: the
 /// resulting early interrupt is harmless and far cheaper than an MSR write (a VM
@@ -155,6 +270,15 @@ fn reprogram_local() {
     let mut next = pc.slice_end.load(Ordering::Relaxed);
     if pc.cpu_id == 0 {
         next = next.min(GLOBAL_NEXT.load(Ordering::Acquire));
+    }
+    if WATCHDOG_ENABLED.load(Ordering::Relaxed) {
+        let cid = pc.cpu_id as usize;
+        let need_wd = cid == 0
+            || (cid == 1 && crate::arch::smp::online_cpus() > 1)
+            || !crate::task::sched::is_cpu_idle(cid);
+        if need_wd {
+            next = next.min(now().saturating_add(WATCHDOG_TICK_NS));
+        }
     }
     if next < pc.timer_armed.load(Ordering::Relaxed) {
         pc.timer_armed.store(next, Ordering::Relaxed);
@@ -172,6 +296,7 @@ pub fn timer_irq() {
     let now = now();
     let pc = crate::arch::gdt::percpu();
     pc.timer_armed.store(u64::MAX, Ordering::Relaxed);
+    pc.watchdog_ns.store(now, Ordering::Release);
     if pc.cpu_id == 0 {
         crate::vdso::tick(now);
         loop {
@@ -188,6 +313,9 @@ pub fn timer_irq() {
         if t.net <= now { t.net = u64::MAX; crate::inet::wake(); }
         let next_global = t.map.keys().next().map(|k| k.0).unwrap_or(u64::MAX).min(t.net);
         GLOBAL_NEXT.store(next_global, Ordering::Release);
+    }
+    if pc.cpu_id <= 1 {
+        watchdog_check(now, pc.cpu_id as usize);
     }
     if pc.slice_end.load(Ordering::Relaxed) <= now {
         pc.slice_end.store(u64::MAX, Ordering::Relaxed);

@@ -213,7 +213,9 @@ impl RxToken for Rx {
                     crate::prof::add(crate::prof::P::NicRx, b.len() as u64);
                     out = Some((f.take().unwrap())(b));
                 });
-                out.expect("rx token without a frame")
+                // A NIC driver may drop corrupted/fragmented frames inside recv() and find
+                // no valid frame remaining; smoltcp treats an empty slice as a cleanly dropped packet.
+                out.unwrap_or_else(|| (f.take().unwrap())(&[]))
             }
         }
     }
@@ -238,7 +240,10 @@ impl TxToken for Tx {
             let mut s = vec![0u8; len];
             return (f.take().unwrap())(&mut s);
         }
-        out.unwrap()
+        out.unwrap_or_else(|| {
+            let mut s = vec![0u8; len];
+            (f.take().unwrap())(&mut s)
+        })
     }
     fn set_meta(&mut self, meta: smoltcp::phy::PacketMeta) {
         self.gso = meta.segmentation_offload_size.map(|n| n.get());

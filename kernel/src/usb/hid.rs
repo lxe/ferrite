@@ -1,9 +1,18 @@
-//! USB HID Boot Keyboard & Mouse class driver -> Linux `evdev` (`/dev/input/eventN`).
+//! USB HID Keyboard & Mouse class driver -> Linux `evdev` (`/dev/input/eventN`).
+//!
+//! Keyboards use the USB HID Boot Protocol; mice parse the device's actual HID
+//! Report Descriptor (`GET_DESCRIPTOR(REPORT)`) so 16-bit high-DPI mice, vendor
+//! prefix bytes (e.g. Razer Viper Ultimate), Report IDs, and extra side buttons
+//! work natively, falling back to Boot Protocol only if the descriptor is absent.
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
-use crate::input::{self, InputDevice, InputId, BUS_USB, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, EV_KEY, EV_REL, REL_WHEEL, REL_X, REL_Y};
+use crate::input::{
+    self, InputDevice, InputId, BUS_USB, BTN_BACK, BTN_EXTRA, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE,
+    BTN_RIGHT, BTN_SIDE, BTN_TASK, EV_KEY, EV_REL, REL_HWHEEL, REL_WHEEL, REL_X, REL_Y,
+};
 use crate::sync::SpinLock;
 use super::xhci::{Xhci, EP_INTR_IN};
 
@@ -30,9 +39,278 @@ static HID_TO_KEY: [u16; 128] = [
 /// HID modifier byte bit -> Linux `KEY_*` (LCtrl, LShift, LAlt, LMeta, RCtrl, RShift, RAlt, RMeta).
 static MOD_KEYS: [u16; 8] = [29, 42, 56, 125, 97, 54, 100, 126];
 
+#[derive(Clone, Copy, Debug)]
+struct HidField {
+    bit_off: u16,
+    bit_len: u8,
+    signed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MouseLayout {
+    report_id: Option<u8>,
+    buttons: [Option<(u16, u16)>; 8], // (bit_off, evdev BTN_*)
+    n_buttons: u8,
+    x: Option<HidField>,
+    y: Option<HidField>,
+    wheel: Option<HidField>,
+    hwheel: Option<HidField>,
+    min_bytes: usize,
+}
+
+impl MouseLayout {
+    fn boot() -> Self {
+        let mut buttons = [None; 8];
+        buttons[0] = Some((0, BTN_LEFT));
+        buttons[1] = Some((1, BTN_RIGHT));
+        buttons[2] = Some((2, BTN_MIDDLE));
+        Self {
+            report_id: None,
+            buttons,
+            n_buttons: 3,
+            x: Some(HidField { bit_off: 8, bit_len: 8, signed: true }),
+            y: Some(HidField { bit_off: 16, bit_len: 8, signed: true }),
+            wheel: Some(HidField { bit_off: 24, bit_len: 8, signed: true }),
+            hwheel: None,
+            min_bytes: 3,
+        }
+    }
+}
+
+const MOUSE_BTN_CODES: [u16; 8] = [
+    BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA, BTN_FORWARD, BTN_BACK, BTN_TASK,
+];
+
+fn extract_bits(payload: &[u8], f: HidField) -> i32 {
+    let bits = (f.bit_len as usize).clamp(1, 32);
+    let start = f.bit_off as usize;
+    if (start + bits).div_ceil(8) > payload.len() {
+        return 0;
+    }
+    let mut val = 0u32;
+    for i in 0..bits {
+        let b = start + i;
+        if (payload[b >> 3] >> (b & 7)) & 1 != 0 {
+            val |= 1u32 << i;
+        }
+    }
+    if f.signed && bits < 32 && (val & (1u32 << (bits - 1))) != 0 {
+        val |= !((1u32 << bits) - 1);
+    }
+    val as i32
+}
+
+fn extract_bit(payload: &[u8], bit_off: u16) -> u8 {
+    let b = bit_off as usize;
+    let byte = b >> 3;
+    if byte >= payload.len() { return 0 }
+    (payload[byte] >> (b & 7)) & 1
+}
+
+/// Parse a USB HID Report Descriptor and extract a mouse Input report layout
+/// (buttons, relative X/Y/Wheel/HWheel, optional Report ID, arbitrary bit
+/// offsets and 8/12/16-bit widths).
+fn parse_mouse_report_desc(desc: &[u8]) -> Option<MouseLayout> {
+    #[derive(Clone, Copy)]
+    struct Global {
+        usage_page: u32,
+        logical_min: i32,
+        logical_max: i32,
+        report_size: u16,
+        report_count: u16,
+        report_id: u8,
+    }
+    let mut g = Global {
+        usage_page: 0,
+        logical_min: 0,
+        logical_max: 0,
+        report_size: 0,
+        report_count: 0,
+        report_id: 0,
+    };
+    let mut gstack: Vec<Global> = Vec::new();
+    let mut usages: Vec<u32> = Vec::new();
+    let mut usage_min: Option<u32> = None;
+    let mut usage_max: Option<u32> = None;
+    let mut any_report_id = false;
+    let mut coll_depth = 0u32;
+    let mut mouse_coll_depth: Option<u32> = None;
+
+    // Per-report-ID running bit offset and extracted mouse layout
+    let mut reports: Vec<(u8, u16, MouseLayout)> = Vec::new();
+    let get_report = |reports: &mut Vec<(u8, u16, MouseLayout)>, rid: u8| -> usize {
+        if let Some(idx) = reports.iter().position(|r| r.0 == rid) {
+            return idx;
+        }
+        reports.push((rid, 0, MouseLayout {
+            report_id: None,
+            buttons: [None; 8],
+            n_buttons: 0,
+            x: None,
+            y: None,
+            wheel: None,
+            hwheel: None,
+            min_bytes: 0,
+        }));
+        reports.len() - 1
+    };
+
+    let mut pos = 0usize;
+    while pos < desc.len() {
+        let prefix = desc[pos];
+        pos += 1;
+        if prefix == 0xFE {
+            // Long item: skip bDataSize + bLongItemTag + payload
+            if pos >= desc.len() { break }
+            let dsz = desc[pos] as usize;
+            pos = pos.saturating_add(2 + dsz);
+            continue;
+        }
+        let sz = match prefix & 0x03 {
+            0 => 0usize,
+            1 => 1,
+            2 => 2,
+            _ => 4,
+        };
+        if pos + sz > desc.len() { break }
+        let raw_u = match sz {
+            0 => 0u32,
+            1 => desc[pos] as u32,
+            2 => u16::from_le_bytes([desc[pos], desc[pos + 1]]) as u32,
+            _ => u32::from_le_bytes([desc[pos], desc[pos + 1], desc[pos + 2], desc[pos + 3]]),
+        };
+        let raw_i = match sz {
+            0 => 0i32,
+            1 => desc[pos] as i8 as i32,
+            2 => u16::from_le_bytes([desc[pos], desc[pos + 1]]) as i16 as i32,
+            _ => raw_u as i32,
+        };
+        pos += sz;
+
+        let typ = (prefix >> 2) & 0x03;
+        let tag = (prefix >> 4) & 0x0f;
+        match typ {
+            // Main items
+            0 => {
+                match tag {
+                    0x0A => {
+                        // Collection
+                        let first_u = usages.first().copied().unwrap_or(0);
+                        coll_depth += 1;
+                        if raw_u == 0x01 && mouse_coll_depth.is_none()
+                            && (first_u == 0x0001_0002 || first_u == 0x0001_0001)
+                        {
+                            mouse_coll_depth = Some(coll_depth);
+                        }
+                    }
+                    0x0C => {
+                        // End Collection
+                        if mouse_coll_depth == Some(coll_depth) {
+                            mouse_coll_depth = None;
+                        }
+                        coll_depth = coll_depth.saturating_sub(1);
+                    }
+                    0x08 => {
+                        // Input
+                        let ridx = get_report(&mut reports, g.report_id);
+                        let start_bit = reports[ridx].1;
+                        let total_bits = g.report_size.saturating_mul(g.report_count);
+                        let is_const = (raw_u & 0x01) != 0;
+                        let is_var = (raw_u & 0x02) != 0;
+                        let is_rel = (raw_u & 0x04) != 0;
+                        let signed = g.logical_min < 0;
+
+                        if mouse_coll_depth.is_some() && !is_const && is_var && g.report_size > 0 && g.report_size <= 32 {
+                            // Build usage list for each field instance
+                            let layout = &mut reports[ridx].2;
+                            for i in 0..g.report_count {
+                                let usage = if !usages.is_empty() {
+                                    let idx = (i as usize).min(usages.len() - 1);
+                                    usages[idx]
+                                } else if let (Some(umin), Some(umax)) = (usage_min, usage_max) {
+                                    umin.saturating_add(i as u32).min(umax)
+                                } else {
+                                    0
+                                };
+                                let bit_off = start_bit.saturating_add(i.saturating_mul(g.report_size));
+                                let upage = usage >> 16;
+                                let uid = usage & 0xffff;
+                                if upage == 0x0009 && uid >= 1 && uid <= 8 && g.report_size == 1 {
+                                    let bi = (uid - 1) as usize;
+                                    if layout.buttons[bi].is_none() {
+                                        layout.buttons[bi] = Some((bit_off, MOUSE_BTN_CODES[bi]));
+                                        layout.n_buttons = layout.n_buttons.max(uid as u8);
+                                    }
+                                } else if upage == 0x0001 && is_rel {
+                                    let f = HidField { bit_off, bit_len: g.report_size as u8, signed };
+                                    match uid {
+                                        0x0030 if layout.x.is_none() => layout.x = Some(f),
+                                        0x0031 if layout.y.is_none() => layout.y = Some(f),
+                                        0x0038 if layout.wheel.is_none() => layout.wheel = Some(f),
+                                        _ => {}
+                                    }
+                                } else if upage == 0x000C && uid == 0x0238 && is_rel && layout.hwheel.is_none() {
+                                    layout.hwheel = Some(HidField { bit_off, bit_len: g.report_size as u8, signed });
+                                }
+                            }
+                        }
+                        reports[ridx].1 = start_bit.saturating_add(total_bits);
+                    }
+                    _ => {} // Output (0x09), Feature (0x0B)
+                }
+                usages.clear();
+                usage_min = None;
+                usage_max = None;
+            }
+            // Global items
+            1 => match tag {
+                0x00 => g.usage_page = raw_u,
+                0x01 => g.logical_min = raw_i,
+                0x02 => g.logical_max = raw_i,
+                0x07 => g.report_size = raw_u.min(256) as u16,
+                0x08 => {
+                    g.report_id = raw_u as u8;
+                    any_report_id = true;
+                }
+                0x09 => g.report_count = raw_u.min(256) as u16,
+                0x0A => {
+                    if gstack.len() < 8 { gstack.push(g); }
+                }
+                0x0B => {
+                    if let Some(prev) = gstack.pop() { g = prev; }
+                }
+                _ => {}
+            },
+            // Local items
+            2 => {
+                let full_u = if sz == 4 { raw_u } else { (g.usage_page << 16) | (raw_u & 0xffff) };
+                match tag {
+                    0x00 => {
+                        if usages.len() < 32 { usages.push(full_u); }
+                    }
+                    0x01 => usage_min = Some(full_u),
+                    0x02 => usage_max = Some(full_u),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (rid, total_bits, mut layout) in reports {
+        if layout.x.is_some() && layout.y.is_some() {
+            layout.report_id = if any_report_id { Some(rid) } else { None };
+            let payload_bytes = (total_bits as usize).div_ceil(8);
+            layout.min_bytes = payload_bytes + if any_report_id { 1 } else { 0 };
+            return Some(layout);
+        }
+    }
+    None
+}
+
 enum HidKind {
     Keyboard { prev: [u8; 8], caps: bool },
-    Mouse { prev_btns: u8 },
+    Mouse { layout: MouseLayout, prev_btns: u8 },
 }
 
 struct HidInst {
@@ -178,25 +456,43 @@ fn on_hid_report(slot: u8, dci: u8, data: &[u8]) {
                 *prev = cur;
                 if changed { h.dev.sync(); }
             }
-            HidKind::Mouse { prev_btns } => {
-                if data.len() < 3 { return }
-                let btns = data[0];
-                let dx = data[1] as i8 as i32;
-                let dy = data[2] as i8 as i32;
-                let wheel = if data.len() >= 4 { data[3] as i8 as i32 } else { 0 };
+            HidKind::Mouse { layout, prev_btns } => {
+                let payload = if let Some(rid) = layout.report_id {
+                    if data.is_empty() || data[0] != rid { return }
+                    &data[1..]
+                } else {
+                    data
+                };
+                if payload.is_empty() { return }
+                let mut btns = 0u8;
                 let mut changed = false;
-                let bmap = [(0u8, BTN_LEFT), (1u8, BTN_RIGHT), (2u8, BTN_MIDDLE)];
-                for (bit, code) in bmap {
-                    let was = (*prev_btns >> bit) & 1;
-                    let now = (btns >> bit) & 1;
-                    if was != now {
-                        h.dev.push(EV_KEY, code, now as i32);
-                        changed = true;
+                for bi in 0..8usize {
+                    if let Some((bit_off, code)) = layout.buttons[bi] {
+                        let now = extract_bit(payload, bit_off);
+                        if now != 0 { btns |= 1 << bi; }
+                        let was = (*prev_btns >> bi) & 1;
+                        if was != now {
+                            h.dev.push(EV_KEY, code, now as i32);
+                            changed = true;
+                        }
                     }
                 }
-                if dx != 0 { h.dev.push(EV_REL, REL_X, dx); changed = true; }
-                if dy != 0 { h.dev.push(EV_REL, REL_Y, dy); changed = true; }
-                if wheel != 0 { h.dev.push(EV_REL, REL_WHEEL, wheel); changed = true; }
+                if let Some(f) = layout.x {
+                    let dx = extract_bits(payload, f);
+                    if dx != 0 { h.dev.push(EV_REL, REL_X, dx); changed = true; }
+                }
+                if let Some(f) = layout.y {
+                    let dy = extract_bits(payload, f);
+                    if dy != 0 { h.dev.push(EV_REL, REL_Y, dy); changed = true; }
+                }
+                if let Some(f) = layout.wheel {
+                    let w = extract_bits(payload, f);
+                    if w != 0 { h.dev.push(EV_REL, REL_WHEEL, w); changed = true; }
+                }
+                if let Some(f) = layout.hwheel {
+                    let hw = extract_bits(payload, f);
+                    if hw != 0 { h.dev.push(EV_REL, REL_HWHEEL, hw); changed = true; }
+                }
                 *prev_btns = btns;
                 if changed { h.dev.sync(); }
             }
@@ -220,23 +516,72 @@ pub fn attach(
     iface_num: u8,
     subclass: u8,
     protocol: u8,
+    hid_rlen: u16,
     ep_addr: u8,
     max_pkt: u16,
     interval: u8,
 ) {
-    if protocol != 1 && protocol != 2 { return }
+    if protocol != 1 && protocol != 2 && (protocol != 0 || hid_rlen == 0) { return }
     let ep_num = ep_addr & 0x0f;
     let dci = ep_num * 2 + 1; // Interrupt IN
 
-    // If Boot Interface subclass, switch to Boot Protocol (wValue=0) so report layout is guaranteed
-    if subclass == 1 {
-        let setup_proto = [0x21, 0x0B, 0x00, 0x00, iface_num, 0x00, 0x00, 0x00]; // SET_PROTOCOL(0)
+    // For mice (protocol 2, or non-boot HID interface with a mouse Report Descriptor),
+    // fetch and parse the real HID Report Descriptor rather than assuming 4-byte boot layout.
+    let mouse_layout: Option<MouseLayout> = if protocol == 1 {
+        None
+    } else {
+        let req_len = if hid_rlen > 0 { (hid_rlen as usize).min(1024) } else { 256 };
+        let mut rdesc = vec![0u8; req_len];
+        let get_rdesc = [
+            0x81, 0x06, 0x00, 0x22, iface_num, 0x00,
+            req_len as u8, (req_len >> 8) as u8,
+        ];
+        let parsed = xhci
+            .control_xfer(slot, get_rdesc, true, &mut rdesc)
+            .ok()
+            .and_then(|got| parse_mouse_report_desc(&rdesc[..got]));
+        match parsed {
+            Some(layout) => {
+                if subclass == 1 {
+                    // Explicit Report Protocol (wValue=1) matching the parsed descriptor
+                    let setup_proto = [0x21, 0x0B, 0x01, 0x00, iface_num, 0x00, 0x00, 0x00];
+                    let _ = xhci.control_xfer(slot, setup_proto, false, &mut []);
+                }
+                let xf = layout.x.unwrap();
+                let yf = layout.y.unwrap();
+                crate::println!(
+                    "usb-hid: mouse \"{}\" if={} rid={:?} btns={} x=({},{}b) y=({},{}b) wheel={:?}",
+                    name, iface_num, layout.report_id, layout.n_buttons,
+                    xf.bit_off, xf.bit_len, yf.bit_off, yf.bit_len,
+                    layout.wheel.map(|w| (w.bit_off, w.bit_len))
+                );
+                Some(layout)
+            }
+            None if protocol == 2 => {
+                if subclass == 1 {
+                    let setup_proto = [0x21, 0x0B, 0x00, 0x00, iface_num, 0x00, 0x00, 0x00];
+                    let _ = xhci.control_xfer(slot, setup_proto, false, &mut []);
+                }
+                Some(MouseLayout::boot())
+            }
+            None => return,
+        }
+    };
+
+    if protocol == 1 && subclass == 1 {
+        // Keyboards use Boot Protocol (wValue=0) for uniform 8-byte keycode reports
+        let setup_proto = [0x21, 0x0B, 0x00, 0x00, iface_num, 0x00, 0x00, 0x00];
         let _ = xhci.control_xfer(slot, setup_proto, false, &mut []);
     }
     // SET_IDLE(0) so device only sends reports on state change
     let setup_idle = [0x21, 0x0A, 0x00, 0x00, iface_num, 0x00, 0x00, 0x00];
     let _ = xhci.control_xfer(slot, setup_idle, false, &mut []);
 
+    let xfer_len = if let Some(l) = mouse_layout {
+        max_pkt.max(l.min_bytes as u16).min(64).max(8)
+    } else {
+        max_pkt.min(64).max(8)
+    };
     if !xhci.configure_endpoint(slot, dci, EP_INTR_IN, max_pkt.max(8), interval, speed) {
         crate::println!("usb-hid: configure_endpoint failed on slot {} ep {:#x}", slot, ep_addr);
         return;
@@ -252,14 +597,20 @@ pub fn attach(
         }
         HidKind::Keyboard { prev: [0; 8], caps: false }
     } else {
+        let layout = mouse_layout.unwrap();
         idev.ev_bits |= (1u64 << EV_KEY) | (1u64 << EV_REL);
-        idev.set_key_bit(BTN_LEFT);
-        idev.set_key_bit(BTN_RIGHT);
-        idev.set_key_bit(BTN_MIDDLE);
-        idev.rel_bits |= (1u64 << REL_X) | (1u64 << REL_Y) | (1u64 << REL_WHEEL);
-        HidKind::Mouse { prev_btns: 0 }
+        for bi in 0..8usize {
+            if let Some((_, code)) = layout.buttons[bi] {
+                idev.set_key_bit(code);
+            }
+        }
+        if layout.x.is_some() { idev.rel_bits |= 1u64 << REL_X; }
+        if layout.y.is_some() { idev.rel_bits |= 1u64 << REL_Y; }
+        if layout.wheel.is_some() { idev.rel_bits |= 1u64 << REL_WHEEL; }
+        if layout.hwheel.is_some() { idev.rel_bits |= 1u64 << REL_HWHEEL; }
+        HidKind::Mouse { layout, prev_btns: 0 }
     };
     let dev = input::register(idev);
     HIDS.lock().push(HidInst { slot, dci, dev, kind });
-    xhci.start_intr_in(slot, dci, max_pkt.min(64).max(8), on_hid_report);
+    xhci.start_intr_in(slot, dci, xfer_len, on_hid_report);
 }

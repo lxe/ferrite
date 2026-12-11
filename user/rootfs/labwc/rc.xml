@@ -32,14 +32,78 @@
   </theme>
   <keyboard>
     <default/>
+    <!-- Terminal: Super+Enter, Alt+Enter, Ctrl+Alt+T (works in both Mac and Win keyboard modes) -->
     <keybind key="W-Return">
       <action name="Execute" command="foot"/>
     </keybind>
+    <keybind key="A-Return">
+      <action name="Execute" command="foot"/>
+    </keybind>
+    <keybind key="C-A-t">
+      <action name="Execute" command="foot"/>
+    </keybind>
+    <!-- App Launcher -->
     <keybind key="W-d">
       <action name="Execute" command="fuzzel"/>
     </keybind>
+    <keybind key="A-space">
+      <action name="Execute" command="fuzzel"/>
+    </keybind>
+    <!-- Browser (Helium) -->
     <keybind key="W-b">
       <action name="Execute" command="helium-ferrite"/>
+    </keybind>
+    <keybind key="C-A-b">
+      <action name="Execute" command="helium-ferrite"/>
+    </keybind>
+    <!-- Toggle on-screen shortcut bar -->
+    <keybind key="W-slash">
+      <action name="Execute" command="/etc/xdg/labwc/ferrite-bar toggle"/>
+    </keybind>
+    <keybind key="C-A-h">
+      <action name="Execute" command="/etc/xdg/labwc/ferrite-bar toggle"/>
+    </keybind>
+    <!-- Window switching -->
+    <keybind key="A-Tab">
+      <action name="NextWindow"/>
+    </keybind>
+    <keybind key="A-S-Tab">
+      <action name="PreviousWindow"/>
+    </keybind>
+    <keybind key="W-Tab">
+      <action name="NextWindow"/>
+    </keybind>
+    <keybind key="W-S-Tab">
+      <action name="PreviousWindow"/>
+    </keybind>
+    <keybind key="W-j">
+      <action name="NextWindowImmediate"/>
+    </keybind>
+    <keybind key="W-k">
+      <action name="PreviousWindowImmediate"/>
+    </keybind>
+    <!-- Snap / tile windows (ideal for 32:9 ultrawide) -->
+    <keybind key="W-Left">
+      <action name="ToggleSnapToEdge" direction="left"/>
+    </keybind>
+    <keybind key="W-Right">
+      <action name="ToggleSnapToEdge" direction="right"/>
+    </keybind>
+    <keybind key="W-Up">
+      <action name="ToggleMaximize"/>
+    </keybind>
+    <keybind key="W-Down">
+      <action name="UnSnap"/>
+    </keybind>
+    <keybind key="W-S-Left">
+      <action name="MoveToEdge" direction="left"/>
+    </keybind>
+    <keybind key="W-S-Right">
+      <action name="MoveToEdge" direction="right"/>
+    </keybind>
+    <!-- Window lifecycle -->
+    <keybind key="W-q">
+      <action name="Close"/>
     </keybind>
     <keybind key="W-S-q">
       <action name="Close"/>
@@ -58,12 +122,6 @@
     </keybind>
     <keybind key="W-S-c">
       <action name="Reconfigure"/>
-    </keybind>
-    <keybind key="A-Tab">
-      <action name="NextWindow"/>
-    </keybind>
-    <keybind key="A-S-Tab">
-      <action name="PreviousWindow"/>
     </keybind>
   </keyboard>
   <mouse>

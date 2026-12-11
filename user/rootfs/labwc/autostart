@@ -12,4 +12,5 @@ if command -v wlr-randr >/dev/null 2>&1; then
   fi
 fi
 swaybg -c '#11111b' >/dev/null 2>&1 &
+/etc/xdg/labwc/ferrite-bar >/dev/null 2>&1 &
 foot >/dev/null 2>&1 &
