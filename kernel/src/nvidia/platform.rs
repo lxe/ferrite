@@ -7,7 +7,7 @@ use alloc::{
     vec::Vec,
 };
 use core::ffi::c_void;
-use crate::sync::SpinLock;
+use crate::sync::SleepMutex;
 use super::{
     dev::NvDevice,
     layout::*,
@@ -21,11 +21,11 @@ use super::{
 #[unsafe(no_mangle)] pub extern "C" fn os_nv_cap_validate_and_dup_fd(_c: *const c_void, _fd: i32) -> i32 { -1 }
 #[unsafe(no_mangle)] pub extern "C" fn os_nv_cap_close_fd(_fd: i32) {}
 
-struct TempBufFile { data: SpinLock<Vec<u8>> }
+struct TempBufFile { data: SleepMutex<Vec<u8>> }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn os_allocate_temporary_file(pp_file: *mut *mut c_void, size: u64) -> NvStatus {
     if pp_file.is_null() || size > 512 * 1024 * 1024 { return NV_ERR_NOT_SUPPORTED }
-    let f = Box::new(TempBufFile { data: SpinLock::new(vec![0u8; size as usize]) });
+    let f = Box::new(TempBufFile { data: SleepMutex::new(vec![0u8; size as usize]) });
     unsafe { *pp_file = Box::into_raw(f) as *mut c_void };
     NV_OK
 }

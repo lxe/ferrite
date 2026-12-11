@@ -414,8 +414,10 @@ fn pty_ioctl_common(pty: &Arc<Pty>, is_master: bool, cmd: u32, arg: u64) -> KRes
         }
         TIOCNOTTY => { task::current().proc.inner.lock().ctty = None; Ok(0) }
         FIONREAD => {
-            let st = pty.inner.lock();
-            let n = if is_master { st.to_master.len() } else { st.ld.ready.len() } as i32;
+            let n = {
+                let st = pty.inner.lock();
+                (if is_master { st.to_master.len() } else { st.ld.ready.len() }) as i32
+            };
             uaccess::write(arg, &n)?;
             Ok(0)
         }

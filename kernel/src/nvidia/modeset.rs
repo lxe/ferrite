@@ -530,13 +530,24 @@ pub extern "C" fn nvkms_close_gpu(gpu_id: u32, _reset_aware: u8) {
 pub extern "C" fn nvkms_fd_is_nvidia_chardev(fd: i32) -> u8 {
     let Ok(f) = crate::syscall::fs::file(fd) else { return 0 };
     let st = f.inode.stat();
-    (((st.mode & crate::fs::S_IFMT) == S_IFCHR) && ((st.rdev >> 8) == NV_MAJOR)) as u8
+    let is_nv = (((st.mode & crate::fs::S_IFMT) == S_IFCHR) && ((st.rdev >> 8) == NV_MAJOR)) as u8;
+    // Defer Arc<File> drop (Linux delayed_fput) so closing a racing last ref
+    // never re-enters NVKMS_LOCK from inside nvKmsIoctl.
+    if crate::task::kthread::ready() {
+        crate::task::kthread::enqueue(move || drop(f));
+    }
+    is_nv
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn nvkms_get_per_open_data(fd: i32) -> *mut c_void {
     let Ok(f) = crate::syscall::fs::file(fd) else { return core::ptr::null_mut() };
-    let Some(mf) = f.inode.as_any().downcast_ref::<NvModesetFile>() else { return core::ptr::null_mut() };
-    mf.popen.data.load(Ordering::Acquire)
+    let ptr = f.inode.as_any().downcast_ref::<NvModesetFile>()
+        .map(|mf| mf.popen.data.load(Ordering::Acquire))
+        .unwrap_or(core::ptr::null_mut());
+    if crate::task::kthread::ready() {
+        crate::task::kthread::enqueue(move || drop(f));
+    }
+    ptr
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nvkms_event_queue_changed(p_open_kernel: *mut c_void, events_available: u8) {

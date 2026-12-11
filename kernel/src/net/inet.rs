@@ -1142,24 +1142,28 @@ impl Inode for Sock {
     fn ioctl(&self, _f: &File, cmd: u32, arg: u64) -> KResult<i64> {
         match cmd {
             0x541B => { // FIONREAD
-                let st = self.st.lock();
-                let n = if let Some(ref le) = st.loop_end {
-                    le.rx.st.lock().len
-                } else {
-                    match st.h {
-                        Some(h) => self.with_net(|n| if self.ty == SOCK_STREAM { n.set.get::<tcp::Socket>(h).recv_queue() } else { n.set.get_mut::<udp::Socket>(h).peek().map(|p| p.0.len()).unwrap_or(0) })?,
-                        None => 0,
+                let n = {
+                    let st = self.st.lock();
+                    if let Some(ref le) = st.loop_end {
+                        le.rx.st.lock().len
+                    } else {
+                        match st.h {
+                            Some(h) => self.with_net(|n| if self.ty == SOCK_STREAM { n.set.get::<tcp::Socket>(h).recv_queue() } else { n.set.get_mut::<udp::Socket>(h).peek().map(|p| p.0.len()).unwrap_or(0) })?,
+                            None => 0,
+                        }
                     }
                 };
                 uaccess::write(arg, &(n as i32))?;
                 Ok(0)
             }
             0x5411 => { // SIOCOUTQ
-                let st = self.st.lock();
-                let n = if let Some(ref le) = st.loop_end {
-                    le.tx.st.lock().len
-                } else {
-                    match (st.h, self.ty) { (Some(h), SOCK_STREAM) => self.with_net(|n| n.set.get::<tcp::Socket>(h).send_queue())?, _ => 0 }
+                let n = {
+                    let st = self.st.lock();
+                    if let Some(ref le) = st.loop_end {
+                        le.tx.st.lock().len
+                    } else {
+                        match (st.h, self.ty) { (Some(h), SOCK_STREAM) => self.with_net(|n| n.set.get::<tcp::Socket>(h).send_queue())?, _ => 0 }
+                    }
                 };
                 uaccess::write(arg, &(n as i32))?;
                 Ok(0)

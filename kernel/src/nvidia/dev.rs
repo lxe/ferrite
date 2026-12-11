@@ -638,7 +638,15 @@ pub unsafe extern "C" fn nv_get_file_private(fd: i32, os_private: *mut *mut c_vo
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_put_file_private(os_private: *mut c_void) {
-    if !os_private.is_null() { drop(unsafe { Box::from_raw(os_private as *mut Arc<File>) }) }
+    if os_private.is_null() { return }
+    let f = unsafe { Box::from_raw(os_private as *mut Arc<File>) };
+    // Defer Arc<File> drop (Linux delayed_fput) so a racing close never invokes
+    // NvFile::drop -> rm_cleanup_file_private re-entrantly under RM locks.
+    if crate::task::kthread::ready() {
+        crate::task::kthread::enqueue(move || drop(f));
+    } else {
+        drop(f);
+    }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_get_state_ptr_from_nvfp(nvfp: *mut c_void) -> *mut c_void {

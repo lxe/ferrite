@@ -150,9 +150,20 @@ pub fn set_net_deadline(ns: u64) {
 #[inline]
 pub fn set_slice_end(ns: u64) {
     let pc = crate::arch::gdt::percpu();
-    if ns == u64::MAX && pc.slice_end.load(Ordering::Relaxed) == u64::MAX { return }
+    let armed = pc.timer_armed.load(Ordering::Relaxed);
+    if ns == u64::MAX && pc.slice_end.load(Ordering::Relaxed) == u64::MAX {
+        // When exiting idle to run a sole task (`slice_end == u64::MAX`), ensure
+        // the 2s per-CPU watchdog heartbeat timer is armed if currently disarmed.
+        if armed == u64::MAX
+            && WATCHDOG_ENABLED.load(Ordering::Relaxed)
+            && !crate::task::sched::is_cpu_idle(pc.cpu_id as usize)
+        {
+            reprogram_local();
+        }
+        return;
+    }
     pc.slice_end.store(ns, Ordering::Relaxed);
-    if ns < pc.timer_armed.load(Ordering::Relaxed) {
+    if ns < armed || (armed == u64::MAX && WATCHDOG_ENABLED.load(Ordering::Relaxed)) {
         reprogram_local();
     }
 }

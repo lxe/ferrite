@@ -384,8 +384,10 @@ impl Inode for Socket {
     fn ioctl(&self, _f: &File, cmd: u32, arg: u64) -> KResult<i64> {
         match cmd {
             0x541B => { // FIONREAD
-                let i = self.inner.lock();
-                let n = if self.ty == SOCK_STREAM { i.rx_bytes } else { i.rx.front().map(|m| m.data.len()).unwrap_or(0) };
+                let n = {
+                    let i = self.inner.lock();
+                    if self.ty == SOCK_STREAM { i.rx_bytes } else { i.rx.front().map(|m| m.data.len()).unwrap_or(0) }
+                };
                 uaccess::write(arg, &(n as i32))?;
                 Ok(0)
             }

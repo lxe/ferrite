@@ -267,11 +267,18 @@ impl XhciInner {
         let mut port_events = Vec::new();
         let mut processed = false;
         loop {
-            let trb = unsafe { core::ptr::read_volatile(self.ev_va.add(self.ev_deq)) };
-            if (trb.control & 1) != self.ev_cycle {
+            // xHCI §4.9.4: hardware writes param & status before toggling the
+            // cycle bit in `control`. Read `control` first, acquire-fence, then
+            // read `param` & `status` so we never observe a torn 16-byte TRB.
+            let p = unsafe { self.ev_va.add(self.ev_deq) };
+            let control = unsafe { core::ptr::read_volatile(&(*p).control) };
+            if (control & 1) != self.ev_cycle {
                 break;
             }
             fence(Ordering::Acquire);
+            let param = unsafe { core::ptr::read_volatile(&(*p).param) };
+            let status = unsafe { core::ptr::read_volatile(&(*p).status) };
+            let trb = Trb { param, status, control };
             processed = true;
             let trb_type = (trb.control >> 10) & 0x3f;
             let cc = ((trb.status >> 24) & 0xff) as u8;
@@ -371,6 +378,7 @@ impl Xhci {
 
     fn wait_cmd(&self, timeout_ms: u64) -> Option<(u8, u8)> {
         let deadline = time::now() + timeout_ms * 1_000_000;
+        let can_sleep = cpu::irqs_enabled() && self.use_irqs.load(Ordering::Acquire);
         loop {
             let cbs = {
                 let mut g = self.inner.lock();
@@ -386,7 +394,14 @@ impl Xhci {
             };
             self.dispatch_cbs(cbs);
             if time::now() >= deadline { return None }
-            core::hint::spin_loop();
+            if can_sleep {
+                let _ = crate::task::wait::wait_uninterruptible_until(&[&self.wq], deadline, || {
+                    let g = self.inner.lock();
+                    if g.cmd_res.done { Some(()) } else { None }
+                });
+            } else {
+                core::hint::spin_loop();
+            }
         }
     }
 
@@ -415,7 +430,7 @@ impl Xhci {
                 return None;
             }
             if can_sleep {
-                let _ = crate::task::wait::wait_until(&[&self.wq], Some(deadline), || {
+                let _ = crate::task::wait::wait_uninterruptible_until(&[&self.wq], deadline, || {
                     let g = self.inner.lock();
                     if g.sync_res.done { Some(()) } else { None }
                 });

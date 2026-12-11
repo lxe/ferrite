@@ -258,13 +258,12 @@ impl NvDrmFile {
                 let ctx_keep = ctx.clone();
                 let idx = ctx.semsurf_index;
                 fence.add_callback(move || {
-                    let c = ctx_keep.clone();
                     modeset::nvkms_enqueue(move || {
                         if let Some(d) = NV_DRM_DEV.try_get() {
-                            if !c.semsurf.is_null() {
+                            if !ctx_keep.semsurf.is_null() {
                                 let reg: FnRegSemCb = d.kapi.fn_ptr(NVKMS_KAPI_FN_REG_SEM_CB);
                                 let mut h: *mut c_void = core::ptr::null_mut();
-                                let _ = reg(d.p_dev, c.semsurf, None, core::ptr::null_mut(), idx, pre, post, &mut h);
+                                let _ = reg(d.p_dev, ctx_keep.semsurf, None, core::ptr::null_mut(), idx, pre, post, &mut h);
                             }
                         }
                     });
@@ -275,7 +274,8 @@ impl NvDrmFile {
                 let ctx = self.gem(SEMSURF_ATTACH_CTX_HANDLE.get(b))?;
                 let wait_val = SEMSURF_ATTACH_WAIT_VALUE.get(b);
                 let fence = self.create_semsurf_fence(&ctx, wait_val)?;
-                *target.resv_fence.lock() = Some(fence);
+                let old = target.resv_fence.lock().replace(fence);
+                drop(old);
             }
             DRM_NVIDIA_GET_DRM_FILE_UNIQUE_ID => {
                 FILE_UNIQUE_ID.set(b, self.unique_id);

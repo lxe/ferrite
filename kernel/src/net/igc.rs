@@ -371,8 +371,9 @@ pub struct Igc {
     armed: AtomicBool,
     dead: AtomicBool,
     pub link_up: AtomicBool,
-    /// Set by the link interrupt; the poller does the (slow, PHY) work.
+    /// Set by the link interrupt; drained asynchronously on `kworker` (never under `NET` `SpinLock`).
     link_event: AtomicBool,
+    link_busy: AtomicBool,
     /// Self-test: transmit although the link is down (loopback).
     force: AtomicBool,
     /// Self-test: send frames as they are, without offload.
@@ -413,6 +414,7 @@ impl TxQ {
     fn reclaim(&mut self) {
         while let Some(p) = self.pkts[self.clean] {
             if !self.done(p.last as usize) { break }
+            fence(Ordering::Acquire);
             self.pkts[self.clean] = None;
             if p.big { self.big_free.push(p.slot) } else { self.small_free.push(p.slot) }
             self.free += p.ndesc as usize;
@@ -474,7 +476,7 @@ impl Igc {
         r.w(RDT, (RXN - 1) as u32); // one descriptor always held back
         r.w(eitr(VEC_QUEUE), 1 << 31 | itr_us << 2);
         Some(Igc { r, mac, rx: SpinLock::new(rx), tx: SpinLock::new(tx), armed: AtomicBool::new(false), dead: AtomicBool::new(false),
-            link_up: AtomicBool::new(false), link_event: AtomicBool::new(false), force: AtomicBool::new(false), raw: AtomicBool::new(false),
+            link_up: AtomicBool::new(false), link_event: AtomicBool::new(false), link_busy: AtomicBool::new(false), force: AtomicBool::new(false), raw: AtomicBool::new(false),
             irqs: AtomicU64::new(0), last_status: AtomicU32::new(0) })
     }
 
@@ -531,7 +533,27 @@ impl Igc {
         q.unflushed = 0;
     }
     fn has_rx_raw(&self) -> bool { let q = self.rx.lock(); q.staterr(q.next) & RX_DD != 0 }
-    fn link_poll(&self) { if self.link_event.swap(false, Ordering::Relaxed) { self.link_change() } }
+    /// Schedule slow MDIO/PHY link-change handling on `kworker` (IRQs enabled,
+    /// never under the `NET` `SpinLock`).
+    fn schedule_link_poll(&self) {
+        self.link_event.store(true, Ordering::Release);
+        if !crate::task::kthread::ready() { return }
+        if !self.link_busy.swap(true, Ordering::AcqRel) {
+            crate::task::kthread::enqueue(|| {
+                if let Some(d) = DEV.try_get() {
+                    loop {
+                        while d.link_event.swap(false, Ordering::AcqRel) {
+                            d.link_change();
+                        }
+                        d.link_busy.store(false, Ordering::Release);
+                        if !d.link_event.load(Ordering::Acquire) || d.link_busy.swap(true, Ordering::AcqRel) {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    }
     /// Frames go to the wire (or loopback); otherwise they are discarded.
     fn tx_on(&self) -> bool { self.link_up.load(Ordering::Relaxed) || self.force.load(Ordering::Relaxed) }
 }
@@ -548,7 +570,7 @@ fn irq_other() {
     if let Some(d) = DEV.try_get() {
         let icr = d.r.r(ICR); // NSICR: reading clears it
         if d.check_dead(icr) { return }
-        if icr & (1 << 2) != 0 { d.link_event.store(true, Ordering::Relaxed); crate::inet::wake(); }
+        if icr & (1 << 2) != 0 { d.schedule_link_poll(); }
         if icr & (1 << 30) != 0 { crate::println!("igc: device reset requested (DRSTA); not handled") }
         d.r.w(EIMS, 1 << VEC_OTHER);
     }
@@ -703,7 +725,7 @@ impl Nic for Igc {
 
     fn has_rx(&self) -> bool {
         if self.dead.load(Ordering::Relaxed) { return false }
-        self.link_poll();
+        if self.link_event.load(Ordering::Acquire) { self.schedule_link_poll(); }
         let q = self.rx.lock();
         if q.staterr(q.next) & RX_DD != 0 { return true }
         // idle: unmask the queue vector (a completion since then raises it at once)
@@ -784,7 +806,9 @@ pub fn probe(cmdline: &str) {
     // the self-test forces link state, so it runs before link-change interrupts are on
     if cmdline.split(' ').any(|a| a == "igc.selftest") { selftest::run(d) }
     d.link_interrupts();
-    d.link_event.store(true, Ordering::Relaxed);
+    // Run initial link-state probe synchronously during boot (IRQs not holding NET)
+    // and arm async kworker dispatch for subsequent link-change interrupts.
+    d.link_change();
     crate::nic::register(&**d);
 }
 
@@ -892,6 +916,7 @@ mod selftest {
 
     /// Wait for the queue interrupt with interrupts on; `sti; hlt` is atomic.
     fn wait_irq(d: &Igc) {
+        let saved = crate::arch::cpu::irq_save();
         let seen = d.irqs.load(Ordering::Relaxed);
         let deadline = crate::time::now() + 5_000_000;
         let k = crate::time::add_timer(deadline, alloc::boxed::Box::new(|| {})); // bounds the wait
@@ -899,6 +924,7 @@ mod selftest {
             unsafe { core::arch::asm!("sti; hlt; cli", options(nomem, nostack)) }
         }
         crate::time::cancel_timer(k);
+        crate::arch::cpu::irq_restore(saved);
     }
 
     pub fn run(d: &Igc) {

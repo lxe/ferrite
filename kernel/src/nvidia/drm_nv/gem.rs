@@ -138,26 +138,36 @@ impl NvGem {
 
 impl Drop for NvGem {
     fn drop(&mut self) {
-        let Some(dev) = NV_DRM_DEV.try_get() else { return };
+        if NV_DRM_DEV.try_get().is_none() { return }
         if self.kind == GemKind::SemSurfFenceCtx && !self.semsurf.is_null() {
-            // Unregister any pending RM semaphore callbacks BEFORE freeing the
-            // semaphore surface, and force-signal pending fences so waiters never hang.
-            let pending = core::mem::take(&mut *self.semsurf_cbs.lock());
-            let unreg: FnUnregSemCb = dev.kapi.fn_ptr(NVKMS_KAPI_FN_UNREG_SEM_CB);
-            for (wait_val, cb_handle, tok) in &pending {
-                if !tok.fired.load(Ordering::Acquire) && !cb_handle.is_null() {
-                    if unreg(dev.p_dev, self.semsurf, self.semsurf_index, *wait_val, *cb_handle) != 0 {
-                        // Callback canceled before firing: reclaim the raw Arc ref we gave RM.
-                        tok.fired.store(true, Ordering::Release);
-                        drop(unsafe { Arc::from_raw(Arc::as_ptr(tok)) });
+            // Defer NVKMS KAPI teardown onto nvkms_kthread so NvGem::drop never
+            // sleeps or re-enters NVKMS_LOCK from an arbitrary Drop/lock context.
+            let pending: Vec<(u64, usize, Arc<SemCbToken>)> = core::mem::take(&mut *self.semsurf_cbs.lock())
+                .into_iter()
+                .map(|(w, h, t)| (w, h as usize, t))
+                .collect();
+            let semsurf_addr = self.semsurf as usize;
+            let semsurf_index = self.semsurf_index;
+            self.semsurf = core::ptr::null_mut();
+            super::super::modeset::nvkms_enqueue(move || {
+                let Some(dev) = NV_DRM_DEV.try_get() else { return };
+                let semsurf = semsurf_addr as *mut c_void;
+                let unreg: FnUnregSemCb = dev.kapi.fn_ptr(NVKMS_KAPI_FN_UNREG_SEM_CB);
+                for (wait_val, cb_addr, tok) in &pending {
+                    let cb_handle = *cb_addr as *mut c_void;
+                    if !tok.fired.load(Ordering::Acquire) && !cb_handle.is_null() {
+                        if unreg(dev.p_dev, semsurf, semsurf_index, *wait_val, cb_handle) != 0 {
+                            tok.fired.store(true, Ordering::Release);
+                            drop(unsafe { Arc::from_raw(Arc::as_ptr(tok)) });
+                        }
                     }
                 }
-            }
-            let free_ss: FnFreeSemSurf = dev.kapi.fn_ptr(NVKMS_KAPI_FN_FREE_SEMSURF);
-            free_ss(dev.p_dev, self.semsurf);
-            for (_, _, tok) in pending {
-                tok.fence.signal();
-            }
+                let free_ss: FnFreeSemSurf = dev.kapi.fn_ptr(NVKMS_KAPI_FN_FREE_SEMSURF);
+                free_ss(dev.p_dev, semsurf);
+                for (_, _, tok) in pending {
+                    tok.fence.signal();
+                }
+            });
             return;
         }
         if self.owns_user_pins {
@@ -167,14 +177,20 @@ impl Drop for NvGem {
         }
         if !self.kapi_mem.is_null() {
             let pa = self.vidmem_pa.swap(0, Ordering::AcqRel);
-            if pa != 0 {
-                let unmap: FnUnmapMem = dev.kapi.fn_ptr(NVKMS_KAPI_FN_UNMAP_MEM);
-                let gc6_dec: FnGc6 = dev.kapi.fn_ptr(NVKMS_KAPI_FN_GC6_DEC);
-                unmap(dev.p_dev, self.kapi_mem, NVKMS_KAPI_MAPPING_TYPE_USER, pa as *const c_void);
-                let _ = gc6_dec(dev.p_dev);
-            }
-            let free_mem: FnFreeMem = dev.kapi.fn_ptr(NVKMS_KAPI_FN_FREE_MEM);
-            free_mem(dev.p_dev, self.kapi_mem);
+            let kapi_mem_addr = self.kapi_mem as usize;
+            self.kapi_mem = core::ptr::null_mut();
+            super::super::modeset::nvkms_enqueue(move || {
+                let Some(dev) = NV_DRM_DEV.try_get() else { return };
+                let kapi_mem = kapi_mem_addr as *mut c_void;
+                if pa != 0 {
+                    let unmap: FnUnmapMem = dev.kapi.fn_ptr(NVKMS_KAPI_FN_UNMAP_MEM);
+                    let gc6_dec: FnGc6 = dev.kapi.fn_ptr(NVKMS_KAPI_FN_GC6_DEC);
+                    unmap(dev.p_dev, kapi_mem, NVKMS_KAPI_MAPPING_TYPE_USER, pa as *const c_void);
+                    let _ = gc6_dec(dev.p_dev);
+                }
+                let free_mem: FnFreeMem = dev.kapi.fn_ptr(NVKMS_KAPI_FN_FREE_MEM);
+                free_mem(dev.p_dev, kapi_mem);
+            });
         }
     }
 }
@@ -201,6 +217,9 @@ impl DmaBufOps for NvGem {
     }
     fn page_cache(&self, _idx: u64) -> u64 { PWT }
     fn get_fence(&self) -> Option<Arc<DrmFence>> { self.resv_fence.lock().clone() }
-    fn set_fence(&self, fence: Arc<DrmFence>) { *self.resv_fence.lock() = Some(fence); }
+    fn set_fence(&self, fence: Arc<DrmFence>) {
+        let old = self.resv_fence.lock().replace(fence);
+        drop(old);
+    }
     fn as_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> { self }
 }

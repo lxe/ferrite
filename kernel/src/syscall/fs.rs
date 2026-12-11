@@ -289,11 +289,23 @@ pub fn sys_close(fd: i32) -> R {
 pub fn sys_close_range(first: u32, last: u32, flags: u32) -> R {
     if first > last || flags & !6 != 0 { return Err(EINVAL) }
     let ft = current().files();
-    let mut t = ft.lock();
-    let end = (last as usize).min(t.fds.len().saturating_sub(1));
-    for fd in first as usize..=end {
-        if fd >= t.fds.len() { break }
-        if flags & 4 != 0 { if let Some(e) = t.fds[fd].as_mut() { e.cloexec = true; } } else { t.fds[fd] = None; }
+    let mut closed = Vec::new();
+    {
+        let mut t = ft.lock();
+        let end = (last as usize).min(t.fds.len().saturating_sub(1));
+        for fd in first as usize..=end {
+            if fd >= t.fds.len() { break }
+            if flags & 4 != 0 {
+                if let Some(e) = t.fds[fd].as_mut() { e.cloexec = true; }
+            } else if let Some(e) = t.fds[fd].take() {
+                closed.push(e);
+            }
+        }
+    }
+    let pid = current().pid();
+    for e in closed {
+        fs::locks::release_posix_on_close(pid, e.file.inode_key());
+        drop(e);
     }
     Ok(0)
 }

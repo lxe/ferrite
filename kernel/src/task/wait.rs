@@ -181,6 +181,34 @@ pub fn wait_uninterruptible<R>(wqs: &[&WaitQueue], mut cond: impl FnMut() -> Opt
     r
 }
 
+/// Sleep on `wqs` until `cond` yields a value or `deadline` expires, ignoring
+/// pending signals so hardware I/O waits (e.g. xHCI transfers/commands) never
+/// degenerate into 100%-CPU spin loops when a signal arrives.
+pub fn wait_uninterruptible_until<R>(wqs: &[&WaitQueue], deadline: u64, mut cond: impl FnMut() -> Option<R>) -> Option<R> {
+    crate::sync::might_sleep("wait_uninterruptible_until");
+    if let Some(r) = cond() { return Some(r) }
+    if crate::time::now() >= deadline { return None }
+    let cur = current_arc();
+    let flag = Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let flag_cb = flag.clone();
+    let t = cur.clone();
+    let key = crate::time::add_timer(deadline, alloc::boxed::Box::new(move || {
+        flag_cb.store(true, core::sync::atomic::Ordering::Release);
+        sched::wake(&t);
+    }));
+    let r = loop {
+        cur.set_state(State::Sleeping);
+        for w in wqs { w.add(&cur); }
+        if let Some(r) = cond() { break Some(r) }
+        if flag.load(core::sync::atomic::Ordering::Acquire) { break None }
+        sched::schedule();
+    };
+    cur.finish_wait();
+    for w in wqs { w.remove(&cur); }
+    crate::time::cancel_timer(key);
+    r
+}
+
 pub fn sleep_until(deadline: u64) -> KResult<()> {
     static NOBODY: WaitQueue = WaitQueue::new();
     match wait_until(&[&NOBODY], Some(deadline), || if crate::time::now() >= deadline { Some(()) } else { None }) {

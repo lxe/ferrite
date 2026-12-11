@@ -481,13 +481,14 @@ impl Mm {
         if len == 0 { return Err(EINVAL) }
         let len = (len + 4095) & !4095;
         let mut dirty = Vec::new();
+        let mut removed_vmas = Vec::new();
         let start = {
             let mut inner = self.inner.write();
             let start = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
                 if addr & 4095 != 0 || addr + len > USER_END { return Err(EINVAL) }
                 if flags & MAP_FIXED_NOREPLACE != 0 && !is_free(&inner.vmas, addr, addr + len) { return Err(EEXIST) }
                 dirty = Self::collect_dirty_in_range(self.pml4, &inner, addr, addr + len);
-                self.unmap_locked(&mut inner, addr, len);
+                self.unmap_locked(&mut inner, addr, len, &mut removed_vmas);
                 addr
             } else if flags & MAP_32BIT != 0 {
                 Self::get_unmapped_32bit(&inner, len, addr & !4095)?
@@ -500,6 +501,9 @@ impl Mm {
             inner.vmas.insert(start, vma);
             start
         };
+        // Drop unmapped VMAs (and any last Arc<dyn Inode> / DmaBuf / NvGem refs)
+        // strictly OUTSIDE `self.inner.write()` so Drop never sleeps under Mm lock.
+        drop(removed_vmas);
         if flags & MAP_POPULATE != 0 {
             for a in (start..start + len).step_by(PAGE_SIZE) { let _ = self.fault(a, false, false); }
         }
@@ -511,12 +515,14 @@ impl Mm {
         if addr & 4095 != 0 || len == 0 || addr >= USER_END { return Err(EINVAL) }
         let len = len.checked_add(4095).ok_or(EINVAL)? & !4095;
         if len > USER_END - addr { return Err(EINVAL) }
+        let mut removed_vmas = Vec::new();
         let dirty = {
             let mut inner = self.inner.write();
             let d = Self::collect_dirty_in_range(self.pml4, &inner, addr, addr + len);
-            self.unmap_locked(&mut inner, addr, len);
+            self.unmap_locked(&mut inner, addr, len, &mut removed_vmas);
             d
         };
+        drop(removed_vmas);
         if !dirty.is_empty() { let _ = Self::flush_dirty(dirty); }
         Ok(())
     }
@@ -535,15 +541,17 @@ impl Mm {
         inner.vmas.insert(a, right);
     }
 
-    fn unmap_locked(&self, inner: &mut MmInner, start: u64, len: u64) {
+    fn unmap_locked(&self, inner: &mut MmInner, start: u64, len: u64, removed: &mut Vec<Vma>) {
         let end = start + len;
         if end <= inner.mmap_base && end > inner.free_hint {
             inner.free_hint = end;
         }
-        // Fast path: exact single-VMA unmap (common case for munmap) — zero split, zero heap alloc.
+        // Fast path: exact single-VMA unmap (common case for munmap) — zero split.
         if let Some(v) = inner.vmas.get(&start) {
             if v.end == end {
-                inner.vmas.remove(&start);
+                if let Some(old) = inner.vmas.remove(&start) {
+                    if old.file.is_some() { removed.push(old); }
+                }
                 self.zap_range(start, end);
                 return;
             }
@@ -551,7 +559,9 @@ impl Mm {
         Self::split_at(inner, start);
         Self::split_at(inner, end);
         while let Some((&k, _)) = inner.vmas.range(start..end).next() {
-            inner.vmas.remove(&k);
+            if let Some(old) = inner.vmas.remove(&k) {
+                if old.file.is_some() { removed.push(old); }
+            }
         }
         self.zap_range(start, end);
     }
@@ -624,7 +634,12 @@ impl Mm {
                 inner.vmas.insert(old_end, Vma { start: old_end, end: new_end, prot: PROT_READ | PROT_WRITE, flags: MAP_PRIVATE, file: None, pgoff: 0, name: VmaName::Heap });
             }
         } else if new_end < old_end {
-            self.unmap_locked(&mut inner, new_end, old_end - new_end);
+            let mut removed_vmas = Vec::new();
+            self.unmap_locked(&mut inner, new_end, old_end - new_end, &mut removed_vmas);
+            inner.brk = new;
+            drop(inner);
+            drop(removed_vmas);
+            return new;
         }
         inner.brk = new;
         new

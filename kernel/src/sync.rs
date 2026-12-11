@@ -46,6 +46,14 @@ fn irq_lock_panic() -> ! {
     panic!("RawSpinLock acquired in IRQ context on CPU {}", crate::arch::gdt::cpu_id_safe());
 }
 
+#[cfg(debug_assertions)]
+#[inline(always)]
+fn check_not_in_irq() {
+    if crate::arch::gdt::in_irq() && !crate::arch::smp::is_panicking() {
+        irq_lock_panic();
+    }
+}
+
 #[cfg(feature = "lockdep")]
 static IN_EARLY_INIT: AtomicBool = AtomicBool::new(false);
 
@@ -419,7 +427,7 @@ impl<T: ?Sized> RawSpinLock<T> {
     #[inline]
     pub fn lock(&self) -> RawSpinGuard<'_, T> {
         #[cfg(debug_assertions)]
-        if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        check_not_in_irq();
         #[cfg(feature = "lockdep")]
         lockdep::lock_enter(core::any::type_name::<T>(), self as *const Self as *const () as usize, false);
         if self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
@@ -489,7 +497,7 @@ impl<T: ?Sized> RawRwLock<T> {
     #[inline]
     pub fn read(&self) -> RawRwReadGuard<'_, T> {
         #[cfg(debug_assertions)]
-        if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        check_not_in_irq();
         #[cfg(feature = "lockdep")]
         lockdep::lock_enter(core::any::type_name::<T>(), self as *const Self as *const () as usize, true);
         let s = self.state.load(Ordering::Relaxed);
@@ -511,7 +519,7 @@ impl<T: ?Sized> RawRwLock<T> {
     #[inline]
     pub fn write(&self) -> RawRwWriteGuard<'_, T> {
         #[cfg(debug_assertions)]
-        if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        check_not_in_irq();
         #[cfg(feature = "lockdep")]
         lockdep::lock_enter(core::any::type_name::<T>(), self as *const Self as *const () as usize, false);
         if self.state.compare_exchange_weak(0, -1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
@@ -576,7 +584,7 @@ impl BrLock {
     #[inline]
     pub fn read(&self) -> BrReadGuard<'_> {
         #[cfg(debug_assertions)]
-        if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        check_not_in_irq();
         let slot = (crate::arch::gdt::cpu_id_safe() as usize) & (BRLOCK_SLOTS - 1);
         let mut spins = 0u32;
         let mut start_tsc = 0u64;
@@ -598,7 +606,7 @@ impl BrLock {
     #[inline]
     pub fn write(&self) -> BrWriteGuard<'_> {
         #[cfg(debug_assertions)]
-        if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        check_not_in_irq();
         let mut spins = 0u32;
         let mut start_tsc = 0u64;
         let addr = self as *const Self as usize;
@@ -682,7 +690,7 @@ impl<T> LazyBrRwLock<T> {
     #[inline]
     pub fn read(&self) -> LazyBrReadGuard<'_, T> {
         #[cfg(debug_assertions)]
-        if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        check_not_in_irq();
         let sp = self.slots.load(Ordering::Acquire);
         let counter: *const AtomicU32 = if !sp.is_null() {
             let slot = (crate::arch::gdt::cpu_id_safe() as usize) & (LAZY_BR_SLOTS - 1);
@@ -710,7 +718,7 @@ impl<T> LazyBrRwLock<T> {
     #[inline]
     pub fn lock(&self) -> LazyBrWriteGuard<'_, T> {
         #[cfg(debug_assertions)]
-        if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        check_not_in_irq();
         let mut spins = 0u32;
         let mut start_tsc = 0u64;
         let addr = self as *const Self as usize;

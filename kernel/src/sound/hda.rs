@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{fence, AtomicUsize, Ordering};
 use crate::errno::*;
 use crate::mm::{frame, p2v};
-use crate::sync::{Once, SpinLock};
+use crate::sync::{Once, SleepMutex, SpinLock};
 use super::params::{self, Constraints, Hw};
 use super::pcm::{Backend, Meta, Ring, Setup, Substream, Trigger};
 use super::{Card, Pcm, PLAYBACK};
@@ -356,7 +356,7 @@ struct HdaStream {
     sd_base: u64,
     cad: u8,
     dac_nids: Vec<u16>,
-    corb: Arc<SpinLock<CorbRirb>>,
+    corb: Arc<SleepMutex<CorbRirb>>,
     bdl_pa: u64,
     bdl_va: *mut BdlEntry,
     hw: Hw,
@@ -458,6 +458,7 @@ impl Backend for HdaStream {
     fn trigger(&self, t: Trigger) -> KResult<()> {
         match t {
             Trigger::Start | Trigger::PauseRelease => {
+                fence(Ordering::Release);
                 let ctl = (STREAM_TAG << 20) | SD_CTL_RUN | SD_CTL_IOCE | SD_CTL_FEIE | SD_CTL_DEIE;
                 w32(self.sd_base, SD_CTL, ctl);
             }
@@ -648,7 +649,7 @@ fn probe_one(pci: &crate::pci::Dev) {
         sd_base,
         cad,
         dac_nids: dac_nids.clone(),
-        corb: Arc::new(SpinLock::new(cr)),
+        corb: Arc::new(SleepMutex::new(cr)),
         bdl_pa,
         bdl_va: p2v(bdl_pa) as *mut BdlEntry,
         hw,
