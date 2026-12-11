@@ -427,13 +427,13 @@ impl FbCon {
         } else {
             for gy in 0..16 {
                 let bits = glyph[gy];
-                for sy in 0..2 {
-                    let dst = unsafe { base.add((y0 + gy * 2 + sy) * self.stride_px + x0) };
+                for sy in 0..s {
+                    let dst = unsafe { base.add((y0 + gy * s + sy) * self.stride_px + x0) };
                     for gx in 0..8 {
                         let px = if (bits & (0x80 >> gx)) != 0 { fg } else { bg };
-                        unsafe {
-                            dst.add(gx * 2).write(px);
-                            dst.add(gx * 2 + 1).write(px);
+                        let x = gx * s;
+                        for sx in 0..s {
+                            unsafe { dst.add(x + sx).write(px) };
                         }
                     }
                 }

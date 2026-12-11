@@ -454,22 +454,16 @@ pub fn interface_snapshot() -> (Option<[u8; 6]>, Option<([u8; 4], u8)>, Option<[
     (mac, ipv4, gw)
 }
 
-/// Called by NIC drivers (e.g. Intel `igc`) when link transitions UP: if DHCP
-/// is active and still unconfigured, reset the DHCP backoff timer and kick
-/// `DISCOVER` immediately.
+static LINK_UP_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Called by NIC drivers (e.g. Intel `igc`) when link transitions UP: schedule
+/// an immediate DHCP backoff reset inside `poll_locked()`.
+///
+/// Must NEVER acquire `NET.lock()` directly because `igc::has_rx()` invokes
+/// `link_change() -> on_link_up()` while `poll_locked()` already holds `NET`.
 pub fn on_link_up() {
-    let mut kicked = false;
-    if let Some(n) = NET.lock().as_mut() {
-        if let Some(dh) = n.dhcp {
-            if !n.dhcp_configured {
-                n.set.get_mut::<dhcpv4::Socket>(dh).reset();
-                kicked = true;
-            }
-        }
-    }
-    if kicked {
-        wake();
-    }
+    LINK_UP_PENDING.store(true, Ordering::Release);
+    wake();
 }
 
 fn now() -> Instant { Instant::from_micros((crate::time::now() / 1000) as i64) }
@@ -487,6 +481,7 @@ pub fn softirq() {
 }
 pub fn pending() -> bool {
     PENDING.load(Ordering::Relaxed)
+        || LINK_UP_PENDING.load(Ordering::Relaxed)
         || (RESOLV_DIRTY.load(Ordering::Relaxed) && crate::task::kthread::ready())
 }
 
@@ -505,6 +500,17 @@ fn poll() {
 /// wait-queue wakers registered in `Sock::register`.
 fn poll_locked(n: &mut Net) {
     let t = now();
+    let reset_dhcp_if_link_up = |n: &mut Net| -> bool {
+        if !LINK_UP_PENDING.swap(false, Ordering::AcqRel) { return false }
+        if let Some(dh) = n.dhcp {
+            if !n.dhcp_configured {
+                n.set.get_mut::<dhcpv4::Socket>(dh).reset();
+                return true;
+            }
+        }
+        false
+    };
+    reset_dhcp_if_link_up(n);
     // NAPI-style budget: drain RX and multi-packet egress bursts (smoltcp emits at most
     // one UDP datagram per socket per egress pass, and returns PollResult::None when the
     // socket buffer wasn't previously full).
@@ -512,8 +518,9 @@ fn poll_locked(n: &mut Net) {
         let tx_before = ETH_TX_PKTS.load(Ordering::Relaxed).wrapping_add(LO_PKTS.load(Ordering::Relaxed));
         let r = { let _s = crate::prof::span(crate::prof::P::IfacePoll); n.iface.poll(t, &mut n.dev, &mut n.set) };
         if let Some(d) = n.dev.0 { d.flush() }
+        let kicked = reset_dhcp_if_link_up(n);
         let tx_after = ETH_TX_PKTS.load(Ordering::Relaxed).wrapping_add(LO_PKTS.load(Ordering::Relaxed));
-        if r == smoltcp::iface::PollResult::None && !n.dev.has_rx() && tx_after == tx_before { break }
+        if !kicked && r == smoltcp::iface::PollResult::None && !n.dev.has_rx() && tx_after == tx_before { break }
     }
     if n.dev.has_rx() { PENDING.store(true, Ordering::Release); }
     // Process DHCPv4 lease events (when booted with `ip=dhcp`)
