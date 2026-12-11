@@ -2,7 +2,7 @@
 
 Welcome! If you are running inside **Ferrite OS** (via `agy` or another agent CLI), you are living natively inside a from-scratch **Rust x86-64 Linux-ABI-compatible operating system** that self-hosts its own Rust toolchain, Wayland desktop (Sway + `foot`), Chromium browser (Helium), wired Ethernet, NVMe + ext4/jbd2 root filesystem, and NVIDIA Open GPU Kernel Modules (`620.73.04`).
 
-Read this file first so you have the full architecture, tooling, safety rules, and workflows without having to rediscover them.
+Read this file and [docs/ROADMAP.md](docs/ROADMAP.md) first so you have the full architecture, steering thesis, verification roadmap, safety rules, and workflows without having to rediscover them.
 
 ---
 

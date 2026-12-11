@@ -66,6 +66,8 @@ Major subsystems go through a research pass across existing OSes and literature,
 
 ## Known Tradeoffs & Architectural Debt
 
+See [docs/ROADMAP.md](ROADMAP.md) for the full architectural steering thesis, comparison against framekernel/verified OS designs (Asterinas/`ostd`, Verus, Kani, seL4), and the multi-milestone hardening plan (typed `uapi`, `#![deny(unsafe_code)]` TCB split, sleeping locks, and formal verification).
+
 Ferrite optimizes for fast iteration on modern hardware; several areas are deliberately simpler than mainline Linux today and remain active engineering tradeoffs:
 
 1. **VMA & frame-allocator locking concurrency:** While the kernel now has a Bonwick two-sheaf per-CPU slab allocator (`mm/heap.rs`) and lock-split SMP page-fault zeroing, the global buddy frame allocator and per-process `Mm` lock can still contend under extreme high-core-count `mmap`/fault storms compared to per-VMA locks / LLFree ([2026-12-design-research.md](research/2026-12-design-research.md)).
