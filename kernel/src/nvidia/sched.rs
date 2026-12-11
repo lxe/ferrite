@@ -13,7 +13,7 @@ use core::{
 use crate::{
     arch::cpu,
     sync::SpinLock,
-    task::{kthread, wait::{wait_until, WaitQueue}},
+    task::{kthread, wait::{wait_uninterruptible, WaitQueue}},
     time::{self, TimerKey},
 };
 use super::{
@@ -27,6 +27,24 @@ unsafe extern "C" {
     fn rm_run_rc_callback(sp: *mut c_void, nv: *mut c_void) -> NvStatus;
     fn rm_run_nano_timer_callback(sp: *mut c_void, nv: *mut c_void, tmr_event: *mut c_void) -> NvStatus;
     fn rm_execute_work_item(sp: *mut c_void, work_item: *mut c_void);
+}
+
+/// Dedicated RM timer callback thread (isolated from `nvkms_kthread` and
+/// general `kworker` so RM nano/RC timers can run even while `NVKMS_LOCK` is held).
+type RmTimerJob = Box<dyn FnOnce() + Send + 'static>;
+static RM_TIMER_WQ: SpinLock<VecDeque<RmTimerJob>> = SpinLock::new(VecDeque::new());
+static RM_TIMER_WAIT: WaitQueue = WaitQueue::new();
+static RM_TIMER_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn rm_timer_enqueue<F: FnOnce() + Send + 'static>(f: F) {
+    if !RM_TIMER_STARTED.swap(true, Ordering::AcqRel) {
+        kthread::spawn("nv_timer_wq", || loop {
+            let job = wait_uninterruptible(&[&RM_TIMER_WAIT], || RM_TIMER_WQ.lock().pop_front());
+            job();
+        });
+    }
+    RM_TIMER_WQ.lock().push_back(Box::new(f));
+    RM_TIMER_WAIT.wake_one();
 }
 
 struct NanoTimer {
@@ -62,7 +80,7 @@ pub unsafe extern "C" fn nv_start_nano_timer(_nv: *mut c_void, handle: *mut c_vo
         if !tc.active.swap(false, Ordering::AcqRel) { return }
         let nv = tc.nv;
         let ev = tc.tmr_event;
-        kthread::enqueue(move || unsafe {
+        rm_timer_enqueue(move || unsafe {
             let _ = rm_run_nano_timer_callback(core::ptr::null_mut(), nv as *mut c_void, ev as *mut c_void);
         });
     }));
@@ -88,7 +106,7 @@ pub unsafe extern "C" fn nv_destroy_nano_timer(nv: *mut c_void, handle: *mut c_v
 fn arm_rc_timer(nv_addr: usize) {
     let deadline = time::now().saturating_add(1_000_000_000);
     let k = time::add_timer(deadline, Box::new(move || {
-        kthread::enqueue(move || unsafe {
+        rm_timer_enqueue(move || unsafe {
             let dev = NvDevice::from_nv(nv_addr as *const c_void);
             if !dev.rc_timer_running.load(Ordering::Acquire) { return }
             let st = rm_run_rc_callback(core::ptr::null_mut(), nv_addr as *mut c_void);
@@ -144,7 +162,7 @@ pub unsafe extern "C" fn os_wait_uninterruptible(q: *mut c_void) {
     let q = unsafe { &*(q as *const OsWaitQueue) };
     while !q.done.load(Ordering::Acquire) {
         if may_sleep() {
-            let _ = wait_until(&[&q.wq], None, || if q.done.load(Ordering::Acquire) { Some(()) } else { None });
+            wait_uninterruptible(&[&q.wq], || if q.done.load(Ordering::Acquire) { Some(()) } else { None });
         } else {
             cpu::pause();
         }
@@ -181,11 +199,10 @@ impl NvWorkQueue {
             unload_flush: AtomicBool::new(false),
         }));
         kthread::spawn(name, move || loop {
-            if let Ok(item) = wait_until(&[&q.wq], None, || q.items.lock().pop_front()) {
-                unsafe { rm_execute_work_item(core::ptr::null_mut(), item as *mut c_void) };
-                if q.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    q.flush_wq.wake_all();
-                }
+            let item = wait_uninterruptible(&[&q.wq], || q.items.lock().pop_front());
+            unsafe { rm_execute_work_item(core::ptr::null_mut(), item as *mut c_void) };
+            if q.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                q.flush_wq.wake_all();
             }
         });
         q
@@ -199,7 +216,7 @@ impl NvWorkQueue {
         if !may_sleep() { return NV_ERR_ILLEGAL_ACTION }
         self.unload_flush.store(is_unload, Ordering::Release);
         while self.pending.load(Ordering::Acquire) > 0 {
-            let _ = wait_until(&[&self.flush_wq], None, || {
+            wait_uninterruptible(&[&self.flush_wq], || {
                 if self.pending.load(Ordering::Acquire) == 0 { Some(()) } else { None }
             });
         }

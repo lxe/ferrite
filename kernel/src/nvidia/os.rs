@@ -371,8 +371,15 @@ fn sem<'a>(p: *mut c_void) -> &'a Sem { unsafe { &*(p as *const Sem) } }
 fn sem_try(s: &Sem) -> bool { let mut c = s.count.lock(); if *c > 0 { *c -= 1; true } else { false } }
 fn sem_down(s: &Sem) {
     while !sem_try(s) {
-        if may_sleep() { let _ = crate::task::wait::wait_until(&[&s.wq], None, || if *s.count.lock() > 0 { Some(()) } else { None }); }
-        else { cpu::pause(); }
+        if may_sleep() {
+            crate::task::wait::wait_uninterruptible(&[&s.wq], || {
+                let mut c = s.count.lock();
+                if *c > 0 { *c -= 1; Some(()) } else { None }
+            });
+            return;
+        } else {
+            cpu::pause();
+        }
     }
 }
 fn sem_up(s: &Sem) { *s.count.lock() += 1; s.wq.wake_all(); }
@@ -397,8 +404,21 @@ fn rw_try(l: &RwLock, write: bool) -> bool {
 }
 fn rw_wait(l: &RwLock, write: bool) {
     while !rw_try(l, write) {
-        if may_sleep() { let _ = crate::task::wait::wait_until(&[&l.wq], None, || { let s = *l.st.lock(); if (write && s == 0) || (!write && s >= 0) { Some(()) } else { None } }); }
-        else { cpu::pause(); }
+        if may_sleep() {
+            crate::task::wait::wait_uninterruptible(&[&l.wq], || {
+                let mut s = l.st.lock();
+                if write {
+                    if *s == 0 { *s = -1; return Some(()) }
+                } else if *s >= 0 {
+                    *s += 1;
+                    return Some(());
+                }
+                None
+            });
+            return;
+        } else {
+            cpu::pause();
+        }
     }
 }
 #[unsafe(no_mangle)] pub extern "C" fn os_alloc_rwlock() -> *mut c_void { alloc::boxed::Box::into_raw(alloc::boxed::Box::new(RwLock { st: SpinLock::new(0), wq: WaitQueue::new() })) as *mut c_void }

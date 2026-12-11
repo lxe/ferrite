@@ -12,7 +12,7 @@ use core::{
 };
 use crate::{
     pci::{self, Dev as PciDev},
-    task::{kthread, wait::wait_until},
+    task::{kthread, wait::wait_uninterruptible},
 };
 use super::{
     dev::{self, NvDevice},
@@ -227,7 +227,7 @@ fn gpu_irq_handler(_vec: u8, ctx: usize) {
 fn spawn_irq_bh_thread(d: &'static NvDevice) {
     let nv_addr = d.nv_ptr() as usize;
     kthread::spawn("nv_irq_bh", move || loop {
-        let _ = wait_until(&[&d.bh_wq], None, || {
+        wait_uninterruptible(&[&d.bh_wq], || {
             if d.bh_pending.load(Ordering::Acquire) || d.bh_unlocked_pending.load(Ordering::Acquire) {
                 Some(())
             } else {

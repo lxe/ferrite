@@ -50,8 +50,11 @@ mkdir -p /var/log
       } >> /var/log/ferrite-boot.log 2>&1
       sync
     else
-      # Capture post-boot kernel messages (e.g. nvidia-drm first modeset / RM errors) without competing with Sway
-      sleep 5
+      # Capture post-boot kernel messages (e.g. nvidia-drm first modeset / RM errors) without competing with compositor
+      sleep 2
+      cat /proc/kmsg > /var/log/ferrite-kmsg-post.log 2>&1 || true
+      sync
+      sleep 4
       cat /proc/kmsg > /var/log/ferrite-kmsg-post.log 2>&1 || true
       sync
     fi
@@ -177,6 +180,8 @@ EOF
       "$@"
   }
   if grep -qw ferrite.desktop /proc/cmdline && ! grep -qw ferrite.poweroff /proc/cmdline; then
+    printf 'Starting desktop session as %s...\n' "$DEF_USER"
+    sync
     login_as_user /usr/local/bin/desktop </dev/ttyS0 >/var/log/ferrite-desktop.log 2>&1 || true
     sync
   fi

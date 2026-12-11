@@ -94,7 +94,27 @@ pub unsafe extern "C" fn nv_get_screen_info(
         if !pitch.is_null() { *pitch = 0; }
         if !size.is_null() { *size = 0; }
     }
-    let _ = nv;
+    // Mirror Linux `nv.c:nv_get_screen_info` (`NV_IS_CONSOLE_MAPPED`): report the
+    // UEFI GOP `efifb` geometry when it resides inside this GPU's BAR1 aperture so
+    // GSP-RM reserves that scanout region instead of scribbling over live VRAM.
+    if nv.is_null() { return }
+    let Some((fb_pa, fb_w, fb_h, fb_pitch, fb_sz)) = crate::fb::efi_info() else { return };
+    let (bar1_base, bar1_len) = unsafe {
+        let fb_ap = (nv as *const u8).add(NV_STATE_BARS + NV_GPU_BAR_INDEX_FB * NV_APERTURE_SIZE);
+        (NV_APERTURE_CPU_ADDRESS.read(fb_ap), NV_APERTURE_LEN.read(fb_ap))
+    };
+    let fb_end = fb_pa.saturating_add(fb_sz as u64);
+    let bar1_end = bar1_base.saturating_add(bar1_len);
+    if bar1_len > 0 && fb_pa >= bar1_base && fb_end <= bar1_end {
+        unsafe {
+            if !phys.is_null() { *phys = fb_pa; }
+            if !width.is_null() { *width = fb_w; }
+            if !height.is_null() { *height = fb_h; }
+            if !depth.is_null() { *depth = 32; }
+            if !pitch.is_null() { *pitch = fb_pitch; }
+            if !size.is_null() { *size = fb_sz as u64; }
+        }
+    }
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_get_device_memory_config(

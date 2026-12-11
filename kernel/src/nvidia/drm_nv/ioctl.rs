@@ -259,7 +259,7 @@ impl NvDrmFile {
                 let idx = ctx.semsurf_index;
                 fence.add_callback(move || {
                     let c = ctx_keep.clone();
-                    crate::task::kthread::enqueue(move || {
+                    modeset::nvkms_enqueue(move || {
                         if let Some(d) = NV_DRM_DEV.try_get() {
                             if !c.semsurf.is_null() {
                                 let reg: FnRegSemCb = d.kapi.fn_ptr(NVKMS_KAPI_FN_REG_SEM_CB);
@@ -983,8 +983,12 @@ impl Drop for NvDrmFile {
         };
         drop(removed_fbs);
         if d.auth.close(self.ino) {
-            // the compositor is gone: the text console takes the screen back
-            d.release_ownership();
+            // the compositor is gone: restore fbdev scanout (if active) and hand the console back
+            if d.fbdev.is_some() {
+                d.restore_fbdev();
+            } else {
+                d.release_ownership();
+            }
             crate::fb::fbcon_set_text(true);
         }
     }
@@ -1058,7 +1062,12 @@ impl Inode for NvDrmFile {
             0x1f => { // DROP_MASTER
                 if self.is_render { return Err(EACCES) }
                 d.auth.drop_master(self.ino)?;
-                d.release_ownership();
+                if d.fbdev.is_some() {
+                    d.restore_fbdev();
+                    crate::fb::fbcon_set_text(true);
+                } else {
+                    d.release_ownership();
+                }
                 Ok(0)
             }
             0x2d => { // PRIME_HANDLE_TO_FD

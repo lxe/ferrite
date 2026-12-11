@@ -8,6 +8,7 @@
 use alloc::{
     alloc::{alloc, alloc_zeroed, dealloc, Layout},
     boxed::Box,
+    collections::VecDeque,
     sync::Arc,
 };
 use core::{
@@ -21,7 +22,7 @@ use crate::{
     fs::{alloc_ino, File, Inode, Stat, POLLIN, POLLPRI, S_IFCHR},
     mm::uaccess,
     sync::{Once, SpinLock},
-    task::{kthread, wait::{wait_until, WaitQueue}},
+    task::{kthread, wait::{wait_uninterruptible, WaitQueue}},
     time::{self, TimerKey},
 };
 use super::{
@@ -57,7 +58,9 @@ impl NvkmsLock {
                 if !*h { *h = true; return }
             }
             if may_sleep() {
-                let _ = wait_until(&[&self.wq], None, || {
+                // Must be uninterruptible (matches Linux `down(&nvkms_lock)`):
+                // returning early on a pending signal would enter NVKMS unlocked.
+                wait_uninterruptible(&[&self.wq], || {
                     let mut h = self.held.lock();
                     if !*h { *h = true; Some(()) } else { None }
                 });
@@ -90,7 +93,8 @@ impl NvkmsRwLock {
                 if *s >= 0 { *s += 1; return }
             }
             if may_sleep() {
-                let _ = wait_until(&[&self.wq], None, || {
+                // Uninterruptible (matches Linux `down_read(&nvkms_pm_lock)`).
+                wait_uninterruptible(&[&self.wq], || {
                     let mut s = self.state.lock();
                     if *s >= 0 { *s += 1; Some(()) } else { None }
                 });
@@ -117,6 +121,26 @@ impl NvkmsRwLock {
 static NVKMS_PM_LOCK: NvkmsRwLock = NvkmsRwLock::new();
 static NVKMS_LOCK: NvkmsLock = NvkmsLock::new();
 static NVKMS_READY: AtomicBool = AtomicBool::new(false);
+
+/// Dedicated NVKMS kthread queue (mirrors Linux `nvkms_kthread_q` in
+/// `nvidia-modeset-linux.c`): isolates NVKMS timers and KAPI event callbacks
+/// from RM timers and general `kworker` jobs so waiting for `NVKMS_LOCK` can
+/// never head-of-line deadlock an RM callback running inside `NVKMS_LOCK`.
+type NvkmsJob = Box<dyn FnOnce() + Send + 'static>;
+static NVKMS_WQ: SpinLock<VecDeque<NvkmsJob>> = SpinLock::new(VecDeque::new());
+static NVKMS_WQ_WAIT: WaitQueue = WaitQueue::new();
+static NVKMS_WQ_STARTED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn nvkms_enqueue<F: FnOnce() + Send + 'static>(f: F) {
+    if !NVKMS_WQ_STARTED.swap(true, Ordering::AcqRel) {
+        kthread::spawn("nvkms_kthread", || loop {
+            let job = wait_uninterruptible(&[&NVKMS_WQ_WAIT], || NVKMS_WQ.lock().pop_front());
+            job();
+        });
+    }
+    NVKMS_WQ.lock().push_back(Box::new(f));
+    NVKMS_WQ_WAIT.wake_one();
+}
 
 /// Raw `NvKmsKapiFunctionsTable` populated once by `nvKmsKapiGetFunctionsTableInternal`.
 #[repr(C, align(8))]
@@ -428,7 +452,7 @@ pub extern "C" fn nvkms_alloc_timer(proc: NvkmsTimerProc, data_ptr: *mut c_void,
     let deadline = time::now().saturating_add(usec.saturating_mul(1000));
     let k = time::add_timer(deadline, Box::new(move || {
         if tc.canceled.load(Ordering::Acquire) { return }
-        kthread::enqueue(move || {
+        nvkms_enqueue(move || {
             NVKMS_PM_LOCK.read_lock();
             NVKMS_LOCK.lock();
             if !tc.canceled.load(Ordering::Acquire) {
@@ -453,7 +477,7 @@ pub unsafe extern "C" fn nvkms_alloc_timer_with_ref_ptr(
     let rp_addr = ref_ptr as usize;
     let deadline = time::now().saturating_add(usec.saturating_mul(1000));
     let _ = time::add_timer(deadline, Box::new(move || {
-        kthread::enqueue(move || {
+        nvkms_enqueue(move || {
             NVKMS_PM_LOCK.read_lock();
             NVKMS_LOCK.lock();
             let ptr = unsafe { nvkms_dec_ref(rp_addr as *mut c_void) };
@@ -523,7 +547,7 @@ pub unsafe extern "C" fn nvkms_event_queue_changed(p_open_kernel: *mut c_void, e
     } else if events_available != 0 {
         let dev = popen.kapi_device.load(Ordering::Acquire) as usize;
         if dev != 0 {
-            kthread::enqueue(move || unsafe {
+            nvkms_enqueue(move || unsafe {
                 nvKmsKapiHandleEventQueueChange(dev as *mut c_void);
             });
         }

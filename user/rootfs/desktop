@@ -100,7 +100,9 @@ if [ -e /dev/nvidia0 ] && [ -e /dev/dri/renderD128 ]; then
     fi
     # Clean any stale Wayland sockets before launching so readiness checks this instance.
     rm -f "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null || true
-    labwc -d -C /etc/xdg/labwc "$@" 2>"$SWAY_LOG" &
+    echo "=== desktop launching labwc renderer=$WLR_RENDERER uid=$USER_ID groups=$(id -Gn 2>/dev/null || true) ===" > "$SWAY_LOG"
+    sync
+    labwc -d -C /etc/xdg/labwc "$@" 2>>"$SWAY_LOG" &
     LABWC_PID=$!
     READY=0
     TICKS=0
@@ -115,6 +117,7 @@ if [ -e /dev/nvidia0 ] && [ -e /dev/dri/renderD128 ]; then
       if ! kill -0 "$LABWC_PID" 2>/dev/null; then
         break
       fi
+      [ "$TICKS" -eq 8 ] && sync
       sleep 0.25
       TICKS=$((TICKS + 1))
     done
@@ -149,7 +152,9 @@ if [ -e /dev/nvidia0 ] && [ -e /dev/dri/renderD128 ]; then
     unset WLR_RENDER_DRM_DEVICE GBM_BACKEND __GLX_VENDOR_LIBRARY_NAME __EGL_VENDOR_LIBRARY_FILENAMES
     exec sway -d --unsupported-gpu "$@" 2>"$SWAY_LOG"
   fi
-  sway -d --unsupported-gpu "$@" 2>"$SWAY_LOG" &
+  echo "=== desktop launching sway renderer=$WLR_RENDERER uid=$USER_ID groups=$(id -Gn 2>/dev/null || true) ===" > "$SWAY_LOG"
+  sync
+  sway -d --unsupported-gpu "$@" 2>>"$SWAY_LOG" &
   SWAY_PID=$!
   READY=0
   SWAY_IPC="$XDG_RUNTIME_DIR/sway-ipc.$USER_ID.$SWAY_PID.sock"
@@ -162,6 +167,7 @@ if [ -e /dev/nvidia0 ] && [ -e /dev/dri/renderD128 ]; then
     if ! kill -0 "$SWAY_PID" 2>/dev/null; then
       break
     fi
+    [ "$TICKS" -eq 8 ] && sync
     sleep 0.25
     TICKS=$((TICKS + 1))
   done

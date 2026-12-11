@@ -187,6 +187,19 @@ struct NvKmsState {
     in_formats_blob_id: u32,
 }
 
+struct FbdevState {
+    dpy: u32,
+    mode: NvMode,
+    _mem: *mut c_void,
+    surface: *mut c_void,
+    va: u64,
+    w: u32,
+    h: u32,
+    pitch: u32,
+}
+unsafe impl Send for FbdevState {}
+unsafe impl Sync for FbdevState {}
+
 struct NvDrmDev {
     gpu_id: u32,
     pci_bdf: String,
@@ -200,6 +213,7 @@ struct NvDrmDev {
     semsurf_stride: u64,
     auth: Auth,
     has_ownership: AtomicBool,
+    fbdev: Option<FbdevState>,
     kms: SpinLock<NvKmsState>,
 }
 unsafe impl Send for NvDrmDev {}
@@ -217,13 +231,186 @@ impl NvDrmDev {
             fb_dis(self.p_dev);
         }
     }
-    /// Give the display back to NVKMS (`releaseOwnership`) if we hold it.
+    /// Give the display back to NVKMS (`releaseOwnership`) if we hold it and
+    /// are not driving an active `fbdev` console (mirrors Linux `nvidia-drm-drv.c`).
     fn release_ownership(&self) {
+        if self.fbdev.is_some() { return }
         if self.has_ownership.swap(false, Ordering::AcqRel) {
             let rel: FnRelOwn = self.kapi.fn_ptr(NVKMS_KAPI_FN_RELEASE_OWNERSHIP);
             rel(self.p_dev);
         }
     }
+    /// Apply the clean `fbdev` console scanout surface on head 0.
+    fn present_fbdev(&self) -> bool {
+        let Some(fb) = self.fbdev.as_ref() else { return false };
+        self.grab_ownership();
+        let mut req = vec![0u8; NVKMS_REQ_CFG_SIZE];
+        let mut reply = vec![0u8; NVKMS_REPLY_CFG_SIZE];
+        NVKMS_REQ_CFG_HEADS_MASK.set(&mut req, 1u32);
+        let hc = &mut req[NVKMS_REQ_CFG_HEADS..][..NVKMS_HEAD_CFG_SIZE];
+        NVKMS_HEAD_OLUT_SCALE.set(hc, NVKMS_OLUT_FP_NORM_SCALE_DEFAULT);
+        NVKMS_HEAD_COLOR_FMT.set(hc, NV_KMS_REQUESTED_COLOR_FORMAT_UNKNOWN);
+        NVKMS_HEAD_ACTIVE.set(hc, 1);
+        NVKMS_HEAD_NUM_DPY.set(hc, 1);
+        NVKMS_HEAD_DPY0.set(hc, fb.dpy);
+        hc[NVKMS_HEAD_MODE..NVKMS_HEAD_MODE + NVKMS_DPY_MODE_SIZE].copy_from_slice(&fb.mode.raw_kapi);
+        NVKMS_HEAD_CFG_FLAGS.set(
+            hc,
+            NVKMS_HEAD_FLAG_ACTIVE_CHANGED | NVKMS_HEAD_FLAG_DISPLAYS_CHANGED | NVKMS_HEAD_FLAG_MODE_CHANGED,
+        );
+        let lc = &mut hc[NVKMS_HEAD_LAYER0..];
+        NVKMS_LAYER_CSC_M00.set(lc, 0x0001_0000);
+        NVKMS_LAYER_CSC_M11.set(lc, 0x0001_0000);
+        NVKMS_LAYER_CSC_M22.set(lc, 0x0001_0000);
+        NVKMS_LAYER_SURFACE.set(lc, fb.surface);
+        NVKMS_LAYER_MIN_PRESENT.set(lc, 1);
+        NVKMS_LAYER_TEARING.set(lc, 0);
+        NVKMS_LAYER_SRCX.set(lc, 0);
+        NVKMS_LAYER_SRCY.set(lc, 0);
+        NVKMS_LAYER_SRCW.set(lc, fb.w as u16);
+        NVKMS_LAYER_SRCH.set(lc, fb.h as u16);
+        NVKMS_LAYER_DSTX.set(lc, 0);
+        NVKMS_LAYER_DSTY.set(lc, 0);
+        NVKMS_LAYER_DSTW.set(lc, fb.w as u16);
+        NVKMS_LAYER_DSTH.set(lc, fb.h as u16);
+        NVKMS_LAYER_FLAGS.set(
+            lc,
+            NVKMS_LAYER_FLAG_SURFACE_CHANGED
+                | NVKMS_LAYER_FLAG_SRC_XY_CHANGED
+                | NVKMS_LAYER_FLAG_SRC_WH_CHANGED
+                | NVKMS_LAYER_FLAG_DST_XY_CHANGED
+                | NVKMS_LAYER_FLAG_DST_WH_CHANGED,
+        );
+        unsafe { core::arch::asm!("sfence") };
+        let apply: FnApplyCfg = self.kapi.fn_ptr(NVKMS_KAPI_FN_APPLY_MODESET);
+        let ok = apply(self.p_dev, req.as_ptr(), reply.as_mut_ptr(), 1) != 0;
+        if !ok {
+            let flip_res = NVKMS_REPLY_FLIP_RESULT.get(&reply);
+            crate::println!(
+                "nvidia-drm: fbdev modeset FAILED dpy={:#x} mode={}x{}@{}Hz flipResult={}",
+                fb.dpy, fb.w, fb.h, fb.mode.hz, flip_res
+            );
+        }
+        ok
+    }
+    /// Restore the `fbdev` console scanout after a DRM master closes or drops master.
+    fn restore_fbdev(&self) {
+        if self.fbdev.is_none() { return }
+        {
+            let mut k = self.kms.lock();
+            if let Some(cr) = k.crtcs.iter_mut().find(|c| c.head == 0) {
+                cr.active = false;
+                cr.fb_id = 0;
+                cr.pending_flips.clear();
+            }
+        }
+        let _ = self.present_fbdev();
+    }
+}
+
+/// Allocate a linear XRGB8888 NVKMS scanout surface for `fbdev` console handoff
+/// on the first connected display (mirrors Linux `nvidia-drm` `fbdev=Y`).
+fn alloc_fbdev(
+    kapi: &'static KapiTable,
+    p_dev: *mut c_void,
+    pitch_align: u32,
+    has_vidmem: bool,
+    connectors: &[NvConnector],
+) -> Option<FbdevState> {
+    let conn = connectors.iter().find(|c| c.connected && !c.modes.is_empty())?;
+    let mode = conn.modes[0].clone();
+    let w = mode.w;
+    let h = mode.h;
+    if w == 0 || h == 0 || w > 8192 || h > 4320 { return None }
+    let pitch = (w * 4).next_multiple_of(pitch_align.max(256));
+    let size = (pitch as u64 * h as u64).next_multiple_of(4096);
+
+    let mut compressible: u8 = 0;
+    let mut alloc_p = [0u8; NVKMS_ALLOC_MEM_SIZE];
+    NVKMS_ALLOC_MEM_LAYOUT.set(&mut alloc_p, NVKMS_LAYOUT_PITCH);
+    NVKMS_ALLOC_MEM_TYPE.set(&mut alloc_p, NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT);
+    NVKMS_ALLOC_MEM_BYTES.set(&mut alloc_p, size);
+    NVKMS_ALLOC_MEM_NO_CACHE.set(&mut alloc_p, 1);
+    NVKMS_ALLOC_MEM_VIDMEM.set(&mut alloc_p, has_vidmem as u8);
+    NVKMS_ALLOC_MEM_COMPR.set_ptr(&mut alloc_p, &mut compressible);
+    let alloc_fn: FnAllocMem = kapi.fn_ptr(NVKMS_KAPI_FN_ALLOC_MEM);
+    let mem = alloc_fn(p_dev, alloc_p.as_mut_ptr());
+    if mem.is_null() {
+        crate::println!("nvidia-drm: fbdev allocateMemory({} MiB) failed", size >> 20);
+        return None;
+    }
+
+    let mut sp = [0u8; NVKMS_CREATE_SURF_SIZE];
+    NVKMS_CREATE_SURF_PLANE0_MEM.set(&mut sp, mem);
+    NVKMS_CREATE_SURF_PLANE0_OFFSET.set(&mut sp, 0);
+    NVKMS_CREATE_SURF_PLANE0_PITCH.set(&mut sp, pitch);
+    NVKMS_CREATE_SURF_W.set(&mut sp, w);
+    NVKMS_CREATE_SURF_H.set(&mut sp, h);
+    NVKMS_CREATE_SURF_FMT.set(&mut sp, NVKMS_FORMAT_X8R8G8B8);
+    NVKMS_CREATE_SURF_EXPLICIT.set(&mut sp, 1);
+    NVKMS_CREATE_SURF_LAYOUT.set(&mut sp, NVKMS_LAYOUT_PITCH);
+    let create_surf: FnCreateSurf = kapi.fn_ptr(NVKMS_KAPI_FN_CREATE_SURF);
+    let surface = create_surf(p_dev, sp.as_mut_ptr());
+    if surface.is_null() {
+        let free_mem: FnFreeMem = kapi.fn_ptr(NVKMS_KAPI_FN_FREE_MEM);
+        free_mem(p_dev, mem);
+        crate::println!("nvidia-drm: fbdev createSurface({}x{}) failed", w, h);
+        return None;
+    }
+
+    let is_vm: FnIsBoolMem = kapi.fn_ptr(NVKMS_KAPI_FN_IS_VIDMEM);
+    let va = if is_vm(mem) != 0 {
+        let gc6_inc: FnGc6 = kapi.fn_ptr(NVKMS_KAPI_FN_GC6_INC);
+        let map_mem: FnMapMem = kapi.fn_ptr(NVKMS_KAPI_FN_MAP_MEM);
+        let _ = gc6_inc(p_dev);
+        let mut pa_ptr: *mut c_void = core::ptr::null_mut();
+        if map_mem(p_dev, mem, NVKMS_KAPI_MAPPING_TYPE_USER, &mut pa_ptr) == 0 || pa_ptr.is_null() {
+            let gc6_dec: FnGc6 = kapi.fn_ptr(NVKMS_KAPI_FN_GC6_DEC);
+            let _ = gc6_dec(p_dev);
+            let destroy_surf: FnDestroySurf = kapi.fn_ptr(NVKMS_KAPI_FN_DESTROY_SURF);
+            let free_mem: FnFreeMem = kapi.fn_ptr(NVKMS_KAPI_FN_FREE_MEM);
+            destroy_surf(p_dev, surface);
+            free_mem(p_dev, mem);
+            crate::println!("nvidia-drm: fbdev mapMemory(USER) failed");
+            return None;
+        }
+        crate::mm::paging::ioremap(pa_ptr as u64, size, true)
+    } else {
+        let get_pages: FnGetMemPages = kapi.fn_ptr(NVKMS_KAPI_FN_GET_MEM_PAGES);
+        let free_pages: FnFreeMemPages = kapi.fn_ptr(NVKMS_KAPI_FN_FREE_MEM_PAGES);
+        let mut ptr: *mut u64 = core::ptr::null_mut();
+        let mut count: u32 = 0;
+        if get_pages(p_dev, mem, &mut ptr, &mut count) == 0 || ptr.is_null() || count == 0 {
+            let destroy_surf: FnDestroySurf = kapi.fn_ptr(NVKMS_KAPI_FN_DESTROY_SURF);
+            let free_mem: FnFreeMem = kapi.fn_ptr(NVKMS_KAPI_FN_FREE_MEM);
+            destroy_surf(p_dev, surface);
+            free_mem(p_dev, mem);
+            return None;
+        }
+        let slice = unsafe { core::slice::from_raw_parts(ptr, count as usize) };
+        let va = crate::mm::paging::vmap_pages(slice, crate::mm::paging::PWT);
+        free_pages(ptr);
+        va
+    };
+    if va == 0 {
+        let destroy_surf: FnDestroySurf = kapi.fn_ptr(NVKMS_KAPI_FN_DESTROY_SURF);
+        let free_mem: FnFreeMem = kapi.fn_ptr(NVKMS_KAPI_FN_FREE_MEM);
+        destroy_surf(p_dev, surface);
+        free_mem(p_dev, mem);
+        return None;
+    }
+
+    // Pre-clear scanout surface to FBC_BG (#08050e) before initial modeset so
+    // the monitor never displays uninitialized VRAM.
+    let stride_px = (pitch as usize) / 4;
+    let base = va as *mut u32;
+    for y in 0..h as usize {
+        let row = unsafe { core::slice::from_raw_parts_mut(base.add(y * stride_px), w as usize) };
+        row.fill(0x0008_050e);
+    }
+    unsafe { core::arch::asm!("sfence") };
+
+    Some(FbdevState { dpy: conn.dpy_handle, mode, _mem: mem, surface, va, w, h, pitch })
 }
 
 static NV_DRM_DEV: Once<NvDrmDev> = Once::new();
@@ -622,6 +809,11 @@ pub fn init() {
     }
 
     let any_connected = connectors.iter().any(|c| c.connected);
+    let fbdev = if any_connected {
+        alloc_fbdev(kapi, p_dev, pitch_align, has_vidmem, &connectors)
+    } else {
+        None
+    };
     NV_DRM_DEV.set(NvDrmDev {
         gpu_id: gid,
         pci_bdf: bdf.clone(),
@@ -634,12 +826,27 @@ pub fn init() {
         semsurf_stride,
         auth: Auth::new(),
         has_ownership: AtomicBool::new(false),
+        fbdev,
         kms: SpinLock::new(NvKmsState {
             crtcs, planes, connectors,
             fbs: BTreeMap::new(), blobs,
             next_id, in_formats_blob_id,
         }),
     });
+
+    // Mirror Linux `nvidia-drm` `fbdev=Y`: perform an initial clean modeset on
+    // the primary connected display and re-attach `fbcon` so live boot, userspace,
+    // and panic output appear directly on the NVIDIA monitor (no stale UEFI GOP BAR1).
+    let dev_ref = NV_DRM_DEV.get();
+    if let Some(fb) = dev_ref.fbdev.as_ref() {
+        if dev_ref.present_fbdev() {
+            crate::fb::reattach("nvidia-drmdrmfb", fb.va, fb.w, fb.h, fb.pitch);
+            crate::println!(
+                "nvidia-drm: fb0: nvidia-drmdrmfb {}x{}@{}Hz pitch={} READY",
+                fb.w, fb.h, fb.mode.hz, fb.pitch
+            );
+        }
+    }
 
     // Register BOTH /dev/dri/card0 (taking over from simpledrm) AND /dev/dri/renderD128!
     drm::register_minor(0, open_nv_drm, Some(&bdf));

@@ -70,10 +70,9 @@ pub fn ready() -> bool {
 fn kworker_loop() {
     WORKER_READY.store(true, Ordering::Release);
     loop {
-        if let Ok(job) = super::wait::wait_until(&[&WORK_WAIT], None, || WORK_QUEUE.lock().pop_front()) {
-            job();
-            JOBS_RUN.fetch_add(1, Ordering::Relaxed);
-        }
+        let job = super::wait::wait_uninterruptible(&[&WORK_WAIT], || WORK_QUEUE.lock().pop_front());
+        job();
+        JOBS_RUN.fetch_add(1, Ordering::Relaxed);
     }
 }
 

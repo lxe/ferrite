@@ -221,6 +221,13 @@ pub fn phys_addr() -> Option<u64> {
     FB.try_get().map(|f| f.phys)
 }
 
+/// Firmware framebuffer geometry `(phys, width, height, stride_bytes, size)`
+/// (remains available after `detach()` so `nv_get_screen_info()` can tell
+/// NVIDIA GSP-RM where the boot UEFI GOP scanout lives in BAR1).
+pub fn efi_info() -> Option<(u64, u32, u32, u32, usize)> {
+    FB.try_get().map(|f| (f.phys, f.width, f.height, f.stride_bytes, f.size))
+}
+
 /// The firmware framebuffer for a DRM driver to present into:
 /// (kernel virtual address, width, height, stride in bytes), XRGB8888.
 pub fn scanout() -> Option<(u64, u32, u32, u32)> {
@@ -248,6 +255,30 @@ pub fn detach() {
             }
         }
     }
+}
+
+/// Re-attach `fbcon` onto a driver-owned linear scanout buffer (e.g. `nvidia-drm`
+/// `fbdev` surface after initial modeset) so boot, userspace, and panic output
+/// remain visible on the GPU's native display output.
+pub fn reattach(id: &str, va: u64, width: u32, height: u32, stride_bytes: u32) {
+    let mut con = FbCon::new(va, width, height, stride_bytes);
+    let (rows, cols) = (con.rows as u16, con.cols as u16);
+    let banner = crate::klog::format_banner(id, width, height, cols, rows);
+    con.write_bytes(banner.as_bytes());
+    let kmsg = crate::console::kmsg_snapshot();
+    if let Ok(s) = core::str::from_utf8(&kmsg) {
+        for line in s.split('\n') {
+            let l = line.trim_end_matches('\r');
+            if l.is_empty() { continue }
+            if let Some(styled) = crate::klog::render_fbcon_line(l) {
+                con.write_bytes(styled.as_bytes());
+            }
+        }
+    }
+    GRAPHICS_MODE.store(false, Ordering::Release);
+    *FBCON.lock() = Some(con);
+    FBCON_ACTIVE.store(true, Ordering::Release);
+    crate::tty::set_console_winsize(rows, cols);
 }
 
 /// /sys/class/graphics/fb0/virtual_size ("W,H"), as on Linux.
@@ -335,7 +366,7 @@ impl FbCon {
         let w = width as usize;
         let h = height as usize;
         let stride_px = (stride_bytes as usize) / 4;
-        let scale = if w >= 2560 { 2 } else { 1 };
+        let scale = if w >= 5120 { 3 } else if w >= 2560 { 2 } else { 1 };
         let gw = 8 * scale;
         let gh = 16 * scale;
         let pad_x = 16;
