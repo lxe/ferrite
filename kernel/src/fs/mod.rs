@@ -1,5 +1,6 @@
 //! VFS core: inode trait, open files, fd tables, path resolution, mounts.
 pub mod tmpfs;
+pub mod crc32;
 pub mod cpio;
 pub mod dev;
 pub mod ext4;

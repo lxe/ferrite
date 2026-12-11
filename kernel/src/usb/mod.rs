@@ -1,5 +1,6 @@
 //! USB Core: enumeration, descriptor parsing, `/sys/bus/usb/devices/*` & `/dev/bus/usb/*` (for `lsusb`).
 pub mod hid;
+pub mod hid_parse;
 pub mod msc;
 pub mod uvc;
 pub mod xhci;

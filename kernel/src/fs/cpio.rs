@@ -95,30 +95,7 @@ fn decompress_zstd(src: &[u8]) -> KResult<Vec<u8>> {
     Ok(out)
 }
 
-const CRC32_TABLE: [u32; 256] = {
-    let mut t = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut j = 0;
-        while j < 8 {
-            c = if (c & 1) != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-            j += 1;
-        }
-        t[i] = c;
-        i += 1;
-    }
-    t
-};
-
-#[inline]
-fn crc32_update(crc: u32, data: &[u8]) -> u32 {
-    let mut c = !crc;
-    for &b in data {
-        c = CRC32_TABLE[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
-    }
-    !c
-}
+use super::crc32::{crc32_update, parse_gzip_header};
 
 fn decompress_gzip(src: &[u8]) -> KResult<Vec<u8>> {
     use miniz_oxide::inflate::stream::{inflate, InflateState};
@@ -129,33 +106,7 @@ fn decompress_gzip(src: &[u8]) -> KResult<Vec<u8>> {
     let mut chunk = alloc::vec![0u8; 64 * 1024];
     while !s.is_empty() {
         if !is_gzip_magic(s) { break }
-        let flg = s[3];
-        if flg & 0xe0 != 0 { return Err(EINVAL) } // reserved flags
-        let mut o = 10usize;
-        if flg & 0x04 != 0 { // FEXTRA
-            if o + 2 > s.len() { return Err(EINVAL) }
-            let xlen = u16::from_le_bytes([s[o], s[o + 1]]) as usize;
-            o += 2 + xlen;
-        }
-        if flg & 0x08 != 0 { // FNAME
-            while o < s.len() && s[o] != 0 { o += 1; }
-            o += 1;
-        }
-        if flg & 0x10 != 0 { // FCOMMENT
-            while o < s.len() && s[o] != 0 { o += 1; }
-            o += 1;
-        }
-        if o > s.len() { return Err(EINVAL) }
-        if flg & 0x02 != 0 { // FHCRC (RFC 1952 §2.3.1.2: low 16 bits of CRC32 over header bytes)
-            if o + 2 > s.len() { return Err(EINVAL) }
-            let want = u16::from_le_bytes([s[o], s[o + 1]]);
-            let got = (crc32_update(0, &s[..o]) & 0xffff) as u16;
-            if want != got {
-                crate::println!("initramfs: gzip FHCRC mismatch ({want:#06x} != {got:#06x})");
-                return Err(EINVAL);
-            }
-            o += 2;
-        }
+        let o = parse_gzip_header(s).ok_or(EINVAL)?;
         s = &s[o..];
 
         let mut state = InflateState::new_boxed(DataFormat::Raw);

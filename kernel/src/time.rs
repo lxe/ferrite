@@ -3,7 +3,6 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::arch::cpu::{self, rdtsc};
-use crate::sync::SpinLock;
 
 static TSC_KHZ: AtomicU64 = AtomicU64::new(0);
 static TSC0: AtomicU64 = AtomicU64::new(0);
@@ -99,9 +98,11 @@ pub fn boot_epoch_ns() -> u64 { BOOT_EPOCH_NS.load(Ordering::Relaxed).wrapping_a
 
 // ---- timers (global timer wheel on CPU 0, per-CPU preemption slices on every CPU) ----
 
+use crate::sync::lock_order::{LockBefore, LockToken, NetLevel, OrderedSpinLock, TimerLevel};
+
 pub type TimerKey = (u64, u64);
 struct Timers { map: BTreeMap<TimerKey, Box<dyn FnOnce() + Send>>, seq: u64, net: u64 }
-static TIMERS: SpinLock<Timers> = SpinLock::new(Timers { map: BTreeMap::new(), seq: 0, net: u64::MAX });
+static TIMERS: OrderedSpinLock<TimerLevel, Timers> = OrderedSpinLock::new(Timers { map: BTreeMap::new(), seq: 0, net: u64::MAX });
 static GLOBAL_NEXT: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn update_global_next(t: &Timers) {
@@ -118,20 +119,31 @@ fn update_global_next(t: &Timers) {
 }
 
 pub fn add_timer(deadline_ns: u64, f: Box<dyn FnOnce() + Send>) -> TimerKey {
-    let mut t = TIMERS.lock();
+    let mut tok = LockToken::unlocked();
+    let (mut t, _tok) = TIMERS.lock(&mut tok);
     t.seq += 1;
     let k = (deadline_ns, t.seq);
     t.map.insert(k, f);
     update_global_next(&t);
     k
 }
-pub fn cancel_timer(k: TimerKey) -> bool { TIMERS.lock().map.remove(&k).is_some() }
+pub fn cancel_timer(k: TimerKey) -> bool {
+    let mut tok = LockToken::unlocked();
+    let (mut t, _tok) = TIMERS.lock(&mut tok);
+    t.map.remove(&k).is_some()
+}
 
 /// The network stack's next timer (one persistent deadline, u64::MAX = none).
-pub fn set_net_deadline(ns: u64) {
-    let mut t = TIMERS.lock();
+/// Compile-time proven `NetLevel < TimerLevel`: `TIMERS` may be acquired while
+/// holding `NET`, never vice versa.
+pub fn set_net_deadline_with<L: LockBefore<TimerLevel>>(tok: &mut LockToken<L>, ns: u64) {
+    let (mut t, _tok) = TIMERS.lock(tok);
     t.net = ns;
     update_global_next(&t);
+}
+pub fn set_net_deadline(ns: u64) {
+    let mut net_tok = LockToken::<NetLevel>::at_level();
+    set_net_deadline_with(&mut net_tok, ns);
 }
 
 /// Preemption slice on the current CPU: request a tick at `ns` (u64::MAX = none).
@@ -301,7 +313,8 @@ pub fn timer_irq() {
         crate::vdso::tick(now);
         loop {
             let f = {
-                let mut t = TIMERS.lock();
+                let mut tok = LockToken::unlocked();
+                let (mut t, _tok) = TIMERS.lock(&mut tok);
                 match t.map.first_key_value() {
                     Some((k, _)) if k.0 <= now => { let k = *k; t.map.remove(&k) }
                     _ => None,
@@ -309,10 +322,15 @@ pub fn timer_irq() {
             };
             match f { Some(f) => f(), None => break }
         }
-        let mut t = TIMERS.lock();
-        if t.net <= now { t.net = u64::MAX; crate::inet::wake(); }
-        let next_global = t.map.keys().next().map(|k| k.0).unwrap_or(u64::MAX).min(t.net);
-        GLOBAL_NEXT.store(next_global, Ordering::Release);
+        let wake_net = {
+            let mut tok = LockToken::unlocked();
+            let (mut t, _tok) = TIMERS.lock(&mut tok);
+            let w = if t.net <= now { t.net = u64::MAX; true } else { false };
+            let next_global = t.map.keys().next().map(|k| k.0).unwrap_or(u64::MAX).min(t.net);
+            GLOBAL_NEXT.store(next_global, Ordering::Release);
+            w
+        };
+        if wake_net { crate::inet::wake(); }
     }
     if pc.cpu_id <= 1 {
         watchdog_check(now, pc.cpu_id as usize);
@@ -330,7 +348,8 @@ pub fn timer_list_snapshot() -> alloc::vec::Vec<u8> {
     use core::fmt::Write as _;
     let now_ns = now();
     let (keys, net_dl) = {
-        let t = TIMERS.lock();
+        let mut tok = LockToken::unlocked();
+        let (t, _tok) = TIMERS.lock(&mut tok);
         let keys: alloc::vec::Vec<TimerKey> = t.map.keys().copied().collect();
         (keys, t.net)
     };

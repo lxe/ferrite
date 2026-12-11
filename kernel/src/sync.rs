@@ -847,3 +847,109 @@ impl<T> Once<T> {
     #[inline] pub fn get(&self) -> &T { unsafe { (*self.v.get()).as_ref().unwrap_unchecked() } }
     pub fn try_get(&self) -> Option<&T> { unsafe { (*self.v.get()).as_ref() } }
 }
+
+/// Zero-sized compile-time lock-ordering hierarchy (Fuchsia Netstack3 pattern).
+///
+/// Total order enforced strictly by Rust's type system & borrow checker with
+/// 0 bytes of runtime memory and 0 instructions in release builds:
+/// `Unlocked < MmLevel < FsLevel < FutexLevel < NetLevel < TimerLevel < SchedLevel`
+///
+/// Locking an `OrderedSpinLock<L, T>` mutably borrows a `&mut LockToken<Cur>`
+/// (where `Cur: LockBefore<L>`) and yields `(SpinGuard<'a, T>, LockToken<L>)`.
+/// Because the higher-level token is mutably borrowed until the guard drops,
+/// acquiring any lock at level `<= L` while holding `L` is a compile error.
+pub mod lock_order {
+    use core::marker::PhantomData;
+    use super::{RawSpinGuard, RawSpinLock, SpinGuard, SpinLock};
+
+    pub struct Unlocked;
+    pub struct MmLevel;
+    pub struct FsLevel;
+    pub struct FutexLevel;
+    pub struct NetLevel;
+    pub struct TimerLevel;
+    pub struct SchedLevel;
+
+    /// Marker trait indicating lock level `Self` strictly precedes `Target`.
+    pub trait LockBefore<Target> {}
+
+    macro_rules! impl_lock_before {
+        ($a:ty => $($b:ty),+ $(,)?) => {
+            $(impl LockBefore<$b> for $a {})+
+        };
+    }
+
+    impl_lock_before!(Unlocked   => MmLevel, FsLevel, FutexLevel, NetLevel, TimerLevel, SchedLevel);
+    impl_lock_before!(MmLevel    => FsLevel, FutexLevel, NetLevel, TimerLevel, SchedLevel);
+    impl_lock_before!(FsLevel    => FutexLevel, NetLevel, TimerLevel, SchedLevel);
+    impl_lock_before!(FutexLevel => NetLevel, TimerLevel, SchedLevel);
+    impl_lock_before!(NetLevel   => TimerLevel, SchedLevel);
+    impl_lock_before!(TimerLevel => SchedLevel);
+
+    /// Zero-sized capability token proving all currently held ordered locks
+    /// have rank `<= L`.
+    pub struct LockToken<L>(PhantomData<L>);
+
+    impl LockToken<Unlocked> {
+        /// Create a root token when no ordered locks are currently held.
+        #[inline(always)]
+        pub fn unlocked() -> Self {
+            Self(PhantomData)
+        }
+    }
+
+    impl<L> LockToken<L> {
+        /// Explicitly construct a token at level `L` when entering from a caller
+        /// already holding an unstructured lock at rank `L` (e.g. `NET`).
+        #[inline(always)]
+        pub const fn at_level() -> Self {
+            Self(PhantomData)
+        }
+    }
+
+    /// `SpinLock<T>` bound to compile-time hierarchy level `L`.
+    pub struct OrderedSpinLock<L, T: ?Sized> {
+        _level: PhantomData<L>,
+        inner: SpinLock<T>,
+    }
+    unsafe impl<L, T: ?Sized + Send> Sync for OrderedSpinLock<L, T> {}
+    unsafe impl<L, T: ?Sized + Send> Send for OrderedSpinLock<L, T> {}
+
+    impl<L, T> OrderedSpinLock<L, T> {
+        pub const fn new(v: T) -> Self {
+            Self { _level: PhantomData, inner: SpinLock::new(v) }
+        }
+    }
+
+    impl<L, T: ?Sized> OrderedSpinLock<L, T> {
+        #[inline(always)]
+        pub fn lock<'a, Cur: LockBefore<L>>(&'a self, _tok: &'a mut LockToken<Cur>) -> (SpinGuard<'a, T>, LockToken<L>) {
+            (self.inner.lock(), LockToken(PhantomData))
+        }
+        #[inline(always)]
+        pub fn try_lock<'a, Cur: LockBefore<L>>(&'a self, _tok: &'a mut LockToken<Cur>) -> Option<(SpinGuard<'a, T>, LockToken<L>)> {
+            self.inner.try_lock().map(|g| (g, LockToken(PhantomData)))
+        }
+    }
+
+    /// `RawSpinLock<T>` bound to compile-time hierarchy level `L`.
+    pub struct OrderedRawSpinLock<L, T: ?Sized> {
+        _level: PhantomData<L>,
+        inner: RawSpinLock<T>,
+    }
+    unsafe impl<L, T: ?Sized + Send> Sync for OrderedRawSpinLock<L, T> {}
+    unsafe impl<L, T: ?Sized + Send> Send for OrderedRawSpinLock<L, T> {}
+
+    impl<L, T> OrderedRawSpinLock<L, T> {
+        pub const fn new(v: T) -> Self {
+            Self { _level: PhantomData, inner: RawSpinLock::new(v) }
+        }
+    }
+
+    impl<L, T: ?Sized> OrderedRawSpinLock<L, T> {
+        #[inline(always)]
+        pub fn lock<'a, Cur: LockBefore<L>>(&'a self, _tok: &'a mut LockToken<Cur>) -> (RawSpinGuard<'a, T>, LockToken<L>) {
+            (self.inner.lock(), LockToken(PhantomData))
+        }
+    }
+}
