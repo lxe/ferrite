@@ -128,6 +128,7 @@ impl alloc::task::Wake for WaitQueue {
 /// Sleep on `wq` until `cond` yields a value. Interruptible by signals
 /// (returns ERESTARTSYS) and, if `deadline` is set, by the clock (ETIMEDOUT).
 pub fn wait_until<R>(wqs: &[&WaitQueue], deadline: Option<u64>, mut cond: impl FnMut() -> Option<R>) -> KResult<R> {
+    crate::sync::might_sleep("wait_until");
     // Fast path: condition already satisfied — skip Arc refcount, timer, and WaitQueue locks.
     if let Some(r) = cond() { return Ok(r) }
     let cur = current_arc();
@@ -158,6 +159,7 @@ pub fn wait_until<R>(wqs: &[&WaitQueue], deadline: Option<u64>, mut cond: impl F
 /// for `vfork` completion so a sibling's `SIGCHLD` never releases the parent
 /// onto the shared user stack before the child execs or exits).
 pub fn wait_uninterruptible<R>(wqs: &[&WaitQueue], mut cond: impl FnMut() -> Option<R>) -> R {
+    crate::sync::might_sleep("wait_uninterruptible");
     if let Some(r) = cond() { return r }
     let cur = current_arc();
     let r = loop {

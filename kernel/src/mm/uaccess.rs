@@ -195,12 +195,14 @@ pub fn copy_from_user_nofault(dst: &mut [u8], src: u64) -> bool {
 }
 
 pub fn copy_from_user(dst: &mut [u8], src: u64) -> KResult<()> {
+    crate::sync::might_fault("copy_from_user");
     check(src, dst.len())?;
     if dst.is_empty() { return Ok(()) }
     if unsafe { uaccess_copy(dst.as_mut_ptr(), src as *const u8, dst.len()) } != 0 { return Err(EFAULT) }
     Ok(())
 }
 pub fn copy_to_user(dst: u64, src: &[u8]) -> KResult<()> {
+    crate::sync::might_fault("copy_to_user");
     check(dst, src.len())?;
     if src.is_empty() { return Ok(()) }
     if unsafe { uaccess_copy(dst as *mut u8, src.as_ptr(), src.len()) } != 0 { return Err(EFAULT) }
@@ -209,6 +211,7 @@ pub fn copy_to_user(dst: u64, src: &[u8]) -> KResult<()> {
 /// Copy up to `dst.len()` bytes from user memory, returning how many bytes were
 /// copied before a page fault (or `Err(EFAULT)` if 0 bytes could be copied).
 pub fn copy_from_user_partial(dst: &mut [u8], src: u64) -> KResult<usize> {
+    crate::sync::might_fault("copy_from_user_partial");
     check(src, dst.len())?;
     if dst.is_empty() { return Ok(0) }
     let rem = unsafe { uaccess_copy(dst.as_mut_ptr(), src as *const u8, dst.len()) };
@@ -218,6 +221,7 @@ pub fn copy_from_user_partial(dst: &mut [u8], src: u64) -> KResult<usize> {
 /// Copy up to `src.len()` bytes into user memory, returning how many bytes were
 /// copied before a page fault (or `Err(EFAULT)` if 0 bytes could be copied).
 pub fn copy_to_user_partial(dst: u64, src: &[u8]) -> KResult<usize> {
+    crate::sync::might_fault("copy_to_user_partial");
     check(dst, src.len())?;
     if src.is_empty() { return Ok(0) }
     let rem = unsafe { uaccess_copy(dst as *mut u8, src.as_ptr(), src.len()) };
@@ -227,6 +231,7 @@ pub fn copy_to_user_partial(dst: u64, src: &[u8]) -> KResult<usize> {
 /// Zero user memory (caller already validated `check(dst, len)`).
 #[inline(always)]
 pub fn clear_user_checked(dst: u64, len: usize) -> KResult<()> {
+    crate::sync::might_fault("clear_user");
     if len == 0 { return Ok(()) }
     if unsafe { uaccess_clear(dst as *mut u8, len) } != 0 { return Err(EFAULT) }
     Ok(())
@@ -249,6 +254,7 @@ pub fn write<T: Copy>(addr: u64, v: &T) -> KResult<()> {
     copy_to_user(addr, b)
 }
 pub fn cmpxchg32(addr: u64, expected: u32, new: u32) -> KResult<u32> {
+    crate::sync::might_fault("cmpxchg32");
     check(addr, 4)?;
     if addr & 3 != 0 { return Err(EINVAL) }
     let r = unsafe { uaccess_cmpxchg32(addr as *mut u32, expected, new) };

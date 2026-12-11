@@ -302,13 +302,14 @@ pub fn sys_lseek(fd: i32, off: i64, whence: u32) -> R {
     with_file(fd, |f| {
         if !f.seekable { return Err(ESPIPE) }
         if f.kind == S_IFCHR { return Ok(0) }
+        let file_size = if whence >= 2 { f.inode.stat().size } else { 0 };
         let mut pos = f.pos.lock();
         let new = match whence {
             0 => off,
             1 => *pos as i64 + off,
-            2 => f.inode.stat().size as i64 + off,
-            3 => { if off as u64 >= f.inode.stat().size { return Err(ENXIO) } off } // SEEK_DATA
-            4 => { let s = f.inode.stat().size as i64; if off >= s { return Err(ENXIO) } s } // SEEK_HOLE
+            2 => file_size as i64 + off,
+            3 => { if off as u64 >= file_size { return Err(ENXIO) } off } // SEEK_DATA
+            4 => { let s = file_size as i64; if off >= s { return Err(ENXIO) } s } // SEEK_HOLE
             _ => return Err(EINVAL),
         };
         if new < 0 { return Err(EINVAL) }
@@ -611,22 +612,24 @@ pub fn sys_getdents(fd: i32, buf: u64, len: usize, is64: bool) -> R {
     with_file(fd, |f| {
         if f.kind != S_IFDIR { return Err(ENOTDIR) }
         if f.inode.stat().nlink == 0 { return Err(ENOENT) }
-        let mut pos = f.pos.lock();
+        let mut cur_pos = *f.pos.lock();
         // Use an uninitialized 4 KiB stack buffer for batched dir reads (avoids
         // heap alloc + full-buffer zeroing; Linux allows returning <= len bytes).
+        // Never hold `f.pos` across `readdir` (may sleep on disk I/O) or
+        // `copy_to_user` (may take a blocking page fault).
         let batch_cap = len.min(4096);
         let mut stack_uninit = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
         let stack_buf = unsafe { &mut (&mut *stack_uninit.as_mut_ptr())[..batch_cap] };
-        if let Some(res) = f.inode.readdir_batch(*pos, is64, stack_buf) {
+        if let Some(res) = f.inode.readdir_batch(cur_pos, is64, stack_buf) {
             let (written, next_pos) = res?;
             if written > 0 { uaccess::copy_to_user(buf, &stack_buf[..written])?; }
-            *pos = next_pos;
+            *f.pos.lock() = next_pos;
             return Ok(written as i64);
         }
         let cap = len.min(32768);
         let mut out: Vec<u8> = Vec::with_capacity(cap);
         loop {
-            let Some((e, next)) = f.inode.readdir(*pos)? else { break };
+            let Some((e, next)) = f.inode.readdir(cur_pos)? else { break };
             let nl = e.name.len();
             let reclen = if is64 { (19 + nl + 1 + 7) & !7 } else { (18 + nl + 2 + 7) & !7 };
             if out.len() + reclen > len { if out.is_empty() { return Err(EINVAL) } break }
@@ -643,9 +646,10 @@ pub fn sys_getdents(fd: i32, buf: u64, len: usize, is64: bool) -> R {
                 r[18..18 + nl].copy_from_slice(&e.name);
                 r[reclen - 1] = e.typ;
             }
-            *pos = next;
+            cur_pos = next;
         }
         uaccess::copy_to_user(buf, &out)?;
+        *f.pos.lock() = cur_pos;
         Ok(out.len() as i64)
     })
 }

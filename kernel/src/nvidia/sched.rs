@@ -72,7 +72,8 @@ pub unsafe extern "C" fn nv_start_nano_timer(_nv: *mut c_void, handle: *mut c_vo
         Arc::increment_strong_count(handle as *const NanoTimer);
         Arc::from_raw(handle as *const NanoTimer)
     };
-    if let Some(old) = t.key.lock().take() { time::cancel_timer(old); }
+    let old = t.key.lock().take();
+    if let Some(old) = old { time::cancel_timer(old); }
     t.active.store(true, Ordering::Release);
     let tc = t.clone();
     let deadline = time::now().saturating_add(time_ns);
@@ -92,7 +93,8 @@ pub unsafe extern "C" fn nv_cancel_nano_timer(_nv: *mut c_void, handle: *mut c_v
     if handle.is_null() { return }
     let t = unsafe { &*(handle as *const NanoTimer) };
     t.active.store(false, Ordering::Release);
-    if let Some(k) = t.key.lock().take() { time::cancel_timer(k); }
+    let old = t.key.lock().take();
+    if let Some(k) = old { time::cancel_timer(k); }
 }
 
 #[unsafe(no_mangle)]
@@ -135,7 +137,8 @@ pub unsafe extern "C" fn nv_stop_rc_timer(nv: *mut c_void) -> i32 {
     let dev = unsafe { NvDevice::from_nv(nv) };
     if !dev.rc_timer_running.swap(false, Ordering::AcqRel) { return -1 }
     unsafe { NV_STATE_RC_TIMER_ENABLED.write(nv as *mut u8, 0) };
-    if let Some(k) = dev.rc_timer_key.lock().take() { time::cancel_timer(k); }
+    let old = dev.rc_timer_key.lock().take();
+    if let Some(k) = old { time::cancel_timer(k); }
     0
 }
 

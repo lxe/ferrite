@@ -157,6 +157,7 @@ pub fn send_proc_ex(p: &Arc<Process>, sig: u32, info: Option<SigInfo>, from_ance
         p.shared_pending.fetch_and(!(bit(SIGSTOP) | bit(SIGTSTP) | bit(SIGTTIN) | bit(SIGTTOU)), Ordering::AcqRel);
     }
     let ignored = is_ignored(p, sig) && sig != SIGKILL;
+    let si = info.unwrap_or_else(|| default_info_for(p, sig));
     // Fast path for single-threaded self-signal (avoids Vec heap alloc, Arc clones, and self-wake).
     let cur = current();
     if core::ptr::eq(&*cur.proc, &**p) {
@@ -164,7 +165,6 @@ pub fn send_proc_ex(p: &Arc<Process>, sig: u32, info: Option<SigInfo>, from_ance
         if single {
             let mut s = cur.sig.lock();
             if ignored && !ptrace::is_traced(cur) && s.mask & bit(sig) == 0 { return }
-            let si = info.unwrap_or_else(|| default_info_for(p, sig));
             if sig >= 32 { s.rt_queue.push((sig, si)); }
             s.set_info(sig, si);
             drop(s);
@@ -181,7 +181,6 @@ pub fn send_proc_ex(p: &Arc<Process>, sig: u32, info: Option<SigInfo>, from_ance
     }
     if let Some(t) = threads.first() {
         let mut s = t.sig.lock();
-        let si = info.unwrap_or_else(|| default_info_for(p, sig));
         if sig >= 32 { s.rt_queue.push((sig, si)); }
         s.set_info(sig, si);
     }
@@ -206,10 +205,10 @@ pub fn send_task(t: &Arc<Task>, sig: u32, info: Option<SigInfo>) {
     if sig == 0 { return }
     if sig == SIGCONT || sig == SIGKILL { continue_proc(&t.proc); }
     let ignored = is_ignored(&t.proc, sig) && sig != SIGKILL;
+    let si = info.unwrap_or_else(|| default_info_for(&t.proc, sig));
     {
         let mut s = t.sig.lock();
         if ignored && !ptrace::is_traced(t) && s.mask & bit(sig) == 0 { return }
-        let si = info.unwrap_or_else(|| default_info_for(&t.proc, sig));
         if sig >= 32 { s.rt_queue.push((sig, si)); }
         s.set_info(sig, si);
         s.pending |= bit(sig);
@@ -224,9 +223,13 @@ pub fn send_task(t: &Arc<Task>, sig: u32, info: Option<SigInfo>) {
 
 fn continue_proc(p: &Arc<Process>) {
     if p.stopped.swap(0, Ordering::AcqRel) != 0 {
-        p.inner.lock().stop_report = Some(0xffff);
+        let par = {
+            let mut pi = p.inner.lock();
+            pi.stop_report = Some(0xffff);
+            pi.parent.upgrade()
+        };
         p.stop_wq.wake_all();
-        if let Some(par) = p.inner.lock().parent.upgrade() { par.child_wq.wake_all(); }
+        if let Some(par) = par { par.child_wq.wake_all(); }
     }
 }
 
@@ -413,8 +416,12 @@ pub fn deliver(f: &mut TrapFrame) -> bool {
 fn do_stop(cur: &Arc<Task>, sig: u32) {
     let p = cur.proc.clone();
     p.stopped.store(sig, Ordering::Release);
-    p.inner.lock().stop_report = Some(0x7f | ((sig as i32) << 8));
-    if let Some(par) = p.inner.lock().parent.upgrade() {
+    let par = {
+        let mut pi = p.inner.lock();
+        pi.stop_report = Some(0x7f | ((sig as i32) << 8));
+        pi.parent.upgrade()
+    };
+    if let Some(par) = par {
         let act = par.sigactions.lock()[(SIGCHLD - 1) as usize];
         if act.flags & SA_NOCLDSTOP == 0 {
             let info = SigInfo { signo: SIGCHLD as i32, code: 5, pid: p.pid_in_ns(&par.pid_ns), status: sig as i32, ..Default::default() };

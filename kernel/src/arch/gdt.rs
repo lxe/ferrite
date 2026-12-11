@@ -54,6 +54,12 @@ pub struct PerCpu {
     pub slice_end: AtomicU64,     // per-CPU preemption slice deadline (u64::MAX = none)
     pub timer_armed: AtomicU64,   // per-CPU LAPIC armed deadline in ns (u64::MAX = none)
     pub watchdog_ns: AtomicU64,   // last timer/sched heartbeat in ns (0 = unarmed)
+    #[cfg(feature = "lockdep")]
+    pub atomic_depth: AtomicU32,  // active spinlock/rwlock nesting depth (debug/lockdep only)
+    #[cfg(feature = "lockdep")]
+    pub lock_stack: [(u8, usize); 16], // (class_id, lock_addr) stack for lockdep DAG
+    #[cfg(feature = "lockdep")]
+    pub lock_depth: u8,
     pub pcid_gen: [u64; 64],      // direct-mapped (pcid << 48 | tlb_gen) cache for CR3_NOFLUSH
     pub gdt: [u64; 10],
     pub tss: Tss,
@@ -68,6 +74,12 @@ impl PerCpu {
             idle: 0, prev_drop: 0, fpu_owner: 0, base_owner: 0, active_mm: 0,
             slice_end: AtomicU64::new(u64::MAX), timer_armed: AtomicU64::new(u64::MAX),
             watchdog_ns: AtomicU64::new(0),
+            #[cfg(feature = "lockdep")]
+            atomic_depth: AtomicU32::new(0),
+            #[cfg(feature = "lockdep")]
+            lock_stack: [(0, 0); 16],
+            #[cfg(feature = "lockdep")]
+            lock_depth: 0,
             pcid_gen: [0; 64],
             gdt: [0; 10], tss: Tss::new(),
         }
@@ -112,6 +124,11 @@ pub fn need_resched() -> bool {
 }
 
 /// Logical CPU ID (safe to call even before `init_bsp()`, returning 0).
+#[inline(always)]
+pub fn gs_ready() -> bool {
+    GS_READY.load(Ordering::Relaxed)
+}
+
 #[inline(always)]
 pub fn cpu_id_safe() -> u32 {
     if !GS_READY.load(Ordering::Relaxed) { return 0 }

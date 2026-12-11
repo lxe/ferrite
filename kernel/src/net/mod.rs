@@ -911,15 +911,14 @@ fn setsockopt(fd: i32, level: i32, opt: i32, val: u64, len: u32) -> KResult<i64>
     let (_, s) = sock(fd)?;
     if level != SOL_SOCKET { return Err(EOPNOTSUPP) }
     let int = || -> KResult<i32> { if len < 4 { return Err(EINVAL) } uaccess::read::<i32>(val) };
-    let mut i = s.inner.lock();
     match opt {
-        16 => i.passcred = int()? != 0,                                     // SO_PASSCRED
-        7 => i.sndbuf = (int()?.max(1152) as usize * 2).min(1 << 26),        // SO_SNDBUF
-        8 => i.rcvbuf = (int()?.max(1152) as usize * 2).min(1 << 26),        // SO_RCVBUF
-        32 | 33 => { int()?; }                                              // SO_SNDBUFFORCE / RCVBUFFORCE
-        20 => { drop(i); let t = read_timeval(val, len)?; s.inner.lock().rcvtimeo = t; } // SO_RCVTIMEO
-        21 => { drop(i); let t = read_timeval(val, len)?; s.inner.lock().sndtimeo = t; } // SO_SNDTIMEO
-        2 | 9 | 13 | 15 | 34 | 42 => {}                                     // REUSEADDR, KEEPALIVE, LINGER, REUSEPORT, PASSSEC, PEEK_OFF
+        16 => { let v = int()? != 0; s.inner.lock().passcred = v; }                                      // SO_PASSCRED
+        7 => { let v = (int()?.max(1152) as usize * 2).min(1 << 26); s.inner.lock().sndbuf = v; }        // SO_SNDBUF
+        8 => { let v = (int()?.max(1152) as usize * 2).min(1 << 26); s.inner.lock().rcvbuf = v; }        // SO_RCVBUF
+        32 | 33 => { int()?; }                                                                           // SO_SNDBUFFORCE / RCVBUFFORCE
+        20 => { let t = read_timeval(val, len)?; s.inner.lock().rcvtimeo = t; }                          // SO_RCVTIMEO
+        21 => { let t = read_timeval(val, len)?; s.inner.lock().sndtimeo = t; }                          // SO_SNDTIMEO
+        2 | 9 | 13 | 15 | 34 | 42 => {}                                                                  // REUSEADDR, KEEPALIVE, LINGER, REUSEPORT, PASSSEC, PEEK_OFF
         _ => return Err(ENOPROTOOPT),
     }
     Ok(0)

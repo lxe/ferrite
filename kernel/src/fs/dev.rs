@@ -72,7 +72,10 @@ pub fn open_chr(rdev: u64) -> KResult<Arc<dyn Inode>> {
         (5, 1) | (4, 64) => Ok(crate::tty::console()),
         (5, 2) => crate::tty::open_ptmx(),
         (136, min) => crate::tty::open_pts(min as u32),
-        _ => match CHRDEVS.lock().iter().find(|c| c.0 == maj) { Some(c) => (c.2)(rdev), None => Err(ENXIO) },
+        _ => {
+            let open = CHRDEVS.lock().iter().find(|c| c.0 == maj).map(|c| c.2);
+            match open { Some(f) => f(rdev), None => Err(ENXIO) }
+        }
     }
 }
 

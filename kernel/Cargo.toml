@@ -21,6 +21,8 @@ nvdriver = []
 prof = []
 # Bare-metal LLVM PGO instrumentation runtime (exposes raw profile at /proc/pgo).
 pgo = []
+# Runtime lockdep DAG + might_sleep()/might_fault() atomic-context validator (0% overhead when off).
+lockdep = []
 
 [dependencies]
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }

@@ -496,7 +496,8 @@ pub unsafe extern "C" fn nvkms_free_timer(handle: *mut c_void) {
     if handle.is_null() { return }
     let t = unsafe { Arc::from_raw(handle as *const NvkmsTimer) };
     t.canceled.store(true, Ordering::Release);
-    if let Some(k) = t.key.lock().take() { time::cancel_timer(k); }
+    let old = t.key.lock().take();
+    if let Some(k) = old { time::cancel_timer(k); }
 }
 
 // ---- 4. Semaphores (4) ----

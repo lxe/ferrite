@@ -537,7 +537,8 @@ pub fn unshare(flags: u64) -> KResult<()> {
 }
 
 pub fn release_vfork(t: &Task) {
-    if let Some(c) = t.vfork_done.lock().take() {
+    let done = t.vfork_done.lock().take();
+    if let Some(c) = done {
         c.1.store(1, Ordering::Release);
         c.0.wake_all();
     }

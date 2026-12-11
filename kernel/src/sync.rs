@@ -43,6 +43,264 @@ fn irq_lock_panic() -> ! {
     panic!("RawSpinLock acquired in IRQ context on CPU {}", crate::arch::gdt::cpu_id_safe());
 }
 
+/// Assert that the current context is allowed to sleep (no spinlocks/rwlocks
+/// held, IRQs enabled, not in hardware IRQ context). Compiles to 0 instructions
+/// unless `--features lockdep` is enabled.
+#[inline(always)]
+pub fn might_sleep(ctx: &'static str) {
+    #[cfg(feature = "lockdep")]
+    lockdep::check_can_sleep(ctx, "sleep");
+    #[cfg(not(feature = "lockdep"))]
+    let _ = ctx;
+}
+
+/// Assert that the current context is allowed to take a blocking user page
+/// fault (no spinlocks/rwlocks held, IRQs enabled, not in IRQ context).
+/// Compiles to 0 instructions unless `--features lockdep` is enabled.
+#[inline(always)]
+pub fn might_fault(ctx: &'static str) {
+    #[cfg(feature = "lockdep")]
+    lockdep::check_can_sleep(ctx, "page fault");
+    #[cfg(not(feature = "lockdep"))]
+    let _ = ctx;
+}
+
+#[cfg(feature = "lockdep")]
+mod lockdep {
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use crate::arch::{cpu, gdt, smp};
+
+    const MAX_CLASSES: usize = 128;
+    const CLASS_UNTRACKED: u8 = 0x7f;
+    const READ_BIT: u8 = 0x80;
+    const CLASS_MASK: u8 = 0x7f;
+
+    struct GraphInner {
+        names: [&'static str; MAX_CLASSES],
+        /// Directed lock-order adjacency bitmask: bit `b` set in `edges[a]` means
+        /// a lock of class `a` was held while acquiring a lock of class `b`.
+        edges: [u128; MAX_CLASSES],
+    }
+
+    struct Graph {
+        lock: AtomicBool,
+        count: AtomicUsize,
+        inner: UnsafeCell<GraphInner>,
+    }
+    unsafe impl Sync for Graph {}
+
+    static GRAPH: Graph = Graph {
+        lock: AtomicBool::new(false),
+        count: AtomicUsize::new(0),
+        inner: UnsafeCell::new(GraphInner {
+            names: [""; MAX_CLASSES],
+            edges: [0u128; MAX_CLASSES],
+        }),
+    };
+
+    #[inline]
+    fn graph_lock() {
+        while GRAPH.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            cpu::pause();
+        }
+    }
+
+    #[inline]
+    fn graph_unlock() {
+        GRAPH.lock.store(false, Ordering::Release);
+    }
+
+    /// Skip low-level infrastructure locks (allocator, serial, klog, wait queues)
+    /// and generic primitives where unrelated subsystems share the same inner type.
+    fn is_tracked_class(name: &'static str) -> bool {
+        if !name.contains("ferrite::") { return false }
+        if name.contains("klog")
+            || name.contains("serial")
+            || name.contains("fbcon")
+            || name.contains("console")
+            || name.contains("alloc")
+            || name.contains("heap")
+            || name.contains("frame")
+            || name.contains("WaitQueue")
+            || name.contains("Waiter")
+            || name.contains("Slab")
+        {
+            return false;
+        }
+        true
+    }
+
+    fn class_id_for(name: &'static str) -> u8 {
+        if !is_tracked_class(name) { return CLASS_UNTRACKED }
+        graph_lock();
+        let id = unsafe {
+            let inner = &mut *GRAPH.inner.get();
+            let n = GRAPH.count.load(Ordering::Relaxed);
+            let mut found = None;
+            for i in 0..n {
+                if inner.names[i] == name {
+                    found = Some(i as u8);
+                    break;
+                }
+            }
+            if let Some(i) = found {
+                i
+            } else if n < MAX_CLASSES - 1 {
+                inner.names[n] = name;
+                GRAPH.count.store(n + 1, Ordering::Relaxed);
+                n as u8
+            } else {
+                CLASS_UNTRACKED
+            }
+        };
+        graph_unlock();
+        id
+    }
+
+    /// Returns true if `target` is reachable from `start` in `GRAPH.edges`.
+    fn reachable(inner: &GraphInner, start: usize, target: usize) -> bool {
+        let mut visited: u128 = 1u128 << start;
+        let mut frontier: u128 = inner.edges[start];
+        while frontier != 0 {
+            if (frontier & (1u128 << target)) != 0 {
+                return true;
+            }
+            let next_bit = frontier.trailing_zeros() as usize;
+            frontier &= !(1u128 << next_bit);
+            if (visited & (1u128 << next_bit)) == 0 {
+                visited |= 1u128 << next_bit;
+                frontier |= inner.edges[next_bit] & !visited;
+            }
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn check_can_sleep(ctx: &'static str, action: &'static str) {
+        if !gdt::gs_ready() || smp::is_panicking() || gdt::current_ptr() == 0 {
+            return;
+        }
+        let pc = gdt::percpu();
+        let depth = pc.atomic_depth.load(Ordering::Relaxed);
+        let irqs = cpu::irqs_enabled();
+        let in_irq = gdt::in_irq();
+        if depth > 0 || !irqs || in_irq {
+            let held_class = if pc.lock_depth > 0 {
+                let c = pc.lock_stack[(pc.lock_depth - 1) as usize].0 & CLASS_MASK;
+                if (c as usize) < MAX_CLASSES - 1 {
+                    unsafe { (*GRAPH.inner.get()).names[c as usize] }
+                } else {
+                    "<untracked>"
+                }
+            } else {
+                "<none>"
+            };
+            panic!(
+                "lockdep: {} attempted in atomic context at {} on CPU {} (atomic_depth={}, irqs={}, in_irq={}, top_lock={})",
+                action, ctx, gdt::cpu_id_safe(), depth, irqs, in_irq, held_class
+            );
+        }
+    }
+
+    #[inline]
+    pub fn atomic_enter() {
+        if gdt::gs_ready() {
+            gdt::percpu().atomic_depth.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn atomic_exit() {
+        if gdt::gs_ready() {
+            gdt::percpu().atomic_depth.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn lock_enter(name: &'static str, addr: usize, is_read: bool) {
+        if !gdt::gs_ready() { return }
+        let irq = cpu::irq_save();
+        let pc = gdt::percpu();
+        pc.atomic_depth.fetch_add(1, Ordering::Relaxed);
+        if smp::is_panicking() {
+            cpu::irq_restore(irq);
+            return;
+        }
+        let cid = class_id_for(name);
+        let depth = pc.lock_depth as usize;
+        // 1. Detect immediate same-address self-deadlock before we spin forever.
+        for i in 0..depth {
+            let (entry_tag, entry_addr) = pc.lock_stack[i];
+            if entry_addr == addr {
+                let prev_read = (entry_tag & READ_BIT) != 0;
+                if !(is_read && prev_read) {
+                    cpu::irq_restore(irq);
+                    panic!(
+                        "lockdep: recursive self-deadlock on {} (addr={:#x}, read={}, prev_read={}) on CPU {}",
+                        name, addr, is_read, prev_read, gdt::cpu_id_safe()
+                    );
+                }
+            }
+        }
+        // 2. Check & record directed edges (held_class -> cid) in lock order DAG.
+        // Only record edges in task context (outside hardware IRQs, which run
+        // asynchronously on top of arbitrary non-IRQ locks).
+        if cid != CLASS_UNTRACKED && !gdt::in_irq() && depth > 0 {
+            let mut inversion: Option<&'static str> = None;
+            graph_lock();
+            unsafe {
+                let inner = &mut *GRAPH.inner.get();
+                for i in 0..depth {
+                    let prev_cid = pc.lock_stack[i].0 & CLASS_MASK;
+                    if prev_cid == CLASS_UNTRACKED || prev_cid == cid { continue }
+                    let edge_bit = 1u128 << (cid as usize);
+                    if (inner.edges[prev_cid as usize] & edge_bit) == 0 {
+                        if reachable(inner, cid as usize, prev_cid as usize) {
+                            inversion = Some(inner.names[prev_cid as usize]);
+                            break;
+                        }
+                        inner.edges[prev_cid as usize] |= edge_bit;
+                    }
+                }
+            }
+            graph_unlock();
+            if let Some(prev_name) = inversion {
+                cpu::irq_restore(irq);
+                panic!(
+                    "lockdep: AB-BA lock order inversion on CPU {}: acquiring {} while holding {} (reverse order already observed!)",
+                    gdt::cpu_id_safe(), name, prev_name
+                );
+            }
+        }
+        if depth < pc.lock_stack.len() {
+            let tag = cid | if is_read { READ_BIT } else { 0 };
+            pc.lock_stack[depth] = (tag, addr);
+            pc.lock_depth = (depth + 1) as u8;
+        }
+        cpu::irq_restore(irq);
+    }
+
+    pub fn lock_exit(addr: usize) {
+        if !gdt::gs_ready() { return }
+        let irq = cpu::irq_save();
+        let pc = gdt::percpu();
+        pc.atomic_depth.fetch_sub(1, Ordering::Relaxed);
+        let depth = pc.lock_depth as usize;
+        // Search from top of stack so out-of-order drops stay balanced.
+        for i in (0..depth).rev() {
+            if pc.lock_stack[i].1 == addr {
+                for j in i..depth - 1 {
+                    pc.lock_stack[j] = pc.lock_stack[j + 1];
+                }
+                pc.lock_depth = (depth - 1) as u8;
+                break;
+            }
+        }
+        cpu::irq_restore(irq);
+    }
+}
+
 pub struct SpinLock<T: ?Sized> {
     locked: AtomicBool,
     holder: AtomicU32,
@@ -70,6 +328,8 @@ impl<T: ?Sized> SpinLock<T> {
     #[inline]
     pub fn lock(&self) -> SpinGuard<'_, T> {
         let irq = cpu::irq_save();
+        #[cfg(feature = "lockdep")]
+        lockdep::lock_enter(core::any::type_name::<T>(), self as *const Self as *const () as usize, false);
         if self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
             let mut spins = 0u32;
             let mut start_tsc = 0u64;
@@ -89,6 +349,8 @@ impl<T: ?Sized> SpinLock<T> {
         let irq = cpu::irq_save();
         if self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
             self.holder.store(crate::arch::gdt::cpu_id_safe(), Ordering::Relaxed);
+            #[cfg(feature = "lockdep")]
+            lockdep::lock_enter(core::any::type_name::<T>(), self as *const Self as *const () as usize, false);
             Some(SpinGuard { lock: self, irq })
         } else { cpu::irq_restore(irq); None }
     }
@@ -105,6 +367,8 @@ impl<T: ?Sized> DerefMut for SpinGuard<'_, T> { fn deref_mut(&mut self) -> &mut 
 impl<T: ?Sized> Drop for SpinGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
+        #[cfg(feature = "lockdep")]
+        lockdep::lock_exit(self.lock as *const SpinLock<T> as *const () as usize);
         self.lock.holder.store(UNHELD, Ordering::Relaxed);
         self.lock.locked.store(false, Ordering::Release);
         cpu::irq_restore(self.irq);
@@ -142,6 +406,8 @@ impl<T: ?Sized> RawSpinLock<T> {
     pub fn lock(&self) -> RawSpinGuard<'_, T> {
         #[cfg(debug_assertions)]
         if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        #[cfg(feature = "lockdep")]
+        lockdep::lock_enter(core::any::type_name::<T>(), self as *const Self as *const () as usize, false);
         if self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
             let mut spins = 0u32;
             let mut start_tsc = 0u64;
@@ -164,6 +430,8 @@ impl<T: ?Sized> DerefMut for RawSpinGuard<'_, T> { fn deref_mut(&mut self) -> &m
 impl<T: ?Sized> Drop for RawSpinGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
+        #[cfg(feature = "lockdep")]
+        lockdep::lock_exit(self.lock as *const RawSpinLock<T> as *const () as usize);
         self.lock.holder.store(UNHELD, Ordering::Relaxed);
         self.lock.locked.store(false, Ordering::Release);
     }
@@ -208,6 +476,8 @@ impl<T: ?Sized> RawRwLock<T> {
     pub fn read(&self) -> RawRwReadGuard<'_, T> {
         #[cfg(debug_assertions)]
         if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        #[cfg(feature = "lockdep")]
+        lockdep::lock_enter(core::any::type_name::<T>(), self as *const Self as *const () as usize, true);
         let s = self.state.load(Ordering::Relaxed);
         if s >= 0 && self.state.compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
             return RawRwReadGuard { lock: self };
@@ -228,6 +498,8 @@ impl<T: ?Sized> RawRwLock<T> {
     pub fn write(&self) -> RawRwWriteGuard<'_, T> {
         #[cfg(debug_assertions)]
         if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        #[cfg(feature = "lockdep")]
+        lockdep::lock_enter(core::any::type_name::<T>(), self as *const Self as *const () as usize, false);
         if self.state.compare_exchange_weak(0, -1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
             self.writer.store(crate::arch::gdt::cpu_id_safe(), Ordering::Relaxed);
             return RawRwWriteGuard { lock: self };
@@ -249,13 +521,20 @@ impl<T: ?Sized> RawRwLock<T> {
 }
 impl<T: ?Sized> Deref for RawRwReadGuard<'_, T> { type Target = T; #[inline] fn deref(&self) -> &T { unsafe { &*self.lock.data.get() } } }
 impl<T: ?Sized> Drop for RawRwReadGuard<'_, T> {
-    #[inline] fn drop(&mut self) { self.lock.state.fetch_sub(1, Ordering::Release); }
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(feature = "lockdep")]
+        lockdep::lock_exit(self.lock as *const RawRwLock<T> as *const () as usize);
+        self.lock.state.fetch_sub(1, Ordering::Release);
+    }
 }
 impl<T: ?Sized> Deref for RawRwWriteGuard<'_, T> { type Target = T; #[inline] fn deref(&self) -> &T { unsafe { &*self.lock.data.get() } } }
 impl<T: ?Sized> DerefMut for RawRwWriteGuard<'_, T> { #[inline] fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.lock.data.get() } } }
 impl<T: ?Sized> Drop for RawRwWriteGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
+        #[cfg(feature = "lockdep")]
+        lockdep::lock_exit(self.lock as *const RawRwLock<T> as *const () as usize);
         self.lock.writer.store(UNHELD, Ordering::Relaxed);
         self.lock.state.store(0, Ordering::Release);
     }
@@ -295,6 +574,8 @@ impl BrLock {
             }
             self.readers[slot].0.fetch_add(1, Ordering::SeqCst);
             if self.writer.0.load(Ordering::SeqCst) == 0 {
+                #[cfg(feature = "lockdep")]
+                lockdep::atomic_enter();
                 return BrReadGuard { lock: self, slot };
             }
             self.readers[slot].0.fetch_sub(1, Ordering::SeqCst);
@@ -320,18 +601,24 @@ impl BrLock {
                 check_spin_timeout("BrLock::write_drain", c as u32, addr, &mut spins, &mut start_tsc);
             }
         }
+        #[cfg(feature = "lockdep")]
+        lockdep::atomic_enter();
         BrWriteGuard { lock: self }
     }
 }
 impl Drop for BrReadGuard<'_> {
     #[inline]
     fn drop(&mut self) {
+        #[cfg(feature = "lockdep")]
+        lockdep::atomic_exit();
         self.lock.readers[self.slot].0.fetch_sub(1, Ordering::Release);
     }
 }
 impl Drop for BrWriteGuard<'_> {
     #[inline]
     fn drop(&mut self) {
+        #[cfg(feature = "lockdep")]
+        lockdep::atomic_exit();
         self.lock.writer.0.store(0, Ordering::Release);
     }
 }
@@ -399,6 +686,8 @@ impl<T> LazyBrRwLock<T> {
             }
             unsafe { (*counter).fetch_add(1, Ordering::SeqCst) };
             if self.writer.load(Ordering::SeqCst) == 0 {
+                #[cfg(feature = "lockdep")]
+                lockdep::atomic_enter();
                 return LazyBrReadGuard { lock: self, counter };
             }
             unsafe { (*counter).fetch_sub(1, Ordering::SeqCst) };
@@ -431,6 +720,8 @@ impl<T> LazyBrRwLock<T> {
                 }
             }
         }
+        #[cfg(feature = "lockdep")]
+        lockdep::atomic_enter();
         LazyBrWriteGuard { lock: self }
     }
     #[inline] pub fn write(&self) -> LazyBrWriteGuard<'_, T> { self.lock() }
@@ -447,12 +738,22 @@ impl<T> Drop for LazyBrRwLock<T> {
 }
 impl<T> Deref for LazyBrReadGuard<'_, T> { type Target = T; #[inline] fn deref(&self) -> &T { unsafe { &*self.lock.data.get() } } }
 impl<T> Drop for LazyBrReadGuard<'_, T> {
-    #[inline] fn drop(&mut self) { unsafe { (*self.counter).fetch_sub(1, Ordering::Release) }; }
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(feature = "lockdep")]
+        lockdep::atomic_exit();
+        unsafe { (*self.counter).fetch_sub(1, Ordering::Release) };
+    }
 }
 impl<T> Deref for LazyBrWriteGuard<'_, T> { type Target = T; #[inline] fn deref(&self) -> &T { unsafe { &*self.lock.data.get() } } }
 impl<T> DerefMut for LazyBrWriteGuard<'_, T> { #[inline] fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.lock.data.get() } } }
 impl<T> Drop for LazyBrWriteGuard<'_, T> {
-    #[inline] fn drop(&mut self) { self.lock.writer.store(0, Ordering::Release); }
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(feature = "lockdep")]
+        lockdep::atomic_exit();
+        self.lock.writer.store(0, Ordering::Release);
+    }
 }
 
 /// Sleeping mutex for locks held across blocking I/O (e.g. ext4 metadata & JBD2
@@ -462,6 +763,7 @@ impl<T> Drop for LazyBrWriteGuard<'_, T> {
 /// the scheduler is up or when called with IRQs disabled (e.g. panic/shutdown).
 pub struct SleepMutex<T: ?Sized> {
     locked: AtomicBool,
+    waiters: AtomicU32,
     wq: crate::task::wait::WaitQueue,
     data: UnsafeCell<T>,
 }
@@ -476,6 +778,7 @@ impl<T> SleepMutex<T> {
     pub const fn new(v: T) -> Self {
         Self {
             locked: AtomicBool::new(false),
+            waiters: AtomicU32::new(0),
             wq: crate::task::wait::WaitQueue::new(),
             data: UnsafeCell::new(v),
         }
@@ -496,6 +799,7 @@ impl<T: ?Sized> SleepMutex<T> {
     }
     #[inline]
     pub fn lock(&self) -> SleepMutexGuard<'_, T> {
+        might_sleep("SleepMutex::lock");
         if self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
             return SleepMutexGuard { lock: self };
         }
@@ -505,9 +809,11 @@ impl<T: ?Sized> SleepMutex<T> {
                 return SleepMutexGuard { lock: self };
             }
             if can_sleep {
+                self.waiters.fetch_add(1, Ordering::SeqCst);
                 crate::task::wait::wait_uninterruptible(&[&self.wq], || {
                     self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()
                 });
+                self.waiters.fetch_sub(1, Ordering::Release);
                 return SleepMutexGuard { lock: self };
             } else {
                 cpu::pause();
@@ -523,9 +829,12 @@ impl<T: ?Sized> DerefMut for SleepMutexGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.lock.data.get() } }
 }
 impl<T: ?Sized> Drop for SleepMutexGuard<'_, T> {
+    #[inline]
     fn drop(&mut self) {
-        self.lock.locked.store(false, Ordering::Release);
-        self.lock.wq.wake_all();
+        self.lock.locked.store(false, Ordering::SeqCst);
+        if self.lock.waiters.load(Ordering::SeqCst) != 0 {
+            self.lock.wq.wake_all();
+        }
     }
 }
 

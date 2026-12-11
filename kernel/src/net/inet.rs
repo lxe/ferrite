@@ -154,7 +154,7 @@ fn loop_listener_find_in(ns: &crate::ns::NetNs, addr: Ipv4Address, port: u16) ->
     };
     let mut found = None;
     ls.retain(|(ep, w)| {
-        let Some(s) = w.upgrade() else { return false };
+        if w.strong_count() == 0 { return false }
         if found.is_none() && ep.port == port {
             let addr_ok = match ep.addr {
                 None => true,
@@ -163,7 +163,13 @@ fn loop_listener_find_in(ns: &crate::ns::NetNs, addr: Ipv4Address, port: u16) ->
                 _ => false,
             };
             if addr_ok {
-                found = Some(s);
+                // Only upgrade the single matching entry; storing it in `found`
+                // guarantees `Sock::drop` can never fire while `ls` is held.
+                if let Some(s) = w.upgrade() {
+                    found = Some(s);
+                } else {
+                    return false;
+                }
             }
         }
         true

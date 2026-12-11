@@ -18,6 +18,7 @@ run_suite "Networking / DHCP / DNS / netconsole"        bash -c './scripts/dhcp-
 run_suite "ext4 + JBD2 journaling (ext4-jbd2-smoke.sh)"   ./scripts/ext4-jbd2-smoke.sh
 run_suite "USB xHCI I/O (usb-io-smoke.sh)"                ./scripts/usb-io-smoke.sh
 run_suite "CUDA/glibc ABI smoke (cuda-smoke.sh)"          ./scripts/cuda-smoke.sh
+run_suite "8-CPU SMP chaos + lockdep (smp-stress.sh)"     ./scripts/smp-stress.sh
 
 echo "========================================"
 echo "[test-all] ALL SUITES PASSED"
