@@ -41,9 +41,10 @@ swaynag \
   --button-padding 4 \
   --button-gap 6 \
   -s "Hide" \
+  -B "AGY" "foot sh -lc 'cd ~/ferrite 2>/dev/null; agy -c; exec zsh'" \
   -B "Terminal" "foot" \
   -B "Helium" "helium-ferrite" \
   -B "Apps" "fuzzel" \
-  -m "Super+Enter / C-A-T: Term  |  Super+B: Helium  |  Super+D: Apps  |  Alt+Tab: Switch  |  Super+Left/Right: Snap  |  Super+Q: Close  |  Super+/: Bar" \
+  -m "Super+A: AGY  |  Super+Enter / C-A-T: Term  |  Super+B: Helium  |  Super+D: Apps  |  Alt+Tab: Switch  |  Super+Left/Right: Snap  |  Super+Q: Close" \
   >/dev/null 2>&1 &
 echo "$!" > "$PIDFILE"

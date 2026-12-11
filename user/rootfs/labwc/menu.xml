@@ -4,6 +4,9 @@
     <item label="Terminal (foot)">
       <action name="Execute" command="foot"/>
     </item>
+    <item label="Antigravity (resume)">
+      <action name="Execute" command="foot sh -lc 'cd ~/ferrite 2>/dev/null; agy -c; exec zsh'"/>
+    </item>
     <item label="Browser (Helium)">
       <action name="Execute" command="helium-ferrite"/>
     </item>

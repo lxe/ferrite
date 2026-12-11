@@ -56,6 +56,13 @@
     <keybind key="C-A-b">
       <action name="Execute" command="helium-ferrite"/>
     </keybind>
+    <!-- Antigravity CLI (resume latest session in ~/ferrite) -->
+    <keybind key="W-a">
+      <action name="Execute" command="foot sh -lc 'cd &quot;$HOME/ferrite&quot; 2&gt;/dev/null; agy -c; exec zsh'"/>
+    </keybind>
+    <keybind key="C-A-a">
+      <action name="Execute" command="foot sh -lc 'cd &quot;$HOME/ferrite&quot; 2&gt;/dev/null; agy -c; exec zsh'"/>
+    </keybind>
     <!-- Toggle on-screen shortcut bar -->
     <keybind key="W-slash">
       <action name="Execute" command="/etc/xdg/labwc/ferrite-bar toggle"/>
