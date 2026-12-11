@@ -15,6 +15,9 @@ const DEADLOCK_TIMEOUT_MS: u64 = 5_000;
 #[inline(never)]
 fn deadlock_panic(kind: &'static str, holder: u32, lock_addr: usize) -> ! {
     let me = crate::arch::gdt::cpu_id_safe();
+    if holder != me && holder < crate::arch::smp::online_cpus() {
+        crate::time::capture_cpu_nmi(holder as usize);
+    }
     panic!("{} deadlock on CPU {} (held by CPU {}, lock={:#x})", kind, me, holder, lock_addr);
 }
 
@@ -41,6 +44,17 @@ fn check_spin_timeout(kind: &'static str, holder: u32, lock_addr: usize, spins: 
 #[inline(never)]
 fn irq_lock_panic() -> ! {
     panic!("RawSpinLock acquired in IRQ context on CPU {}", crate::arch::gdt::cpu_id_safe());
+}
+
+#[cfg(feature = "lockdep")]
+static IN_EARLY_INIT: AtomicBool = AtomicBool::new(false);
+
+#[inline(always)]
+pub fn set_early_init(v: bool) {
+    #[cfg(feature = "lockdep")]
+    IN_EARLY_INIT.store(v, Ordering::Release);
+    #[cfg(not(feature = "lockdep"))]
+    let _ = v;
 }
 
 /// Assert that the current context is allowed to sleep (no spinlocks/rwlocks
@@ -179,7 +193,7 @@ mod lockdep {
     #[cold]
     #[inline(never)]
     pub fn check_can_sleep(ctx: &'static str, action: &'static str) {
-        if !gdt::gs_ready() || smp::is_panicking() || gdt::current_ptr() == 0 {
+        if !gdt::gs_ready() || smp::is_panicking() || gdt::current_ptr() == 0 || super::IN_EARLY_INIT.load(Ordering::Acquire) {
             return;
         }
         let pc = gdt::percpu();

@@ -2,7 +2,7 @@
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use crate::arch::{cpu, gdt, smp};
 use crate::arch::trap::TrapFrame;
 use crate::errno::*;
@@ -86,7 +86,10 @@ static SD_PCID: AtomicU16 = AtomicU16::new(0);
 static SD_START: AtomicU64 = AtomicU64::new(0);
 static SD_END: AtomicU64 = AtomicU64::new(0);
 static SD_GEN: AtomicU64 = AtomicU64::new(0);
-static SD_PENDING: AtomicU32 = AtomicU32::new(0);
+/// Per-CPU ACK bitmask for the active TLB shootdown / membarrier IPI.
+/// Using a bitmask instead of a shared counter is idempotent (immune to
+/// duplicate-IPI underflow) and pinpoints the exact un-acked CPU(s) on timeout.
+static SD_PENDING_MASK: AtomicU64 = AtomicU64::new(0);
 
 /// Handle `TLB_SHOOTDOWN_VEC` IPI (runs in IRQ context with IRQs disabled).
 pub fn tlb_shootdown_ipi() {
@@ -115,7 +118,8 @@ pub fn tlb_shootdown_ipi() {
             }
         }
     }
-    SD_PENDING.fetch_sub(1, Ordering::AcqRel);
+    let my_bit = 1u64 << gdt::cpu_id();
+    SD_PENDING_MASK.fetch_and(!my_bit, Ordering::AcqRel);
 }
 
 /// Synchronize all target CPUs via serializing IPI (for `sys_membarrier`).
@@ -136,7 +140,7 @@ pub fn membarrier_sync(private_only: bool) {
     };
     if targets == 0 { return }
     SD_PML4.store(0, Ordering::Release);
-    SD_PENDING.store(targets.count_ones(), Ordering::Release);
+    SD_PENDING_MASK.store(targets, Ordering::SeqCst);
     crate::irq::send_ipi_mask(targets, crate::irq::TLB_SHOOTDOWN_VEC);
     wait_sd_pending("membarrier", targets);
 }
@@ -145,7 +149,10 @@ pub fn membarrier_sync(private_only: bool) {
 fn wait_sd_pending(kind: &'static str, targets: u64) {
     let mut spins = 0u32;
     let mut start_tsc = 0u64;
-    while SD_PENDING.load(Ordering::Acquire) != 0 {
+    let mut retried = false;
+    loop {
+        let rem = SD_PENDING_MASK.load(Ordering::Acquire);
+        if rem == 0 { return }
         cpu::pause();
         spins = spins.wrapping_add(1);
         if (spins & 0x3ff) == 0 && !smp::is_panicking() {
@@ -154,11 +161,21 @@ fn wait_sd_pending(kind: &'static str, targets: u64) {
                 let now = cpu::rdtsc();
                 if start_tsc == 0 {
                     start_tsc = now;
-                } else if now.saturating_sub(start_tsc) > khz.saturating_mul(5_000) {
-                    panic!(
-                        "TLB shootdown ({}) timeout on CPU {}: targets={:#x} pending={}",
-                        kind, gdt::cpu_id_safe(), targets, SD_PENDING.load(Ordering::Relaxed)
-                    );
+                } else {
+                    let elapsed = now.saturating_sub(start_tsc);
+                    if !retried && elapsed > khz.saturating_mul(500) {
+                        retried = true;
+                        // Idempotent re-kick for any target CPU that missed/coalesced the IPI.
+                        crate::irq::send_ipi_mask(rem, crate::irq::TLB_SHOOTDOWN_VEC);
+                    } else if elapsed > khz.saturating_mul(3_000) {
+                        // Fire before SpinLock's 5s timeout and NMI-capture the stuck target CPU.
+                        let stuck_cpu = rem.trailing_zeros() as usize;
+                        crate::time::capture_cpu_nmi(stuck_cpu);
+                        panic!(
+                            "TLB shootdown ({}) timeout on CPU {}: targets={:#x} unacked={:#x} (first stuck CPU {})",
+                            kind, gdt::cpu_id_safe(), targets, rem, stuck_cpu
+                        );
+                    }
                 }
             }
         }
@@ -287,7 +304,7 @@ impl Mm {
         SD_START.store(start, Ordering::Relaxed);
         SD_END.store(end, Ordering::Relaxed);
         SD_GEN.store(new_gen, Ordering::Relaxed);
-        SD_PENDING.store(targets.count_ones(), Ordering::Release);
+        SD_PENDING_MASK.store(targets, Ordering::SeqCst);
         crate::irq::send_ipi_mask(targets, crate::irq::TLB_SHOOTDOWN_VEC);
         wait_sd_pending("shootdown", targets);
     }

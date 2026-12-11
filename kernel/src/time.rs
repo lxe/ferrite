@@ -237,6 +237,20 @@ pub fn print_watchdog_snapshot() {
     }
 }
 
+/// Send a diagnostic NMI to `cpu` and wait up to 100 ms for it to capture its
+/// RIP/RSP/RBP/RFLAGS and 12-frame backtrace (printed automatically on panic).
+pub fn capture_cpu_nmi(cpu: usize) {
+    if cpu >= crate::arch::smp::online_cpus() as usize { return }
+    if WATCHDOG_TARGET_CPU.compare_exchange(u32::MAX, cpu as u32, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+        WATCHDOG_DONE.store(false, Ordering::Release);
+        crate::irq::send_nmi(crate::arch::smp::apic_id_of(cpu));
+        let wait_end = now().saturating_add(100_000_000);
+        while !WATCHDOG_DONE.load(Ordering::Acquire) && now() < wait_end {
+            cpu::pause();
+        }
+    }
+}
+
 fn watchdog_check(now_ns: u64, my_cpu: usize) {
     if !WATCHDOG_ENABLED.load(Ordering::Relaxed) || crate::arch::smp::is_panicking() { return }
     let n = crate::arch::smp::online_cpus() as usize;

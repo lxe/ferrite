@@ -346,21 +346,64 @@ pub extern "C" fn os_unmap_kernel_space(va: *mut c_void, size: u64) {
 }
 
 // ---- locks ----
+struct NvSpinLock {
+    locked: AtomicBool,
+    holder: core::sync::atomic::AtomicU32,
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn os_alloc_spinlock(out: *mut *mut c_void) -> NvStatus {
-    unsafe { *out = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(AtomicBool::new(false))) as *mut c_void }; NV_OK
+    unsafe {
+        *out = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(NvSpinLock {
+            locked: AtomicBool::new(false),
+            holder: core::sync::atomic::AtomicU32::new(u32::MAX),
+        })) as *mut c_void;
+    }
+    NV_OK
 }
-#[unsafe(no_mangle)] pub unsafe extern "C" fn os_free_spinlock(l: *mut c_void) { drop(unsafe { alloc::boxed::Box::from_raw(l as *mut AtomicBool) }) }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn os_free_spinlock(l: *mut c_void) {
+    drop(unsafe { alloc::boxed::Box::from_raw(l as *mut NvSpinLock) })
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn os_acquire_spinlock(l: *mut c_void) -> u64 {
     let flags = cpu::irq_save();
-    let l = unsafe { &*(l as *const AtomicBool) };
-    while l.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { cpu::pause(); }
+    let lock = unsafe { &*(l as *const NvSpinLock) };
+    if lock.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        let mut spins = 0u32;
+        let mut start_tsc = 0u64;
+        while lock.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            while lock.locked.load(Ordering::Relaxed) {
+                cpu::pause();
+                spins = spins.wrapping_add(1);
+                if (spins & 0x3ff) == 0 && !crate::arch::smp::is_panicking() {
+                    let khz = crate::time::tsc_khz();
+                    if khz > 0 {
+                        let now = cpu::rdtsc();
+                        if start_tsc == 0 {
+                            start_tsc = now;
+                        } else if now.saturating_sub(start_tsc) > khz.saturating_mul(5_000) {
+                            let holder = lock.holder.load(Ordering::Relaxed);
+                            if holder < crate::arch::smp::online_cpus() {
+                                crate::time::capture_cpu_nmi(holder as usize);
+                            }
+                            panic!(
+                                "nv os_acquire_spinlock deadlock on CPU {} (held by CPU {}, lock={:#x})",
+                                crate::arch::gdt::cpu_id_safe(), holder, l as usize
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    lock.holder.store(crate::arch::gdt::cpu_id_safe(), Ordering::Relaxed);
     flags as u64
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn os_release_spinlock(l: *mut c_void, flags: u64) {
-    unsafe { &*(l as *const AtomicBool) }.store(false, Ordering::Release);
+    let lock = unsafe { &*(l as *const NvSpinLock) };
+    lock.holder.store(u32::MAX, Ordering::Relaxed);
+    lock.locked.store(false, Ordering::Release);
     cpu::irq_restore(flags != 0);
 }
 

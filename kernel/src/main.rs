@@ -254,6 +254,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
 }
 
 fn start_init(path: &[u8]) {
+    sync::set_early_init(true);
     let t = task::exec::spawn_init(path);
     // run execve on behalf of init, from the boot context
     let saved = arch::gdt::percpu().current;
@@ -280,6 +281,7 @@ fn start_init(path: &[u8]) {
     }
     t.prime(&frame);
     arch::gdt::percpu().current = saved;
+    sync::set_early_init(false);
     task::sched::release_cpu_state(&t);
     mm::vm::switch_to_kernel_mm();
     task::sched::wake(&t);

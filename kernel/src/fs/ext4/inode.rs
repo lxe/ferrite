@@ -1435,17 +1435,21 @@ impl Inode for Ext4Inode {
     fn lookup(&self, name: &[u8]) -> KResult<Arc<dyn Inode>> {
         let _ps = crate::prof::span(crate::prof::P::Ext4Lookup);
         if !self.is_dir() { return Err(ENOTDIR); }
-        {
+        let cached = {
             let d = self.dentries.read();
-            if let Some(&cached) = d.get(name) {
-                return match cached {
-                    Some(ino) => Ok(self.fs.load_inode(ino)? as Arc<dyn Inode>),
-                    None => Err(ENOENT),
-                };
-            }
-            if self.dir_complete.load(Ordering::Acquire) {
+            if let Some(&c) = d.get(name) {
+                Some(c)
+            } else if self.dir_complete.load(Ordering::Acquire) {
                 return Err(ENOENT);
+            } else {
+                None
             }
+        };
+        if let Some(c) = cached {
+            return match c {
+                Some(ino) => Ok(self.fs.load_inode(ino)? as Arc<dyn Inode>),
+                None => Err(ENOENT),
+            };
         }
         let found = self.find_dir_entry(name)?.map(|(ino, _, _, _)| ino);
         self.dentry_set(name, found);

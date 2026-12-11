@@ -76,9 +76,20 @@ pub fn send_init_ipi(apic_id: u32) {
 pub fn send_sipi(apic_id: u32, page: u8) {
     unsafe { wrmsr(X2APIC_ICR, ((apic_id as u64) << 32) | (0b110 << 8) | (1 << 14) | page as u64) }
 }
+/// Intel SDM Vol 3A §10.12.9: `WRMSR` to x2APIC ICR (0x830) is weakly ordered
+/// and NOT a serializing instruction. Issue `mfence; lfence` (Linux
+/// `weak_wrmsr_fence()`) so all prior memory stores (e.g. page-table updates
+/// and `SD_PENDING_MASK`) are globally visible before any remote core receives
+/// the IPI.
+#[inline(always)]
+fn x2apic_wrmsr_fence() {
+    unsafe { core::arch::asm!("mfence; lfence", options(nostack, preserves_flags)) };
+}
+
 /// Send a fixed-delivery IPI of `vec` to `apic_id`.
 #[inline]
 pub fn send_ipi(apic_id: u32, vec: u8) {
+    x2apic_wrmsr_fence();
     unsafe { wrmsr(X2APIC_ICR, ((apic_id as u64) << 32) | (1 << 14) | vec as u64) }
 }
 /// Send a fixed-delivery IPI of `vec` to every logical CPU in `cpu_mask`.
@@ -140,20 +151,23 @@ pub fn send_ipi_mask(cpu_mask: u64, vec: u8) {
             if ret >= 0 { return }
         }
     }
+    x2apic_wrmsr_fence();
     let mut m = cpu_mask;
     while m != 0 {
         let c = m.trailing_zeros() as usize;
         m &= m - 1;
-        send_ipi(crate::arch::smp::apic_id_of(c), vec);
+        unsafe { wrmsr(X2APIC_ICR, ((crate::arch::smp::apic_id_of(c) as u64) << 32) | (1 << 14) | vec as u64) };
     }
 }
 /// Send an NMI to all other CPUs (used by panic to freeze the system).
 pub fn send_nmi_others() {
+    x2apic_wrmsr_fence();
     // Shorthand 0b11 = all excluding self, delivery mode 0b100 = NMI, level = assert
     unsafe { wrmsr(X2APIC_ICR, (0b11 << 18) | (0b100 << 8) | (1 << 14)) }
 }
 /// Send a targeted NMI to a specific CPU's APIC ID (used by the hard-lockup watchdog).
 pub fn send_nmi(apic_id: u32) {
+    x2apic_wrmsr_fence();
     unsafe { wrmsr(X2APIC_ICR, ((apic_id as u64) << 32) | (0b100 << 8) | (1 << 14)) }
 }
 
