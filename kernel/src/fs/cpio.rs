@@ -95,6 +95,31 @@ fn decompress_zstd(src: &[u8]) -> KResult<Vec<u8>> {
     Ok(out)
 }
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            c = if (c & 1) != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            j += 1;
+        }
+        t[i] = c;
+        i += 1;
+    }
+    t
+};
+
+#[inline]
+fn crc32_update(crc: u32, data: &[u8]) -> u32 {
+    let mut c = !crc;
+    for &b in data {
+        c = CRC32_TABLE[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
+    }
+    !c
+}
+
 fn decompress_gzip(src: &[u8]) -> KResult<Vec<u8>> {
     use miniz_oxide::inflate::stream::{inflate, InflateState};
     use miniz_oxide::{DataFormat, MZFlush, MZStatus};
@@ -120,17 +145,29 @@ fn decompress_gzip(src: &[u8]) -> KResult<Vec<u8>> {
             while o < s.len() && s[o] != 0 { o += 1; }
             o += 1;
         }
-        if flg & 0x02 != 0 { o += 2; } // FHCRC
         if o > s.len() { return Err(EINVAL) }
+        if flg & 0x02 != 0 { // FHCRC (RFC 1952 §2.3.1.2: low 16 bits of CRC32 over header bytes)
+            if o + 2 > s.len() { return Err(EINVAL) }
+            let want = u16::from_le_bytes([s[o], s[o + 1]]);
+            let got = (crc32_update(0, &s[..o]) & 0xffff) as u16;
+            if want != got {
+                crate::println!("initramfs: gzip FHCRC mismatch ({want:#06x} != {got:#06x})");
+                return Err(EINVAL);
+            }
+            o += 2;
+        }
         s = &s[o..];
 
         let mut state = InflateState::new_boxed(DataFormat::Raw);
         let mut member_out = 0u32;
+        let mut member_crc = 0u32;
         loop {
             let res = inflate(&mut state, s, &mut chunk, MZFlush::None);
             s = &s[res.bytes_consumed..];
             if res.bytes_written > 0 {
-                out.extend_from_slice(&chunk[..res.bytes_written]);
+                let produced = &chunk[..res.bytes_written];
+                member_crc = crc32_update(member_crc, produced);
+                out.extend_from_slice(produced);
                 member_out = member_out.wrapping_add(res.bytes_written as u32);
             }
             match res.status {
@@ -145,6 +182,11 @@ fn decompress_gzip(src: &[u8]) -> KResult<Vec<u8>> {
         }
         // RFC 1952 8-byte trailer: CRC32 (4 bytes) + ISIZE mod 2^32 (4 bytes)
         if s.len() < 8 { return Err(EINVAL) }
+        let crc_want = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        if crc_want != member_crc {
+            crate::println!("initramfs: gzip CRC32 mismatch ({crc_want:#010x} != {member_crc:#010x})");
+            return Err(EINVAL);
+        }
         let isize_want = u32::from_le_bytes([s[4], s[5], s[6], s[7]]);
         if isize_want != member_out {
             crate::println!("initramfs: gzip ISIZE mismatch ({isize_want} != {member_out})");

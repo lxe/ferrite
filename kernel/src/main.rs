@@ -142,8 +142,9 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     console::port80(0x30);
     pci::init(bi.rsdp, &bi.low[..bi.nlow]);
     let (np, nf) = mm::frame::stats();
-    println!("ferrite: {} MiB RAM ({} MiB free), TSC {} MHz, {} CPU(s), cmdline '{}'",
-        np * 4 / 1024, nf * 4 / 1024, time::tsc_khz() / 1000, cpus.len().max(1), bi.cmdline);
+    println!("ferrite: {} MiB RAM ({} MiB free), TSC {} MHz, {} CPU(s)",
+        np * 4 / 1024, nf * 4 / 1024, time::tsc_khz() / 1000, cpus.len().max(1));
+    println!("cmdline: {}", bi.cmdline);
 
     // root filesystem: tmpfs + initramfs
     let root = fs::tmpfs::TmpDir::new_root();
