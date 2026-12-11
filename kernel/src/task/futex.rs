@@ -53,12 +53,23 @@ pub fn wait(addr: u64, val: u32, deadline: Option<u64>, bitset: u32, private: bo
     let _ = uaccess::read::<u32>(addr)?;
     let w = Arc::new(Waiter { task: current_arc(), bitset, woken: AtomicBool::new(false) });
     let bi = bucket_idx(k);
-    {
-        let mut b = BUCKETS[bi].0.lock();
-        // compare while holding the bucket lock so a waker cannot slip in between
-        let cur: u32 = uaccess::read(addr)?;
-        if cur != val { return Err(EAGAIN) }
-        bucket_push(&mut b, k, w.clone());
+    loop {
+        let mut faulted = false;
+        {
+            let mut b = BUCKETS[bi].0.lock();
+            // Compare under bucket lock with NOFAULT copy so #PF/mm.inner can NEVER run with IRQs off.
+            let mut raw = [0u8; 4];
+            if !uaccess::copy_from_user_nofault(&mut raw, addr) {
+                faulted = true;
+            } else {
+                let cur = u32::from_ne_bytes(raw);
+                if cur != val { return Err(EAGAIN) }
+                bucket_push(&mut b, k, w.clone());
+            }
+        }
+        if !faulted { break }
+        // Page was concurrently evicted/COWed: re-fault with IRQs enabled and retry.
+        let _ = uaccess::read::<u32>(addr)?;
     }
     // No shared WaitQueue needed: `wake_key` wakes `w.task` directly via `sched::wake`.
     let r = wait_until(&[], deadline, || if w.woken.load(Ordering::Acquire) { Some(()) } else { None });
@@ -130,51 +141,74 @@ pub fn requeue(addr: u64, n_wake: u32, n_requeue: u32, addr2: u64, cmp: Option<u
     let bi1 = bucket_idx(k1);
     let bi2 = bucket_idx(k2);
     let mut woken = Vec::new();
-    let moved_cnt: usize;
-    if bi1 == bi2 {
-        let mut b = BUCKETS[bi1].0.lock();
-        if let Some(c) = cmp { let v: u32 = uaccess::read(addr)?; if v != c { return Err(EAGAIN) } }
-        let mut moved = Vec::new();
-        if let Some(pos) = b.iter().position(|(ek, _)| *ek == k1) {
-            let v = &mut b[pos].1;
-            let nw = (n_wake as usize).min(v.len());
-            woken.extend(v.drain(..nw));
-            let nr = (n_requeue as usize).min(v.len());
-            moved.extend(v.drain(..nr));
-            if v.is_empty() { b.swap_remove(pos); }
-        }
-        moved_cnt = moved.len();
-        if moved_cnt > 0 {
-            if let Some(pos) = b.iter().position(|(ek, _)| *ek == k2) {
-                b[pos].1.extend(moved);
-            } else {
-                b.push((k2, moved));
+    let mut moved_cnt = 0usize;
+    loop {
+        let mut faulted = false;
+        if bi1 == bi2 {
+            let mut b = BUCKETS[bi1].0.lock();
+            if let Some(c) = cmp {
+                let mut raw = [0u8; 4];
+                if !uaccess::copy_from_user_nofault(&mut raw, addr) {
+                    faulted = true;
+                } else if u32::from_ne_bytes(raw) != c {
+                    return Err(EAGAIN);
+                }
+            }
+            if !faulted {
+                let mut moved = Vec::new();
+                if let Some(pos) = b.iter().position(|(ek, _)| *ek == k1) {
+                    let v = &mut b[pos].1;
+                    let nw = (n_wake as usize).min(v.len());
+                    woken.extend(v.drain(..nw));
+                    let nr = (n_requeue as usize).min(v.len());
+                    moved.extend(v.drain(..nr));
+                    if v.is_empty() { b.swap_remove(pos); }
+                }
+                moved_cnt = moved.len();
+                if moved_cnt > 0 {
+                    if let Some(pos) = b.iter().position(|(ek, _)| *ek == k2) {
+                        b[pos].1.extend(moved);
+                    } else {
+                        b.push((k2, moved));
+                    }
+                }
+            }
+        } else {
+            // Lock in canonical bucket index order to prevent AB-BA deadlocks.
+            let (lo, hi) = if bi1 < bi2 { (bi1, bi2) } else { (bi2, bi1) };
+            let mut g_lo = BUCKETS[lo].0.lock();
+            let mut g_hi = BUCKETS[hi].0.lock();
+            let (b1, b2) = if bi1 < bi2 { (&mut *g_lo, &mut *g_hi) } else { (&mut *g_hi, &mut *g_lo) };
+            if let Some(c) = cmp {
+                let mut raw = [0u8; 4];
+                if !uaccess::copy_from_user_nofault(&mut raw, addr) {
+                    faulted = true;
+                } else if u32::from_ne_bytes(raw) != c {
+                    return Err(EAGAIN);
+                }
+            }
+            if !faulted {
+                let mut moved = Vec::new();
+                if let Some(pos) = b1.iter().position(|(ek, _)| *ek == k1) {
+                    let v = &mut b1[pos].1;
+                    let nw = (n_wake as usize).min(v.len());
+                    woken.extend(v.drain(..nw));
+                    let nr = (n_requeue as usize).min(v.len());
+                    moved.extend(v.drain(..nr));
+                    if v.is_empty() { b1.swap_remove(pos); }
+                }
+                moved_cnt = moved.len();
+                if moved_cnt > 0 {
+                    if let Some(pos) = b2.iter().position(|(ek, _)| *ek == k2) {
+                        b2[pos].1.extend(moved);
+                    } else {
+                        b2.push((k2, moved));
+                    }
+                }
             }
         }
-    } else {
-        // Lock in canonical bucket index order to prevent AB-BA deadlocks.
-        let (lo, hi) = if bi1 < bi2 { (bi1, bi2) } else { (bi2, bi1) };
-        let mut g_lo = BUCKETS[lo].0.lock();
-        let mut g_hi = BUCKETS[hi].0.lock();
-        let (b1, b2) = if bi1 < bi2 { (&mut *g_lo, &mut *g_hi) } else { (&mut *g_hi, &mut *g_lo) };
-        if let Some(c) = cmp { let v: u32 = uaccess::read(addr)?; if v != c { return Err(EAGAIN) } }
-        let mut moved = Vec::new();
-        if let Some(pos) = b1.iter().position(|(ek, _)| *ek == k1) {
-            let v = &mut b1[pos].1;
-            let nw = (n_wake as usize).min(v.len());
-            woken.extend(v.drain(..nw));
-            let nr = (n_requeue as usize).min(v.len());
-            moved.extend(v.drain(..nr));
-            if v.is_empty() { b1.swap_remove(pos); }
-        }
-        moved_cnt = moved.len();
-        if moved_cnt > 0 {
-            if let Some(pos) = b2.iter().position(|(ek, _)| *ek == k2) {
-                b2[pos].1.extend(moved);
-            } else {
-                b2.push((k2, moved));
-            }
-        }
+        if !faulted { break }
+        let _ = uaccess::read::<u32>(addr)?;
     }
     let woke = woken.len();
     for w in &woken { w.woken.store(true, Ordering::Release); sched::wake(&w.task); }

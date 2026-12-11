@@ -188,6 +188,7 @@ impl<T> DerefMut for CachePadded<T> {
 pub struct RawRwLock<T: ?Sized> {
     /// >= 0: active reader count; -1: held exclusively by a writer.
     state: AtomicI32,
+    writer: AtomicU32,
     data: UnsafeCell<T>,
 }
 unsafe impl<T: ?Sized + Send + Sync> Sync for RawRwLock<T> {}
@@ -198,7 +199,7 @@ pub struct RawRwWriteGuard<'a, T: ?Sized> { lock: &'a RawRwLock<T> }
 
 impl<T> RawRwLock<T> {
     pub const fn new(v: T) -> Self {
-        Self { state: AtomicI32::new(0), data: UnsafeCell::new(v) }
+        Self { state: AtomicI32::new(0), writer: AtomicU32::new(UNHELD), data: UnsafeCell::new(v) }
     }
     pub fn get_mut(&mut self) -> &mut T { self.data.get_mut() }
 }
@@ -207,6 +208,10 @@ impl<T: ?Sized> RawRwLock<T> {
     pub fn read(&self) -> RawRwReadGuard<'_, T> {
         #[cfg(debug_assertions)]
         if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        let s = self.state.load(Ordering::Relaxed);
+        if s >= 0 && self.state.compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            return RawRwReadGuard { lock: self };
+        }
         let mut spins = 0u32;
         let mut start_tsc = 0u64;
         let addr = self as *const Self as *const () as usize;
@@ -216,7 +221,7 @@ impl<T: ?Sized> RawRwLock<T> {
                 return RawRwReadGuard { lock: self };
             }
             cpu::pause();
-            check_spin_timeout("RawRwLock::read", UNHELD, addr, &mut spins, &mut start_tsc);
+            check_spin_timeout("RawRwLock::read", self.writer.load(Ordering::Relaxed), addr, &mut spins, &mut start_tsc);
         }
     }
     #[inline]
@@ -224,6 +229,7 @@ impl<T: ?Sized> RawRwLock<T> {
         #[cfg(debug_assertions)]
         if crate::arch::gdt::in_irq() { irq_lock_panic(); }
         if self.state.compare_exchange_weak(0, -1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            self.writer.store(crate::arch::gdt::cpu_id_safe(), Ordering::Relaxed);
             return RawRwWriteGuard { lock: self };
         }
         let mut spins = 0u32;
@@ -231,11 +237,12 @@ impl<T: ?Sized> RawRwLock<T> {
         let addr = self as *const Self as *const () as usize;
         loop {
             if self.state.compare_exchange_weak(0, -1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                self.writer.store(crate::arch::gdt::cpu_id_safe(), Ordering::Relaxed);
                 return RawRwWriteGuard { lock: self };
             }
             while self.state.load(Ordering::Relaxed) != 0 {
                 cpu::pause();
-                check_spin_timeout("RawRwLock::write", UNHELD, addr, &mut spins, &mut start_tsc);
+                check_spin_timeout("RawRwLock::write", self.writer.load(Ordering::Relaxed), addr, &mut spins, &mut start_tsc);
             }
         }
     }
@@ -247,7 +254,11 @@ impl<T: ?Sized> Drop for RawRwReadGuard<'_, T> {
 impl<T: ?Sized> Deref for RawRwWriteGuard<'_, T> { type Target = T; #[inline] fn deref(&self) -> &T { unsafe { &*self.lock.data.get() } } }
 impl<T: ?Sized> DerefMut for RawRwWriteGuard<'_, T> { #[inline] fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.lock.data.get() } } }
 impl<T: ?Sized> Drop for RawRwWriteGuard<'_, T> {
-    #[inline] fn drop(&mut self) { self.lock.state.store(0, Ordering::Release); }
+    #[inline]
+    fn drop(&mut self) {
+        self.lock.writer.store(UNHELD, Ordering::Relaxed);
+        self.lock.state.store(0, Ordering::Release);
+    }
 }
 
 /// Per-CPU read-biased non-IRQ rwlock (Linux `brlock` / `percpu_rwsem` pattern).

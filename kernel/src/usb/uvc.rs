@@ -814,6 +814,7 @@ impl Inode for UvcFile {
                 let st = self.dev.st.lock();
                 let (fmt, frm) = self.dev.current_fmt_frame(&st);
                 write_pix_format(&mut raw, fmt, frm);
+                drop(st);
                 uaccess::copy_to_user(arg, &raw)?;
                 Ok(0)
             }
@@ -857,6 +858,7 @@ impl Inode for UvcFile {
                     }
                 }
                 let (num, den) = interval_to_fract(st.interval_100ns);
+                drop(st);
                 sp[4..8].copy_from_slice(&V4L2_CAP_TIMEPERFRAME.to_le_bytes()); // capability
                 sp[12..16].copy_from_slice(&num.to_le_bytes());
                 sp[16..20].copy_from_slice(&den.to_le_bytes());
@@ -896,6 +898,7 @@ impl Inode for UvcFile {
                     }
                 }
                 rb[0..4].copy_from_slice(&(actual as u32).to_le_bytes());
+                drop(st);
                 uaccess::copy_to_user(arg, &rb)?;
                 Ok(0)
             }
@@ -906,6 +909,7 @@ impl Inode for UvcFile {
                 let st = self.dev.st.lock();
                 let b = st.buffers.get(idx).ok_or(EINVAL)?;
                 write_v4l2_buf(&mut raw, b);
+                drop(st);
                 uaccess::copy_to_user(arg, &raw)?;
                 Ok(0)
             }

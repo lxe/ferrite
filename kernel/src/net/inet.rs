@@ -1668,9 +1668,11 @@ impl Sock {
                 (le, (t > 0).then(|| crate::time::now() + t))
             };
             let mut done = 0usize;
+            let mut bounce = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
             while done < len {
                 let mut copied = 0usize;
                 let mut err: Option<Errno> = None;
+                let mut need_fault = 0usize;
                 {
                     let mut tx = le.tx.st.lock();
                     if tx.wr_closed || tx.rd_closed {
@@ -1682,15 +1684,15 @@ impl Sock {
                         if want > 0 {
                             let tail = (tx.head + tx.len) & (cap - 1);
                             let n1 = want.min(cap - tail);
-                            if let Err(e) = src.get(done, &mut tx.buf[tail..tail + n1]) {
-                                err = Some(e);
+                            if !src.get_nofault(done, &mut tx.buf[tail..tail + n1]) {
+                                need_fault = want;
                             } else {
                                 tx.len += n1;
                                 copied = n1;
                                 let n2 = want - n1;
                                 if n2 > 0 {
-                                    if let Err(e) = src.get(done + n1, &mut tx.buf[..n2]) {
-                                        err = Some(e);
+                                    if !src.get_nofault(done + n1, &mut tx.buf[..n2]) {
+                                        need_fault = n2;
                                     } else {
                                         tx.len += n2;
                                         copied += n2;
@@ -1703,6 +1705,40 @@ impl Sock {
                 if copied > 0 {
                     done += copied;
                     le.tx.rd_wq.wake_all();
+                }
+                if need_fault > 0 && err.is_none() {
+                    // Cold/unfaulted user page: copy outside SpinLock with IRQs enabled so #PF can service TLB shootdowns.
+                    let n = need_fault.min(4096);
+                    let kb = unsafe { core::slice::from_raw_parts_mut(bounce.as_mut_ptr() as *mut u8, n) };
+                    if let Err(e) = src.get(done, kb) {
+                        err = Some(e);
+                    } else {
+                        let mut copied2 = 0usize;
+                        {
+                            let mut tx = le.tx.st.lock();
+                            if tx.wr_closed || tx.rd_closed {
+                                err = Some(EPIPE);
+                            } else {
+                                let cap = tx.buf.len();
+                                let take = (cap - tx.len).min(n);
+                                if take > 0 {
+                                    let tail = (tx.head + tx.len) & (cap - 1);
+                                    let n1 = take.min(cap - tail);
+                                    tx.buf[tail..tail + n1].copy_from_slice(&kb[..n1]);
+                                    let n2 = take - n1;
+                                    if n2 > 0 {
+                                        tx.buf[..n2].copy_from_slice(&kb[n1..take]);
+                                    }
+                                    tx.len += take;
+                                    copied2 = take;
+                                }
+                            }
+                        }
+                        if copied2 > 0 {
+                            done += copied2;
+                            le.tx.rd_wq.wake_all();
+                        }
+                    }
                 }
                 if let Some(e) = err {
                     if e == EPIPE && done == 0 { return self.epipe(flags) }
@@ -1752,15 +1788,29 @@ impl Sock {
                 Ok(Err(EPIPE)) | Ok(Err(ECONNRESET)) if done == 0 => return self.epipe(flags),
                 Ok(Err(e)) | Err(e) => if done > 0 { break } else { return Err(if e == ETIMEDOUT { EAGAIN } else { e }) },
             };
-            // copy from user straight into the socket's ring (up to two runs at the wrap)
+            // copy from user straight into the socket's ring with NOFAULT under NET.lock()
             let mut want = room.min(len - done);
+            let mut bounce = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
             while want > 0 {
                 let _c = crate::prof::span(crate::prof::P::TcpSendCopy);
                 let r = self.with_net(|nn| nn.set.get_mut::<tcp::Socket>(h).send(|buf| {
                     let k = buf.len().min(want);
-                    match src.get(done, &mut buf[..k]) { Ok(()) => (k, Ok(k)), Err(e) => (0, Err(e)) }
+                    if src.get_nofault(done, &mut buf[..k]) { (k, Ok(k)) } else { (0, Err(EAGAIN)) }
                 }))?;
-                let sent = match r { Ok(Ok(k)) => k, Ok(Err(e)) => if done > 0 { 0 } else { return Err(e) }, Err(_) => 0 };
+                let sent = match r {
+                    Ok(Ok(k)) => k,
+                    Ok(Err(_)) => {
+                        // Cold user page: copy outside NET.lock() with IRQs enabled so #PF never deadlocks TLB shootdowns.
+                        let n = want.min(4096);
+                        let kb = unsafe { core::slice::from_raw_parts_mut(bounce.as_mut_ptr() as *mut u8, n) };
+                        if let Err(e) = src.get(done, kb) {
+                            if done > 0 { 0 } else { return Err(e) }
+                        } else {
+                            self.with_net(|nn| nn.set.get_mut::<tcp::Socket>(h).send_slice(kb).unwrap_or(0))?
+                        }
+                    }
+                    Err(_) => 0,
+                };
                 if sent == 0 { break }
                 done += sent;
                 want -= sent;
@@ -1788,8 +1838,10 @@ impl Sock {
             if shut_rd || len == 0 { return Ok((0, 0, Vec::new())) }
             let waitall = flags & MSG_WAITALL != 0 && !peek;
             let mut done = 0usize;
+            let mut bounce = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
             loop {
                 let mut copied = 0usize;
+                let mut bounced = 0usize;
                 let mut eof = false;
                 let mut err: Option<Errno> = None;
                 {
@@ -1800,17 +1852,23 @@ impl Sock {
                         let want = avail.min(len - done);
                         let head = rx.head;
                         let n1 = want.min(cap - head);
-                        if let Err(e) = dst.put(done, &rx.buf[head..head + n1]) {
-                            err = Some(e);
+                        if !dst.put_nofault(done, &rx.buf[head..head + n1]) {
+                            let n = want.min(4096);
+                            let kb = unsafe { core::slice::from_raw_parts_mut(bounce.as_mut_ptr() as *mut u8, n) };
+                            let c1 = n.min(cap - head);
+                            kb[..c1].copy_from_slice(&rx.buf[head..head + c1]);
+                            let c2 = n - c1;
+                            if c2 > 0 { kb[c1..n].copy_from_slice(&rx.buf[..c2]); }
+                            if !peek {
+                                rx.head = (rx.head + n) & (cap - 1);
+                                rx.len -= n;
+                            }
+                            bounced = n;
                         } else {
                             copied = n1;
                             let n2 = want - n1;
-                            if n2 > 0 {
-                                if let Err(e) = dst.put(done + n1, &rx.buf[..n2]) {
-                                    err = Some(e);
-                                } else {
-                                    copied += n2;
-                                }
+                            if n2 > 0 && dst.put_nofault(done + n1, &rx.buf[..n2]) {
+                                copied += n2;
                             }
                             if !peek && copied > 0 {
                                 rx.head = (rx.head + copied) & (cap - 1);
@@ -1821,7 +1879,14 @@ impl Sock {
                         eof = true;
                     }
                 }
-                if copied > 0 {
+                if bounced > 0 {
+                    if !peek { le.rx.wr_wq.wake_all(); }
+                    let kb = unsafe { core::slice::from_raw_parts(bounce.as_ptr() as *const u8, bounced) };
+                    match dst.put(done, kb) {
+                        Ok(()) => done += bounced,
+                        Err(e) => err = Some(e),
+                    }
+                } else if copied > 0 {
                     done += copied;
                     if !peek { le.rx.wr_wq.wake_all(); }
                 }
@@ -1853,20 +1918,46 @@ impl Sock {
         let deadline = { let t = self.st.lock().rcvtimeo; (t > 0).then(|| crate::time::now() + t) };
         if self.ty == SOCK_DGRAM {
             let h = { let mut st = self.st.lock(); self.udp_bind(&mut st)? };
-            // copy the datagram from smoltcp's buffer straight to user memory
+            enum UdpGot {
+                Direct(usize, usize, IpEndpoint),
+                Bounce(Vec<u8>, usize, IpEndpoint),
+            }
+            // Try NOFAULT zero-copy under NET.lock(); bounce outside lock if user page needs #PF.
             let r = wait_until(&[&*self.wq], deadline, || {
                 let r = self.with_net(|n| {
                     let s = n.set.get_mut::<udp::Socket>(h);
-                    let res = if peek { s.peek().map(|(b, m)| (b, m.endpoint)) } else { s.recv().map(|(b, m)| (b, m.endpoint)) };
-                    res.ok().map(|(b, from)| { let k = b.len().min(len); dst.put(0, &b[..k]).map(|()| (k, b.len(), from)) })
+                    let got = match s.peek() {
+                        Ok((b, m)) => {
+                            let k = b.len().min(len);
+                            let full = b.len();
+                            let from = m.endpoint;
+                            if dst.put_nofault(0, &b[..k]) {
+                                Some(UdpGot::Direct(k, full, from))
+                            } else {
+                                Some(UdpGot::Bounce(b[..k].to_vec(), full, from))
+                            }
+                        }
+                        Err(_) => None,
+                    };
+                    if got.is_some() && !peek {
+                        let _ = s.recv();
+                    }
+                    got
                 });
                 match r {
-                    Ok(Some(x)) => Some(x),
+                    Ok(Some(x)) => Some(Ok(x)),
                     Ok(None) => if nonblock { Some(Err(EAGAIN)) } else { None },
                     Err(e) => Some(Err(e)),
                 }
             });
-            let (k, n, from) = match r { Ok(x) => x?, Err(ETIMEDOUT) => return Err(EAGAIN), Err(e) => return Err(e) };
+            let got = match r { Ok(x) => x?, Err(ETIMEDOUT) => return Err(EAGAIN), Err(e) => return Err(e) };
+            let (k, n, from) = match got {
+                UdpGot::Direct(k, n, from) => (k, n, from),
+                UdpGot::Bounce(buf, n, from) => {
+                    dst.put(0, &buf)?;
+                    (buf.len(), n, from)
+                }
+            };
             return Ok((k, n, self.sockaddr(Some(from), None)));
         }
         let h = match self.st.lock().h { Some(h) => h, None => return Err(ENOTCONN) };
@@ -1904,13 +1995,27 @@ impl Sock {
                     dst.put(done, &chunk[..g])?;
                     g
                 } else {
-                    // copy from the socket's ring straight to user memory
+                    // copy from the socket's ring straight to user memory with NOFAULT under NET.lock()
                     let _c = crate::prof::span(crate::prof::P::TcpRecvCopy);
                     let r = self.with_net(|nn| nn.set.get_mut::<tcp::Socket>(h).recv(|buf| {
                         let k = buf.len().min(want);
-                        match dst.put(done, &buf[..k]) { Ok(()) => (k, Ok(k)), Err(e) => (0, Err(e)) }
+                        if dst.put_nofault(done, &buf[..k]) { (k, Ok(k)) } else { (0, Err(EAGAIN)) }
                     }))?;
-                    match r { Ok(Ok(k)) => k, Ok(Err(e)) => if done > 0 { 0 } else { return Err(e) }, Err(_) => 0 }
+                    match r {
+                        Ok(Ok(k)) => k,
+                        Ok(Err(_)) => {
+                            // Cold user page: copy outside NET.lock() with IRQs enabled so #PF never deadlocks TLB shootdowns.
+                            let n = want.min(4096);
+                            let ch = unsafe { core::slice::from_raw_parts_mut(chunk.as_mut_ptr() as *mut u8, n) };
+                            let g = self.with_net(|nn| nn.set.get_mut::<tcp::Socket>(h).recv_slice(ch).unwrap_or(0))?;
+                            if g > 0 {
+                                if let Err(e) = dst.put(done, &ch[..g]) {
+                                    if done > 0 { 0 } else { return Err(e) }
+                                } else { g }
+                            } else { 0 }
+                        }
+                        Err(_) => 0,
+                    }
                 };
                 if got == 0 { break }
                 done += got;

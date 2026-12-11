@@ -82,6 +82,14 @@ impl IoBuf<'_> {
             IoBuf::U(a, _) => uaccess::copy_to_user_partial(*a + off as u64, src),
         }
     }
+    /// Copy `src` into the buffer at `off` without invoking demand-paging (`false` on fault).
+    #[inline]
+    pub fn put_nofault(&mut self, off: usize, src: &[u8]) -> bool {
+        match self {
+            IoBuf::K(b) => { b[off..off + src.len()].copy_from_slice(src); true }
+            IoBuf::U(a, _) => uaccess::copy_to_user_nofault(*a + off as u64, src),
+        }
+    }
     /// Copy scatter `runs` (summing to `total` bytes) into the buffer at `off` under
     /// a single `stac`/`clac` without invoking demand-paging (returns `false` on fault).
     #[inline]
@@ -114,6 +122,14 @@ impl IoSrc<'_> {
         match self {
             IoSrc::K(b) => { dst.copy_from_slice(&b[off..off + dst.len()]); Ok(dst.len()) }
             IoSrc::U(a, _) => uaccess::copy_from_user_partial(dst, *a + off as u64),
+        }
+    }
+    /// Copy from the source buffer at `off` without invoking demand-paging (`false` on fault).
+    #[inline]
+    pub fn get_nofault(&self, off: usize, dst: &mut [u8]) -> bool {
+        match self {
+            IoSrc::K(b) => { dst.copy_from_slice(&b[off..off + dst.len()]); true }
+            IoSrc::U(a, _) => uaccess::copy_from_user_nofault(dst, *a + off as u64),
         }
     }
 }

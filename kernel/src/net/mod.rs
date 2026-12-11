@@ -388,15 +388,26 @@ impl Inode for Socket {
 }
 
 // ---- data sources and sinks ----
-pub(crate) trait In { fn len(&self) -> usize; fn get(&self, off: usize, dst: &mut [u8]) -> KResult<()>; }
-pub(crate) trait Out { fn put(&mut self, off: usize, src: &[u8]) -> KResult<()>; }
+pub(crate) trait In {
+    fn len(&self) -> usize;
+    fn get(&self, off: usize, dst: &mut [u8]) -> KResult<()>;
+    fn get_nofault(&self, off: usize, dst: &mut [u8]) -> bool;
+}
+pub(crate) trait Out {
+    fn put(&mut self, off: usize, src: &[u8]) -> KResult<()>;
+    fn put_nofault(&mut self, off: usize, src: &[u8]) -> bool;
+}
 pub(crate) struct SrcIn<'a, 'b>(pub(crate) &'a IoSrc<'b>);
 impl In for SrcIn<'_, '_> {
     fn len(&self) -> usize { self.0.len() }
     fn get(&self, off: usize, dst: &mut [u8]) -> KResult<()> { self.0.get(off, dst) }
+    fn get_nofault(&self, off: usize, dst: &mut [u8]) -> bool { self.0.get_nofault(off, dst) }
 }
 pub(crate) struct BufOut<'a, 'b>(pub(crate) &'a mut IoBuf<'b>);
-impl Out for BufOut<'_, '_> { fn put(&mut self, off: usize, src: &[u8]) -> KResult<()> { self.0.put(off, src) } }
+impl Out for BufOut<'_, '_> {
+    fn put(&mut self, off: usize, src: &[u8]) -> KResult<()> { self.0.put(off, src) }
+    fn put_nofault(&mut self, off: usize, src: &[u8]) -> bool { self.0.put_nofault(off, src) }
+}
 /// A user iovec array.
 pub(crate) struct Iov(Vec<(u64, usize)>);
 impl Iov {
@@ -426,6 +437,17 @@ impl In for Iov {
         }
         Ok(())
     }
+    fn get_nofault(&self, mut off: usize, dst: &mut [u8]) -> bool {
+        let mut done = 0;
+        for &(b, l) in &self.0 {
+            if done == dst.len() { break }
+            if off >= l { off -= l; continue }
+            let n = (l - off).min(dst.len() - done);
+            if !uaccess::copy_from_user_nofault(&mut dst[done..done + n], b + off as u64) { return false }
+            done += n; off = 0;
+        }
+        true
+    }
 }
 impl Out for Iov {
     fn put(&mut self, mut off: usize, src: &[u8]) -> KResult<()> {
@@ -438,6 +460,17 @@ impl Out for Iov {
             done += n; off = 0;
         }
         Ok(())
+    }
+    fn put_nofault(&mut self, mut off: usize, src: &[u8]) -> bool {
+        let mut done = 0;
+        for &(b, l) in &self.0 {
+            if done == src.len() { break }
+            if off >= l { off -= l; continue }
+            let n = (l - off).min(src.len() - done);
+            if !uaccess::copy_to_user_nofault(b + off as u64, &src[done..done + n]) { return false }
+            done += n; off = 0;
+        }
+        true
     }
 }
 

@@ -138,8 +138,30 @@ pub fn membarrier_sync(private_only: bool) {
     SD_PML4.store(0, Ordering::Release);
     SD_PENDING.store(targets.count_ones(), Ordering::Release);
     crate::irq::send_ipi_mask(targets, crate::irq::TLB_SHOOTDOWN_VEC);
+    wait_sd_pending("membarrier", targets);
+}
+
+#[inline]
+fn wait_sd_pending(kind: &'static str, targets: u64) {
+    let mut spins = 0u32;
+    let mut start_tsc = 0u64;
     while SD_PENDING.load(Ordering::Acquire) != 0 {
         cpu::pause();
+        spins = spins.wrapping_add(1);
+        if (spins & 0x3ff) == 0 && !smp::is_panicking() {
+            let khz = crate::time::tsc_khz();
+            if khz > 0 {
+                let now = cpu::rdtsc();
+                if start_tsc == 0 {
+                    start_tsc = now;
+                } else if now.saturating_sub(start_tsc) > khz.saturating_mul(5_000) {
+                    panic!(
+                        "TLB shootdown ({}) timeout on CPU {}: targets={:#x} pending={}",
+                        kind, gdt::cpu_id_safe(), targets, SD_PENDING.load(Ordering::Relaxed)
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -264,9 +286,7 @@ impl Mm {
         SD_GEN.store(new_gen, Ordering::Relaxed);
         SD_PENDING.store(targets.count_ones(), Ordering::Release);
         crate::irq::send_ipi_mask(targets, crate::irq::TLB_SHOOTDOWN_VEC);
-        while SD_PENDING.load(Ordering::Acquire) != 0 {
-            cpu::pause();
-        }
+        wait_sd_pending("shootdown", targets);
     }
 
     /// Copy-on-write duplicate for fork.
@@ -458,11 +478,11 @@ impl Mm {
             };
             let vma = Vma { start, end: start + len, prot, flags: flags & (MAP_SHARED | MAP_PRIVATE | MAP_GROWSDOWN), file, pgoff: off / 4096, name };
             inner.vmas.insert(start, vma);
-            if flags & MAP_POPULATE != 0 {
-                for a in (start..start + len).step_by(PAGE_SIZE) { let _ = self.fault_locked(&mut inner, a, false, false); }
-            }
             start
         };
+        if flags & MAP_POPULATE != 0 {
+            for a in (start..start + len).step_by(PAGE_SIZE) { let _ = self.fault(a, false, false); }
+        }
         if !dirty.is_empty() { let _ = Self::flush_dirty(dirty); }
         Ok(start)
     }
@@ -671,11 +691,37 @@ impl Mm {
 
     pub fn fault(&self, addr: u64, write: bool, exec: bool) -> KResult<()> {
         let _ps = crate::prof::span(crate::prof::P::PageFault);
-        if let Some(res) = self.fault_prepare(addr, write, exec) {
-            return res;
+        let mut prefetched: Option<(Arc<dyn Inode>, u64, usize)> = None;
+        loop {
+            if prefetched.is_none() {
+                if let Some(res) = self.fault_prepare(addr, write, exec) {
+                    return res;
+                }
+            }
+            let need_file = {
+                let mut inner = self.inner.write();
+                match self.fault_locked_nosleep(&mut inner, addr, write, exec, &mut prefetched) {
+                    Ok(nf) => nf,
+                    Err(e) => {
+                        if let Some((_, _, p)) = prefetched.take() { frame::put(p); }
+                        return Err(e);
+                    }
+                }
+            };
+            match need_file {
+                None => {
+                    if let Some((_, _, p)) = prefetched.take() { frame::put(p); }
+                    return Ok(());
+                }
+                Some((file, idx)) => {
+                    if let Some((_, _, p)) = prefetched.take() { frame::put(p); }
+                    // Populate page OUTSIDE Mm::inner.write() so sleeping NVMe/ext4 I/O
+                    // never stalls concurrent page faults on this Mm.
+                    let fp = file.get_page(idx)?;
+                    prefetched = Some((file, idx, fp));
+                }
+            }
         }
-        let mut inner = self.inner.write();
-        self.fault_locked(&mut inner, addr, write, exec)
     }
 
     /// Speculatively prepare a faulting page OUTSIDE `Mm::inner` (file I/O may sleep,
@@ -955,7 +1001,18 @@ impl Mm {
         }
     }
 
-    fn fault_locked(&self, inner: &mut MmInner, addr: u64, write: bool, exec: bool) -> KResult<()> {
+    /// Fault a single page under `Mm::inner.write()` WITHOUT ever sleeping on disk I/O.
+    /// Returns `Ok(None)` when resolved, or `Ok(Some((file, idx)))` when the caller must
+    /// drop `Mm::inner.write()`, call `file.get_page(idx)` unlocked, and pass the result
+    /// back in `prefetched`.
+    fn fault_locked_nosleep(
+        &self,
+        inner: &mut MmInner,
+        addr: u64,
+        write: bool,
+        exec: bool,
+        prefetched: &mut Option<(Arc<dyn Inode>, u64, usize)>,
+    ) -> KResult<Option<(Arc<dyn Inode>, u64)>> {
         let page = addr & !4095;
         if find_vma(&inner.vmas, addr).is_none() {
             // stack growth: a GROWSDOWN vma just above
@@ -979,7 +1036,7 @@ impl Mm {
                 if *pde == 0 {
                     if let Some(pfn) = frame::alloc_huge_at((addr - h) as usize) {
                         *pde = ((pfn as u64) << 12) | pte_flags(vma.prot, true) | PS;
-                        return Ok(());
+                        return Ok(None);
                     }
                 }
             }
@@ -990,7 +1047,7 @@ impl Mm {
             if !write || e & W != 0 {
                 // spurious (another path already fixed it)
                 unsafe { cpu::invlpg(page) };
-                return Ok(());
+                return Ok(None);
             }
             // write to a read-only present page in a writable VMA: COW or shared upgrade
             let pfn = ((e & ADDR_MASK) >> 12) as usize;
@@ -1009,7 +1066,7 @@ impl Mm {
                 self.shootdown_others(page, page + 4096);
                 frame::put(pfn);
             }
-            return Ok(());
+            return Ok(None);
         }
         // not present: populate
         let new = if let Some(f) = &vma.file {
@@ -1018,7 +1075,20 @@ impl Mm {
                 let cache = if wc { PWT } else { PCD | PWT };
                 (pa & ADDR_MASK) | pte_flags(vma.prot, true) | SW_MMIO | cache
             } else {
-                let fp = f.get_page(idx)?; // takes a reference
+                let fp = if prefetched
+                    .as_ref()
+                    .map(|(pf, pidx, _)| Arc::ptr_eq(pf, f) && *pidx == idx)
+                    .unwrap_or(false)
+                {
+                    prefetched.take().unwrap().2
+                } else {
+                    let mut one = [0usize; 1];
+                    if f.get_cached_pages(idx, 0, &mut one) == 0 {
+                        // Never sleep on ext4/NVMe while holding Mm::inner.write()!
+                        return Ok(Some((f.clone(), idx)));
+                    }
+                    one[0]
+                };
                 let cache = f.page_cache(idx);
                 if vma.shared() {
                     let mut fl = (pte_flags(vma.prot, true) & !D) | cache;
@@ -1041,33 +1111,65 @@ impl Mm {
             ((zero_pfn() as u64) << 12) | pte_flags(vma.prot, false)
         };
         *pte = new;
-        Ok(())
+        Ok(None)
     }
 
     /// Pin `npages` 4 KiB user pages starting at page-aligned `va` for DMA.
-    /// Faults pages in (breaking COW / zero-page when `write`), splits 2 MiB THPs,
-    /// takes a frame reference on each page, and returns their PFNs.
+    /// Faults pages in OUTSIDE `Mm::inner.write()` (so file I/O never sleeps under
+    /// the write lock), splits 2 MiB THPs, takes a frame ref on each page, and returns PFNs.
     pub fn pin_user_pages(&self, va: u64, npages: usize, write: bool) -> KResult<Vec<usize>> {
         let base = va & !0xfff;
-        let mut pfns = Vec::with_capacity(npages);
-        let mut inner = self.inner.write();
         for i in 0..npages {
             let page = base.checked_add((i as u64) << 12).ok_or(EFAULT)?;
-            if let Err(e) = self.fault_locked(&mut inner, page, write, false) {
-                for p in pfns { frame::put(p); }
-                return Err(e);
-            }
-            let Some(pte) = paging::walk(self.pml4, page, false) else {
-                for p in pfns { frame::put(p); }
-                return Err(EFAULT);
+            self.fault(page, write, false)?;
+        }
+        let mut pfns = Vec::with_capacity(npages);
+        for i in 0..npages {
+            let page = base.checked_add((i as u64) << 12).ok_or(EFAULT)?;
+            let mut prefetched: Option<(Arc<dyn Inode>, u64, usize)> = None;
+            let pfn = loop {
+                let need_file = {
+                    let mut inner = self.inner.write();
+                    match self.fault_locked_nosleep(&mut inner, page, write, false, &mut prefetched) {
+                        Ok(Some((f, idx))) => Some((f, idx)),
+                        Ok(None) => {
+                            let Some(pte) = paging::walk(self.pml4, page, false) else {
+                                drop(inner);
+                                if let Some((_, _, p)) = prefetched.take() { frame::put(p); }
+                                for p in pfns { frame::put(p); }
+                                return Err(EFAULT);
+                            };
+                            let entry = *pte;
+                            if entry & P == 0 || (entry & SW_MMIO) != 0 {
+                                drop(inner);
+                                if let Some((_, _, p)) = prefetched.take() { frame::put(p); }
+                                for p in pfns { frame::put(p); }
+                                return Err(EFAULT);
+                            }
+                            let pfn = ((entry & ADDR_MASK) >> 12) as usize;
+                            frame::get(pfn);
+                            break pfn;
+                        }
+                        Err(e) => {
+                            drop(inner);
+                            if let Some((_, _, p)) = prefetched.take() { frame::put(p); }
+                            for p in pfns { frame::put(p); }
+                            return Err(e);
+                        }
+                    }
+                };
+                if let Some((f, idx)) = need_file {
+                    if let Some((_, _, p)) = prefetched.take() { frame::put(p); }
+                    match f.get_page(idx) {
+                        Ok(fp) => prefetched = Some((f, idx, fp)),
+                        Err(e) => {
+                            for p in pfns { frame::put(p); }
+                            return Err(e);
+                        }
+                    }
+                }
             };
-            let entry = *pte;
-            if entry & P == 0 || (entry & SW_MMIO) != 0 {
-                for p in pfns { frame::put(p); }
-                return Err(EFAULT);
-            }
-            let pfn = ((entry & ADDR_MASK) >> 12) as usize;
-            frame::get(pfn);
+            if let Some((_, _, p)) = prefetched.take() { frame::put(p); }
             pfns.push(pfn);
         }
         Ok(pfns)
@@ -1093,13 +1195,18 @@ impl Mm {
 
     /// Write bytes into this (not necessarily active) address space, faulting pages in.
     pub fn write_bytes(&self, mut addr: u64, mut data: &[u8]) -> KResult<()> {
-        let mut inner = self.inner.write();
         while !data.is_empty() {
             let page = addr & !4095;
             let off = (addr & 4095) as usize;
             let n = data.len().min(4096 - off);
-            self.fault_locked(&mut inner, page, true, false)?;
+            self.fault(page, true, false)?;
+            let inner = self.inner.write();
+            let _ = &inner;
             let pte = paging::walk(self.pml4, page, false).ok_or(EFAULT)?;
+            if *pte & P == 0 || *pte & W == 0 {
+                drop(inner);
+                continue;
+            }
             let pfn = ((*pte & ADDR_MASK) >> 12) as usize;
             unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), page_ptr(pfn).add(off), n) };
             data = &data[n..];
@@ -1303,6 +1410,7 @@ impl Mm {
         }
         let mut done = 0usize;
         let mut need_flush: Option<(u64, u64)> = None;
+        let mut prefetched: Option<(Arc<dyn Inode>, u64, usize)> = None;
         while done < buf.len() {
             if addr >= USER_END {
                 break;
@@ -1320,11 +1428,19 @@ impl Mm {
             if write && !force && (vma.prot & PROT_WRITE == 0) {
                 break;
             }
-            // Demand-fault the page in (only pass write=true if VMA permits writes;
-            // forced writes to RO private pages perform COW explicitly below).
+            // Demand-fault the page in without sleeping under Mm::inner.write()
             let fault_w = write && (vma.prot & PROT_WRITE != 0);
-            if self.fault_locked(&mut inner, page, fault_w, false).is_err() {
-                break;
+            match self.fault_locked_nosleep(&mut inner, page, fault_w, false, &mut prefetched) {
+                Ok(Some((file, idx))) => {
+                    drop(inner);
+                    if let Some((_, _, p)) = prefetched.take() { frame::put(p); }
+                    match file.get_page(idx) {
+                        Ok(fp) => { prefetched = Some((file, idx, fp)); continue; }
+                        Err(_) => break,
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => break,
             }
             let Some(pte) = paging::walk(self.pml4, page, false) else {
                 break;
@@ -1363,6 +1479,7 @@ impl Mm {
                 None => break,
             };
         }
+        if let Some((_, _, p)) = prefetched.take() { frame::put(p); }
         if let Some((start, end)) = need_flush {
             // Bump tlb_gen unconditionally so PCID reloads stale RO mappings when
             // switching back to this Mm (even on UP), and shoot down active CPUs.
@@ -1574,7 +1691,15 @@ pub fn page_fault(f: &mut TrapFrame) {
         }
     }
     if user || crate::mm::uaccess::fixup_for(f.rip).is_some() {
-        if f.rflags & (1 << 9) != 0 { cpu::irq_enable(); }
+        let irqs_were_on = f.rflags & (1 << 9) != 0;
+        if irqs_were_on {
+            cpu::irq_enable();
+        } else if !user {
+            static WARNED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                crate::println!("BUG: kernel uaccess #PF with IRQs disabled! addr={:#x} rip={:#x} rsp={:#x}", addr, f.rip, f.rsp);
+            }
+        }
         let r = if addr < USER_END { crate::task::current().mm_ref().fault(addr, write, exec) } else { Err(EFAULT) };
         cpu::irq_disable();
         if r.is_ok() { return }
