@@ -1,0 +1,805 @@
+diff --git a/include/ssd-internal.h b/include/ssd-internal.h
+index 600b907..88c3ead 100644
+--- a/include/ssd-internal.h
++++ b/include/ssd-internal.h
+@@ -112,9 +112,13 @@ struct ssd {
+ 	/* Borders allow resizing as well */
+ 	struct ssd_border_scene {
+ 		struct wlr_scene_tree *tree;
++		struct wlr_scene_tree *corner_overlay_tree;
+ 		struct ssd_border_subtree {
+ 			struct wlr_scene_tree *tree;
+ 			struct wlr_scene_rect *top, *bottom, *left, *right;
++			struct wlr_scene_tree *corner_tree;
++			struct wlr_scene_buffer *corner_tl, *corner_tr,
++				*corner_bl, *corner_br;
+ 		} subtrees[2]; /* indexed by enum ssd_active_state */
+ 	} border;
+ 
+diff --git a/include/ssd.h b/include/ssd.h
+index 9c61747..bd80fe1 100644
+--- a/include/ssd.h
++++ b/include/ssd.h
+@@ -41,6 +41,8 @@ struct wlr_scene_node;
+ struct ssd *ssd_create(struct view *view, bool active);
+ struct border ssd_get_margin(const struct ssd *ssd);
+ int ssd_get_corner_width(void);
++double ssd_get_squircle_radius(void);
++void ssd_update_content_corners(struct view *view);
+ void ssd_update_margin(struct ssd *ssd);
+ void ssd_set_active(struct ssd *ssd, bool active);
+ void ssd_update_title(struct ssd *ssd);
+diff --git a/include/theme.h b/include/theme.h
+index 2fb499a..40feefa 100644
+--- a/include/theme.h
++++ b/include/theme.h
+@@ -127,6 +127,11 @@ struct theme {
+ 		struct lab_data_buffer *corner_top_left_normal;
+ 		struct lab_data_buffer *corner_top_right_normal;
+ 
++		struct lab_data_buffer *border_corner_tl;
++		struct lab_data_buffer *border_corner_tr;
++		struct lab_data_buffer *border_corner_bl;
++		struct lab_data_buffer *border_corner_br;
++
+ 		struct lab_data_buffer *shadow_corner_top;
+ 		struct lab_data_buffer *shadow_corner_bottom;
+ 		struct lab_data_buffer *shadow_edge;
+diff --git a/src/ssd/ssd-border.c b/src/ssd/ssd-border.c
+index c2c99f8..3733b5f 100644
+--- a/src/ssd/ssd-border.c
++++ b/src/ssd/ssd-border.c
+@@ -1,7 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ 
+ #include <assert.h>
++#include <math.h>
+ #include <wlr/types/wlr_scene.h>
++#include "buffer.h"
+ #include "common/macros.h"
+ #include "common/scene-helpers.h"
+ #include "config/rcxml.h"
+@@ -10,6 +12,25 @@
+ #include "theme.h"
+ #include "view.h"
+ 
++static bool
++border_corner_never_accepts_input(struct wlr_scene_buffer *buffer,
++		double *sx, double *sy)
++{
++	return false;
++}
++
++static struct wlr_scene_buffer *
++create_corner_node(struct wlr_scene_tree *parent,
++		struct lab_data_buffer *buf)
++{
++	if (!buf) {
++		return NULL;
++	}
++	struct wlr_scene_buffer *sb = lab_wlr_scene_buffer_create(parent, &buf->base);
++	sb->point_accepts_input = border_corner_never_accepts_input;
++	return sb;
++}
++
+ void
+ ssd_border_create(struct ssd *ssd)
+ {
+@@ -18,6 +39,10 @@ ssd_border_create(struct ssd *ssd)
+ 
+ 	struct view *view = ssd->view;
+ 	struct theme *theme = rc.theme;
++
++	if (ssd->border.corner_overlay_tree) {
++		wlr_scene_node_raise_to_top(&ssd->border.corner_overlay_tree->node);
++	}
+ 	int width = view->current.width;
+ 	int height = view_effective_height(view, /* use_pending */ false);
+ 	int full_width = width + 2 * theme->border_width;
+@@ -26,6 +51,16 @@ ssd_border_create(struct ssd *ssd)
+ 	ssd->border.tree = lab_wlr_scene_tree_create(ssd->tree);
+ 	wlr_scene_node_set_position(&ssd->border.tree->node, -theme->border_width, 0);
+ 
++	/*
++	 * Place the 4 squircle corner stroke rings in a non-interactive overlay
++	 * above view->content_tree so the 1px rim cleanly covers the antialiased
++	 * client squircle clip seam with zero bleed or halo.
++	 */
++	ssd->border.corner_overlay_tree = lab_wlr_scene_tree_create(view->scene_tree);
++	wlr_scene_node_set_position(&ssd->border.corner_overlay_tree->node,
++		-theme->border_width, 0);
++	wlr_scene_node_raise_to_top(&ssd->border.corner_overlay_tree->node);
++
+ 	enum ssd_active_state active;
+ 	FOR_EACH_ACTIVE_STATE(active) {
+ 		struct ssd_border_subtree *subtree = &ssd->border.subtrees[active];
+@@ -53,10 +88,23 @@ ssd_border_create(struct ssd *ssd)
+ 		wlr_scene_node_set_position(&subtree->top->node,
+ 			theme->border_width + corner_width,
+ 			-(ssd->titlebar.height + theme->border_width));
++
++		subtree->corner_tree = lab_wlr_scene_tree_create(
++			ssd->border.corner_overlay_tree);
++		wlr_scene_node_set_enabled(&subtree->corner_tree->node, active);
++		subtree->corner_tl = create_corner_node(subtree->corner_tree,
++			theme->window[active].border_corner_tl);
++		subtree->corner_tr = create_corner_node(subtree->corner_tree,
++			theme->window[active].border_corner_tr);
++		subtree->corner_bl = create_corner_node(subtree->corner_tree,
++			theme->window[active].border_corner_bl);
++		subtree->corner_br = create_corner_node(subtree->corner_tree,
++			theme->window[active].border_corner_br);
+ 	}
+ 
+ 	if (view->maximized == VIEW_AXIS_BOTH) {
+ 		wlr_scene_node_set_enabled(&ssd->border.tree->node, false);
++		wlr_scene_node_set_enabled(&ssd->border.corner_overlay_tree->node, false);
+ 	}
+ 
+ 	if (view->current.width > 0 && view->current.height > 0) {
+@@ -79,6 +127,7 @@ ssd_border_update(struct ssd *ssd)
+ 			&& ssd->border.tree->node.enabled) {
+ 		/* Disable borders on maximize */
+ 		wlr_scene_node_set_enabled(&ssd->border.tree->node, false);
++		wlr_scene_node_set_enabled(&ssd->border.corner_overlay_tree->node, false);
+ 		ssd->margin = ssd_thickness(ssd->view);
+ 	}
+ 
+@@ -87,71 +136,99 @@ ssd_border_update(struct ssd *ssd)
+ 	} else if (!ssd->border.tree->node.enabled) {
+ 		/* And re-enabled them when unmaximized */
+ 		wlr_scene_node_set_enabled(&ssd->border.tree->node, true);
++		wlr_scene_node_set_enabled(&ssd->border.corner_overlay_tree->node, true);
+ 		ssd->margin = ssd_thickness(ssd->view);
+ 	}
+ 
+ 	struct theme *theme = rc.theme;
+ 
++	if (ssd->border.corner_overlay_tree) {
++		wlr_scene_node_raise_to_top(&ssd->border.corner_overlay_tree->node);
++	}
++
++	int bw = theme->border_width;
+ 	int width = view->current.width;
+ 	int height = view_effective_height(view, /* use_pending */ false);
+-	int full_width = width + 2 * theme->border_width;
++	int full_width = width + 2 * bw;
+ 	int corner_width = ssd_get_corner_width();
++	int sq_r = (int)ceil(ssd_get_squircle_radius());
++
++	bool round_bottom = sq_r > 0 && bw > 0 && !ssd->state.was_squared
++		&& full_width >= 2 * sq_r && height + bw >= sq_r;
++	bool round_top_border = ssd->titlebar.height <= 0 && sq_r > 0 && bw > 0
++		&& !ssd->state.was_squared
++		&& full_width >= 2 * sq_r && height + 2 * bw >= 2 * sq_r;
++
++	int side_y;
++	if (ssd->state.was_squared) {
++		side_y = -ssd->titlebar.height;
++	} else if (round_top_border) {
++		side_y = sq_r - bw;
++	} else {
++		side_y = 0;
++	}
+ 
+-	/*
+-	 * From here on we have to cover the following border scenarios:
+-	 * Non-tiled (partial border, rounded corners):
+-	 *    _____________
+-	 *   o           oox
+-	 *  |---------------|
+-	 *  |_______________|
+-	 *
+-	 * Tiled (full border, squared corners):
+-	 *   _______________
+-	 *  |o           oox|
+-	 *  |---------------|
+-	 *  |_______________|
+-	 *
+-	 * Tiled or non-tiled with zero title height (full boarder, no title):
+-	 *   _______________
+-	 *  |_______________|
+-	 */
++	int side_end = round_bottom ? (height + bw - sq_r) : height;
++	int side_height = MAX(side_end - side_y, 0);
++
++	int top_width, top_x;
++	if (round_top_border) {
++		top_width = MAX(full_width - 2 * sq_r, 0);
++		top_x = sq_r;
++	} else if (ssd->titlebar.height <= 0 || ssd->state.was_squared) {
++		top_width = full_width;
++		top_x = 0;
++	} else {
++		top_width = MAX(width - 2 * corner_width, 0);
++		top_x = bw + corner_width;
++	}
+ 
+-	int side_height = ssd->state.was_squared
+-		? height + ssd->titlebar.height
+-		: height;
+-	int side_y = ssd->state.was_squared
+-		? -ssd->titlebar.height
+-		: 0;
+-	int top_width = ssd->titlebar.height <= 0 || ssd->state.was_squared
+-		? full_width
+-		: MAX(width - 2 * corner_width, 0);
+-	int top_x = ssd->titlebar.height <= 0 || ssd->state.was_squared
+-		? 0
+-		: theme->border_width + corner_width;
++	int bottom_width = round_bottom ? MAX(full_width - 2 * sq_r, 0) : full_width;
++	int bottom_x = round_bottom ? sq_r : 0;
+ 
+ 	enum ssd_active_state active;
+ 	FOR_EACH_ACTIVE_STATE(active) {
+ 		struct ssd_border_subtree *subtree = &ssd->border.subtrees[active];
+ 
+-		wlr_scene_rect_set_size(subtree->left,
+-			theme->border_width, side_height);
+-		wlr_scene_node_set_position(&subtree->left->node,
+-			0, side_y);
++		wlr_scene_rect_set_size(subtree->left, bw, side_height);
++		wlr_scene_node_set_position(&subtree->left->node, 0, side_y);
+ 
+-		wlr_scene_rect_set_size(subtree->right,
+-			theme->border_width, side_height);
++		wlr_scene_rect_set_size(subtree->right, bw, side_height);
+ 		wlr_scene_node_set_position(&subtree->right->node,
+-			theme->border_width + width, side_y);
++			bw + width, side_y);
+ 
+-		wlr_scene_rect_set_size(subtree->bottom,
+-			full_width, theme->border_width);
++		wlr_scene_rect_set_size(subtree->bottom, bottom_width, bw);
+ 		wlr_scene_node_set_position(&subtree->bottom->node,
+-			0, height);
++			bottom_x, height);
+ 
+-		wlr_scene_rect_set_size(subtree->top,
+-			top_width, theme->border_width);
++		wlr_scene_rect_set_size(subtree->top, top_width, bw);
+ 		wlr_scene_node_set_position(&subtree->top->node,
+-			top_x, -(ssd->titlebar.height + theme->border_width));
++			top_x, -(ssd->titlebar.height + bw));
++
++		if (subtree->corner_tl) {
++			wlr_scene_node_set_enabled(&subtree->corner_tl->node,
++				round_top_border);
++			wlr_scene_node_set_position(&subtree->corner_tl->node,
++				0, -bw);
++		}
++		if (subtree->corner_tr) {
++			wlr_scene_node_set_enabled(&subtree->corner_tr->node,
++				round_top_border);
++			wlr_scene_node_set_position(&subtree->corner_tr->node,
++				full_width - sq_r, -bw);
++		}
++		if (subtree->corner_bl) {
++			wlr_scene_node_set_enabled(&subtree->corner_bl->node,
++				round_bottom);
++			wlr_scene_node_set_position(&subtree->corner_bl->node,
++				0, height + bw - sq_r);
++		}
++		if (subtree->corner_br) {
++			wlr_scene_node_set_enabled(&subtree->corner_br->node,
++				round_bottom);
++			wlr_scene_node_set_position(&subtree->corner_br->node,
++				full_width - sq_r, height + bw - sq_r);
++		}
+ 	}
+ }
+ 
+@@ -162,5 +239,8 @@ ssd_border_destroy(struct ssd *ssd)
+ 	assert(ssd->border.tree);
+ 
+ 	wlr_scene_node_destroy(&ssd->border.tree->node);
++	if (ssd->border.corner_overlay_tree) {
++		wlr_scene_node_destroy(&ssd->border.corner_overlay_tree->node);
++	}
+ 	ssd->border = (struct ssd_border_scene){0};
+ }
+diff --git a/src/ssd/ssd.c b/src/ssd/ssd.c
+index e2ab637..e4f343e 100644
+--- a/src/ssd/ssd.c
++++ b/src/ssd/ssd.c
+@@ -8,6 +8,7 @@
+ 
+ #include "ssd.h"
+ #include <assert.h>
++#include <math.h>
+ #include <strings.h>
+ #include <wlr/types/wlr_cursor.h>
+ #include <wlr/types/wlr_scene.h>
+@@ -175,6 +176,8 @@ ssd_create(struct view *view, bool active)
+ 	ssd_set_active(ssd, active);
+ 	ssd_enable_keybind_inhibit_indicator(ssd, view->inhibits_keybinds);
+ 	ssd->state.geometry = view->current;
++	view->ssd = ssd;
++	ssd_update_content_corners(view);
+ 
+ 	return ssd;
+ }
+@@ -185,11 +188,90 @@ ssd_get_margin(const struct ssd *ssd)
+ 	return ssd ? ssd->margin : (struct border){ 0 };
+ }
+ 
++double
++ssd_get_squircle_radius(void)
++{
++	if (rc.corner_radius <= 0) {
++		return 0.0;
++	}
++	return round((double)rc.corner_radius * 1.35);
++}
++
+ int
+ ssd_get_corner_width(void)
+ {
+-	/* ensure a minimum corner width */
+-	return MAX(rc.corner_radius, 5);
++	/* ensure a minimum corner width matching the squircle shoulder */
++	return MAX((int)ceil(ssd_get_squircle_radius()), 5);
++}
++
++struct content_corner_iter_ctx {
++	struct view *view;
++	float radius;
++	uint8_t mask;
++	int width;
++	int height;
++};
++
++static void
++apply_content_corners_cb(struct wlr_scene_buffer *buffer, int sx, int sy,
++		void *user_data)
++{
++	struct content_corner_iter_ctx *ctx = user_data;
++	if (ctx->radius <= 0.0f || ctx->mask == WLR_CORNER_NONE) {
++		wlr_scene_buffer_set_corner_radius(buffer, 0.0f,
++			WLR_CORNER_NONE, NULL);
++		return;
++	}
++
++	int dx = 0, dy = 0;
++	for (struct wlr_scene_node *n = &buffer->node;
++			n && n != &ctx->view->content_tree->node;
++			n = n->parent ? &n->parent->node : NULL) {
++		dx += n->x;
++		dy += n->y;
++	}
++
++	struct wlr_box cbox = {
++		.x = -dx,
++		.y = -dy,
++		.width = ctx->width,
++		.height = ctx->height,
++	};
++	wlr_scene_buffer_set_corner_radius(buffer, ctx->radius, ctx->mask, &cbox);
++}
++
++void
++ssd_update_content_corners(struct view *view)
++{
++	if (!view || !view->content_tree) {
++		return;
++	}
++
++	struct content_corner_iter_ctx ctx = {
++		.view = view,
++		.radius = 0.0f,
++		.mask = WLR_CORNER_NONE,
++		.width = view->current.width,
++		.height = view_effective_height(view, /* use_pending */ false),
++	};
++
++	struct ssd *ssd = view->ssd;
++	if (ssd && !view->fullscreen && view->maximized != VIEW_AXIS_BOTH
++			&& !ssd_should_be_squared(ssd) && rc.corner_radius > 0
++			&& ctx.width > 0 && ctx.height > 0) {
++		double sq_r = ssd_get_squircle_radius();
++		double bw = rc.theme ? rc.theme->border_width : 0;
++		double clip_r = sq_r - bw * 0.5;
++		if (clip_r > 0.0) {
++			ctx.radius = (float)clip_r;
++			ctx.mask = ssd->titlebar.height > 0
++				? WLR_CORNER_BOTTOM
++				: WLR_CORNER_ALL;
++		}
++	}
++
++	wlr_scene_node_for_each_buffer(&view->content_tree->node,
++		apply_content_corners_cb, &ctx);
+ }
+ 
+ void
+@@ -243,6 +325,7 @@ ssd_update_geometry(struct ssd *ssd)
+ 		ssd_titlebar_update(ssd);
+ 		ssd_border_update(ssd);
+ 		ssd_shadow_update(ssd);
++		ssd_update_content_corners(view);
+ 	}
+ 
+ 	if (update_extents) {
+@@ -262,6 +345,7 @@ ssd_set_titlebar(struct ssd *ssd, bool enabled)
+ 	ssd_extents_update(ssd);
+ 	ssd_shadow_update(ssd);
+ 	ssd->margin = ssd_thickness(ssd->view);
++	ssd_update_content_corners(ssd->view);
+ }
+ 
+ void
+@@ -286,6 +370,10 @@ ssd_destroy(struct ssd *ssd)
+ 	wlr_scene_node_destroy(&ssd->tree->node);
+ 
+ 	free(ssd);
++	if (view) {
++		view->ssd = NULL;
++		ssd_update_content_corners(view);
++	}
+ }
+ 
+ enum lab_ssd_mode
+@@ -316,6 +404,11 @@ ssd_set_active(struct ssd *ssd, bool active)
+ 		wlr_scene_node_set_enabled(
+ 			&ssd->border.subtrees[active_state].tree->node,
+ 			active == active_state);
++		if (ssd->border.subtrees[active_state].corner_tree) {
++			wlr_scene_node_set_enabled(
++				&ssd->border.subtrees[active_state].corner_tree->node,
++				active == active_state);
++		}
+ 		wlr_scene_node_set_enabled(
+ 			&ssd->titlebar.subtrees[active_state].tree->node,
+ 			active == active_state);
+diff --git a/src/theme.c b/src/theme.c
+index 71e577c..8454ef2 100644
+--- a/src/theme.c
++++ b/src/theme.c
+@@ -44,7 +44,9 @@ struct button {
+ 
+ enum rounded_corner {
+ 	ROUNDED_CORNER_TOP_LEFT,
+-	ROUNDED_CORNER_TOP_RIGHT
++	ROUNDED_CORNER_TOP_RIGHT,
++	ROUNDED_CORNER_BOTTOM_RIGHT,
++	ROUNDED_CORNER_BOTTOM_LEFT,
+ };
+ 
+ struct rounded_corner_ctx {
+@@ -91,6 +93,78 @@ draw_hover_overlay_on_button(cairo_t *cairo, int w, int h)
+ 	cairo_fill(cairo);
+ }
+ 
++/*
++ * Append a clockwise quartic squircle (u^4 + v^4 = 1) corner arc to the
++ * current Cairo path, matching the wlroots GLES2/Pixman squircle shader.
++ * (cx, cy) is the inner center of the corner quadrant and r is the radius.
++ */
++static void
++cairo_quartic_squircle_corner(cairo_t *cairo, double cx, double cy,
++		double r, enum rounded_corner corner, bool move_first)
++{
++	if (r <= 0.0) {
++		if (move_first) {
++			cairo_move_to(cairo, cx, cy);
++		} else {
++			cairo_line_to(cairo, cx, cy);
++		}
++		return;
++	}
++
++	/* 2^(-1/4) = symmetry midpoint on u^4 + v^4 = 1 */
++	const double mid = 0.8408964152537145;
++	const int half_steps = 16;
++	double pts[33][2];
++
++	/* Parameterize quarter-curve from (1, 0) to (0, 1) uniformly */
++	for (int i = 0; i <= half_steps; i++) {
++		double v = ((double)i / (double)half_steps) * mid;
++		double v2 = v * v;
++		double u = pow(fmax(0.0, 1.0 - v2 * v2), 0.25);
++		pts[i][0] = u;
++		pts[i][1] = v;
++	}
++	for (int i = 1; i <= half_steps; i++) {
++		double u = ((double)(half_steps - i) / (double)half_steps) * mid;
++		double u2 = u * u;
++		double v = pow(fmax(0.0, 1.0 - u2 * u2), 0.25);
++		pts[half_steps + i][0] = u;
++		pts[half_steps + i][1] = v;
++	}
++
++	for (int i = 0; i <= 2 * half_steps; i++) {
++		double px, py;
++		switch (corner) {
++		case ROUNDED_CORNER_TOP_LEFT:
++			/* (cx - r, cy) -> (cx, cy - r) */
++			px = cx - r * pts[i][0];
++			py = cy - r * pts[i][1];
++			break;
++		case ROUNDED_CORNER_TOP_RIGHT:
++			/* (cx, cy - r) -> (cx + r, cy) */
++			px = cx + r * pts[2 * half_steps - i][0];
++			py = cy - r * pts[2 * half_steps - i][1];
++			break;
++		case ROUNDED_CORNER_BOTTOM_RIGHT:
++			/* (cx + r, cy) -> (cx, cy + r) */
++			px = cx + r * pts[i][0];
++			py = cy + r * pts[i][1];
++			break;
++		case ROUNDED_CORNER_BOTTOM_LEFT:
++		default:
++			/* (cx, cy + r) -> (cx - r, cy) */
++			px = cx - r * pts[2 * half_steps - i][0];
++			py = cy + r * pts[2 * half_steps - i][1];
++			break;
++		}
++		if (i == 0 && move_first) {
++			cairo_move_to(cairo, px, py);
++		} else {
++			cairo_line_to(cairo, px, py);
++		}
++	}
++}
++
+ /* Round the buffer for the leftmost button in the titlebar */
+ static void
+ round_left_corner_button(cairo_t *cairo, int w, int h)
+@@ -102,10 +176,15 @@ round_left_corner_button(cairo_t *cairo, int w, int h)
+ 	double x = -rc.theme->window_titlebar_padding_width;
+ 	double y = -(rc.theme->titlebar_height - rc.theme->window_button_height) / 2;
+ 
+-	double r = rc.corner_radius - (double)rc.theme->border_width / 2.0;
++	double r = ssd_get_squircle_radius() - (double)rc.theme->border_width / 2.0;
+ 
+ 	cairo_new_sub_path(cairo);
+-	cairo_arc(cairo, x + r, y + r, r, deg * 180, deg * 270);
++	if (r > 0.0) {
++		cairo_quartic_squircle_corner(cairo, x + r, y + r, r,
++			ROUNDED_CORNER_TOP_LEFT, true);
++	} else {
++		cairo_move_to(cairo, x, y);
++	}
+ 	cairo_line_to(cairo, w, y);
+ 	cairo_line_to(cairo, w, h);
+ 	cairo_line_to(cairo, x, h);
+@@ -1210,17 +1289,21 @@ rounded_rect(struct rounded_corner_ctx *ctx)
+ 	cairo_new_sub_path(cairo);
+ 	switch (ctx->corner) {
+ 	case ROUNDED_CORNER_TOP_LEFT:
+-		cairo_arc(cairo, r, r, r, 180 * deg, 270 * deg);
++		cairo_quartic_squircle_corner(cairo, r, r, r,
++			ROUNDED_CORNER_TOP_LEFT, true);
+ 		cairo_line_to(cairo, w, 0);
+ 		cairo_line_to(cairo, w, h);
+ 		cairo_line_to(cairo, 0, h);
+ 		break;
+ 	case ROUNDED_CORNER_TOP_RIGHT:
+-		cairo_arc(cairo, w - r, r, r, -90 * deg, 0 * deg);
++		cairo_quartic_squircle_corner(cairo, w - r, r, r,
++			ROUNDED_CORNER_TOP_RIGHT, true);
+ 		cairo_line_to(cairo, w, h);
+ 		cairo_line_to(cairo, 0, h);
+ 		cairo_line_to(cairo, 0, 0);
+ 		break;
++	default:
++		break;
+ 	}
+ 	cairo_close_path(cairo);
+ 	cairo_set_operator(cairo, CAIRO_OPERATOR_SOURCE);
+@@ -1275,6 +1358,8 @@ rounded_rect(struct rounded_corner_ctx *ctx)
+ 		cairo_move_to(cairo, w - half_line_width, r);
+ 		cairo_line_to(cairo, w - half_line_width, h);
+ 		break;
++	default:
++		break;
+ 	}
+ 	cairo_stroke(cairo);
+ 
+@@ -1323,12 +1408,14 @@ rounded_rect(struct rounded_corner_ctx *ctx)
+ 	half_line_width = line_width / 2.0;
+ 	switch (ctx->corner) {
+ 	case ROUNDED_CORNER_TOP_LEFT:
+-		cairo_move_to(cairo, half_line_width, r);
+-		cairo_arc(cairo, r, r, r - half_line_width, 180 * deg, 270 * deg);
++		cairo_quartic_squircle_corner(cairo, r, r, r - half_line_width,
++			ROUNDED_CORNER_TOP_LEFT, true);
+ 		break;
+ 	case ROUNDED_CORNER_TOP_RIGHT:
+-		cairo_move_to(cairo, w - r, half_line_width);
+-		cairo_arc(cairo, w - r, r, r - half_line_width, -90 * deg, 0 * deg);
++		cairo_quartic_squircle_corner(cairo, w - r, r, r - half_line_width,
++			ROUNDED_CORNER_TOP_RIGHT, true);
++		break;
++	default:
+ 		break;
+ 	}
+ 	cairo_stroke(cairo);
+@@ -1412,10 +1499,62 @@ create_backgrounds(struct theme *theme)
+ 	}
+ }
+ 
++static struct lab_data_buffer *
++create_border_corner(double radius, double line_width,
++		float *border_color, enum rounded_corner corner)
++{
++	int size = (int)ceil(radius);
++	if (size <= 0 || line_width <= 0.0) {
++		return NULL;
++	}
++
++	struct lab_data_buffer *buffer = buffer_create_cairo(size, size, 1);
++	cairo_surface_t *surf = buffer->surface;
++	cairo_t *cairo = cairo_create(surf);
++
++	cairo_set_operator(cairo, CAIRO_OPERATOR_CLEAR);
++	cairo_paint(cairo);
++
++	double lw = MIN(line_width, radius);
++	double half_lw = lw / 2.0;
++	double stroke_r = radius - half_lw;
++	double cx = 0.0, cy = 0.0;
++	switch (corner) {
++	case ROUNDED_CORNER_TOP_LEFT:
++		cx = radius;
++		cy = radius;
++		break;
++	case ROUNDED_CORNER_TOP_RIGHT:
++		cx = (double)size - radius;
++		cy = radius;
++		break;
++	case ROUNDED_CORNER_BOTTOM_RIGHT:
++		cx = (double)size - radius;
++		cy = (double)size - radius;
++		break;
++	case ROUNDED_CORNER_BOTTOM_LEFT:
++		cx = radius;
++		cy = (double)size - radius;
++		break;
++	}
++
++	cairo_set_operator(cairo, CAIRO_OPERATOR_SOURCE);
++	cairo_set_line_cap(cairo, CAIRO_LINE_CAP_BUTT);
++	cairo_set_line_width(cairo, lw);
++	set_cairo_color(cairo, border_color);
++	cairo_quartic_squircle_corner(cairo, cx, cy, stroke_r, corner, true);
++	cairo_stroke(cairo);
++
++	cairo_surface_flush(surf);
++	cairo_destroy(cairo);
++	return buffer;
++}
++
+ static void
+ create_corners(struct theme *theme)
+ {
+ 	int corner_width = ssd_get_corner_width();
++	double squircle_r = ssd_get_squircle_radius();
+ 
+ 	struct wlr_box box = {
+ 		.x = 0,
+@@ -1428,7 +1567,7 @@ create_corners(struct theme *theme)
+ 	FOR_EACH_ACTIVE_STATE(active) {
+ 		struct rounded_corner_ctx ctx = {
+ 			.box = &box,
+-			.radius = rc.corner_radius,
++			.radius = squircle_r,
+ 			.line_width = theme->border_width,
+ 			.fill_pattern = theme->window[active].titlebar_pattern,
+ 			.border_color = theme->window[active].border_color,
+@@ -1437,6 +1576,16 @@ create_corners(struct theme *theme)
+ 		theme->window[active].corner_top_left_normal = rounded_rect(&ctx);
+ 		ctx.corner = ROUNDED_CORNER_TOP_RIGHT;
+ 		theme->window[active].corner_top_right_normal = rounded_rect(&ctx);
++
++		float *bc = theme->window[active].border_color;
++		theme->window[active].border_corner_tl = create_border_corner(
++			squircle_r, theme->border_width, bc, ROUNDED_CORNER_TOP_LEFT);
++		theme->window[active].border_corner_tr = create_border_corner(
++			squircle_r, theme->border_width, bc, ROUNDED_CORNER_TOP_RIGHT);
++		theme->window[active].border_corner_bl = create_border_corner(
++			squircle_r, theme->border_width, bc, ROUNDED_CORNER_BOTTOM_LEFT);
++		theme->window[active].border_corner_br = create_border_corner(
++			squircle_r, theme->border_width, bc, ROUNDED_CORNER_BOTTOM_RIGHT);
+ 	}
+ }
+ 
+@@ -1516,6 +1665,7 @@ shadow_corner_gradient(struct lab_data_buffer *buffer, int visible_size,
+ 	double variance = 0.3 * 0.3;
+ 
+ 	int inset = total_size - visible_size;
++	double squircle_r = ssd_get_squircle_radius();
+ 
+ 	for (int y = 0; y < total_size; y++) {
+ 		uint8_t *pixel_row = &pixels[y * buffer->stride];
+@@ -1533,16 +1683,38 @@ shadow_corner_gradient(struct lab_data_buffer *buffer, int visible_size,
+ 			double alpha = gauss_x * gauss_y;
+ 
+ 			/*
+-			 * Erase the L-shaped region which could be visible
+-			 * through a transparent window but not obscured by the
+-			 * titlebar. If inset is smaller than the titlebar
+-			 * height then there's nothing to do, this is handled by
+-			 * (inset - titlebar_height) being negative.
++			 * Erase the interior of the window's squircle silhouette
++			 * so translucent windows never show shadow bleed through
++			 * their background while preserving shadow right up to
++			 * the curved squircle corner.
+ 			 */
+-			bool in1 = x < inset && y < inset - titlebar_height;
+-			bool in2 = x < inset - titlebar_height && y < inset;
+-			if (in1 || in2) {
+-				alpha = 0.0;
++			double px = (double)x + 0.5;
++			double py = (double)y + 0.5;
++			if (px < (double)inset && py < (double)inset) {
++				if (squircle_r <= 0.0) {
++					bool in1 = x < inset && y < inset - titlebar_height;
++					bool in2 = x < inset - titlebar_height && y < inset;
++					if (in1 || in2) {
++						alpha = 0.0;
++					}
++				} else {
++					double cx = (double)inset - squircle_r;
++					double cy = (double)inset - squircle_r;
++					if (px <= cx || py <= cy) {
++						alpha = 0.0;
++					} else {
++						double ux = (px - cx) / squircle_r;
++						double uy = (py - cy) / squircle_r;
++						double ux2 = ux * ux;
++						double uy2 = uy * uy;
++						double f = ux2 * ux2 + uy2 * uy2 - 1.0;
++						double grad = (4.0 / squircle_r)
++							* hypot(ux2 * ux, uy2 * uy);
++						double dist = f / fmax(grad, 1e-5);
++						double outside = fmin(fmax(dist + 0.5, 0.0), 1.0);
++						alpha *= outside;
++					}
++				}
+ 			}
+ 
+ 			/* RGBA values are all pre-multiplied */
+@@ -1703,8 +1875,8 @@ post_processing(struct theme *theme)
+ 		+ 2 * switcher_classic_theme->item_padding_y
+ 		+ 2 * switcher_classic_theme->item_active_border_width;
+ 
+-	if (rc.corner_radius >= theme->titlebar_height) {
+-		rc.corner_radius = theme->titlebar_height - 1;
++	if ((int)ssd_get_squircle_radius() >= theme->titlebar_height) {
++		rc.corner_radius = (int)floor((theme->titlebar_height - 1) / 1.35);
+ 	}
+ 
+ 	if (rc.resize_corner_range < 0) {
+@@ -1874,6 +2046,10 @@ theme_finish(struct theme *theme)
+ 		zdrop(&theme->window[active].titlebar_fill);
+ 		zdrop(&theme->window[active].corner_top_left_normal);
+ 		zdrop(&theme->window[active].corner_top_right_normal);
++		zdrop(&theme->window[active].border_corner_tl);
++		zdrop(&theme->window[active].border_corner_tr);
++		zdrop(&theme->window[active].border_corner_bl);
++		zdrop(&theme->window[active].border_corner_br);
+ 		zdrop(&theme->window[active].shadow_corner_top);
+ 		zdrop(&theme->window[active].shadow_corner_bottom);
+ 		zdrop(&theme->window[active].shadow_edge);
+diff --git a/src/xdg.c b/src/xdg.c
+index 3c62b52..d3e388d 100644
+--- a/src/xdg.c
++++ b/src/xdg.c
+@@ -22,6 +22,7 @@
+ #include "node.h"
+ #include "output.h"
+ #include "snap-constraints.h"
++#include "ssd.h"
+ #include "view.h"
+ #include "view-impl-common.h"
+ #include "window-rules.h"
+@@ -360,6 +361,8 @@ handle_commit(struct wl_listener *listener, void *data)
+ 			toplevel->scheduled.height = view->current.height;
+ 		}
+ 	}
++
++	ssd_update_content_corners(view);
+ }
+ 
+ static int

@@ -1,0 +1,763 @@
+diff --git a/include/render/gles2.h b/include/render/gles2.h
+index 6b852dc..a06e6ca 100644
+--- a/include/render/gles2.h
++++ b/include/render/gles2.h
+@@ -34,6 +34,10 @@ struct wlr_gles2_tex_shader {
+ 	GLint tex_proj;
+ 	GLint tex;
+ 	GLint alpha;
++	GLint corner_geom;
++	GLint corner_size;
++	GLint corner_radius;
++	GLint corner_enable;
+ 	GLint pos_attrib;
+ };
+ 
+diff --git a/include/wlr/render/pass.h b/include/wlr/render/pass.h
+index 61ab771..9c677b9 100644
+--- a/include/wlr/render/pass.h
++++ b/include/wlr/render/pass.h
+@@ -84,6 +84,20 @@ enum wlr_scale_filter_mode {
+ 	WLR_SCALE_FILTER_NEAREST,
+ };
+ 
++/**
++ * Corner bitmask for compositor squircle corner clipping.
++ */
++enum wlr_corner_location {
++	WLR_CORNER_NONE = 0,
++	WLR_CORNER_TOP_LEFT = 1 << 0,
++	WLR_CORNER_TOP_RIGHT = 1 << 1,
++	WLR_CORNER_BOTTOM_LEFT = 1 << 2,
++	WLR_CORNER_BOTTOM_RIGHT = 1 << 3,
++	WLR_CORNER_TOP = WLR_CORNER_TOP_LEFT | WLR_CORNER_TOP_RIGHT,
++	WLR_CORNER_BOTTOM = WLR_CORNER_BOTTOM_LEFT | WLR_CORNER_BOTTOM_RIGHT,
++	WLR_CORNER_ALL = WLR_CORNER_TOP | WLR_CORNER_BOTTOM,
++};
++
+ struct wlr_render_texture_options {
+ 	/* Source texture */
+ 	struct wlr_texture *texture;
+@@ -122,6 +136,12 @@ struct wlr_render_texture_options {
+ 	 */
+ 	struct wlr_drm_syncobj_timeline *wait_timeline;
+ 	uint64_t wait_point;
++
++	/* Optional quartic squircle (u^4 + v^4 = 1) corner clip in output buffer pixels */
++	float corner_radius;
++	uint8_t corner_mask;
++	/* Envelope box in output buffer coordinates; empty defaults to dst_box */
++	struct wlr_box corner_box;
+ };
+ 
+ /**
+diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
+index 6c627b1..3c85dc9 100644
+--- a/include/wlr/types/wlr_scene.h
++++ b/include/wlr/types/wlr_scene.h
+@@ -219,6 +219,11 @@ struct wlr_scene_buffer {
+ 		// as {R, G, B, A} where the max value of each component is UINT32_MAX
+ 		uint32_t single_pixel_buffer_color[4];
+ 	} WLR_PRIVATE;
++
++	/* Quartic squircle corner clip in logical coordinates (appended for ABI compat) */
++	float corner_radius;
++	uint8_t corner_mask;
++	struct wlr_box corner_box;
+ };
+ 
+ /** A viewport for an output in the scene-graph */
+@@ -578,6 +583,16 @@ void wlr_scene_buffer_set_color_range(struct wlr_scene_buffer *scene_buffer,
+ void wlr_scene_buffer_send_frame_done(struct wlr_scene_buffer *scene_buffer,
+ 	struct wlr_scene_frame_done_event *event);
+ 
++/**
++ * Set a quartic squircle (u^4 + v^4 = 1) corner clip on this buffer.
++ * radius is the squircle shoulder radius in logical pixels (<= 0 disables).
++ * mask is a bitmask of enum wlr_corner_location.
++ * corner_box is the window envelope relative to this buffer's origin in
++ * logical coordinates; pass NULL or an empty box to use the buffer's bounds.
++ */
++void wlr_scene_buffer_set_corner_radius(struct wlr_scene_buffer *scene_buffer,
++	float radius, uint8_t mask, const struct wlr_box *corner_box);
++
+ /**
+  * Add a viewport for the specified output to the scene-graph.
+  *
+diff --git a/render/gles2/pass.c b/render/gles2/pass.c
+index a70ea13..815496d 100644
+--- a/render/gles2/pass.c
++++ b/render/gles2/pass.c
+@@ -223,7 +223,10 @@ static void render_pass_add_texture(struct wlr_render_pass *wlr_pass,
+ 		}
+ 	}
+ 
+-	setup_blending(!texture->has_alpha && alpha == 1.0 ?
++	bool has_corners = options->corner_radius > 0.0f &&
++		options->corner_mask != WLR_CORNER_NONE;
++
++	setup_blending(!texture->has_alpha && alpha == 1.0 && !has_corners ?
+ 		WLR_RENDER_BLEND_MODE_NONE : options->blend_mode);
+ 
+ 	glUseProgram(shader->program);
+@@ -244,6 +247,23 @@ static void render_pass_add_texture(struct wlr_render_pass *wlr_pass,
+ 
+ 	glUniform1i(shader->tex, 0);
+ 	glUniform1f(shader->alpha, alpha);
++	if (has_corners) {
++		struct wlr_box cbox = wlr_box_empty(&options->corner_box) ?
++			dst_box : options->corner_box;
++		glUniform4f(shader->corner_geom,
++			(float)(dst_box.x - cbox.x), (float)(dst_box.y - cbox.y),
++			(float)dst_box.width, (float)dst_box.height);
++		glUniform2f(shader->corner_size,
++			(float)cbox.width, (float)cbox.height);
++		glUniform1f(shader->corner_radius, options->corner_radius);
++		glUniform4f(shader->corner_enable,
++			(options->corner_mask & WLR_CORNER_TOP_LEFT) ? 1.0f : 0.0f,
++			(options->corner_mask & WLR_CORNER_TOP_RIGHT) ? 1.0f : 0.0f,
++			(options->corner_mask & WLR_CORNER_BOTTOM_LEFT) ? 1.0f : 0.0f,
++			(options->corner_mask & WLR_CORNER_BOTTOM_RIGHT) ? 1.0f : 0.0f);
++	} else {
++		glUniform1f(shader->corner_radius, 0.0f);
++	}
+ 	set_proj_matrix(shader->proj, pass->projection_matrix, &dst_box);
+ 	set_tex_matrix(shader->tex_proj, options->transform, &src_fbox);
+ 
+diff --git a/render/gles2/renderer.c b/render/gles2/renderer.c
+index e362dae..8f095ac 100644
+--- a/render/gles2/renderer.c
++++ b/render/gles2/renderer.c
+@@ -651,6 +651,10 @@ struct wlr_renderer *wlr_gles2_renderer_create(struct wlr_egl *egl) {
+ 	renderer->shaders.tex_rgba.tex_proj = glGetUniformLocation(prog, "tex_proj");
+ 	renderer->shaders.tex_rgba.tex = glGetUniformLocation(prog, "tex");
+ 	renderer->shaders.tex_rgba.alpha = glGetUniformLocation(prog, "alpha");
++	renderer->shaders.tex_rgba.corner_geom = glGetUniformLocation(prog, "corner_geom");
++	renderer->shaders.tex_rgba.corner_size = glGetUniformLocation(prog, "corner_size");
++	renderer->shaders.tex_rgba.corner_radius = glGetUniformLocation(prog, "corner_radius");
++	renderer->shaders.tex_rgba.corner_enable = glGetUniformLocation(prog, "corner_enable");
+ 	renderer->shaders.tex_rgba.pos_attrib = glGetAttribLocation(prog, "pos");
+ 
+ 	renderer->shaders.tex_rgbx.program = prog =
+@@ -662,6 +666,10 @@ struct wlr_renderer *wlr_gles2_renderer_create(struct wlr_egl *egl) {
+ 	renderer->shaders.tex_rgbx.tex_proj = glGetUniformLocation(prog, "tex_proj");
+ 	renderer->shaders.tex_rgbx.tex = glGetUniformLocation(prog, "tex");
+ 	renderer->shaders.tex_rgbx.alpha = glGetUniformLocation(prog, "alpha");
++	renderer->shaders.tex_rgbx.corner_geom = glGetUniformLocation(prog, "corner_geom");
++	renderer->shaders.tex_rgbx.corner_size = glGetUniformLocation(prog, "corner_size");
++	renderer->shaders.tex_rgbx.corner_radius = glGetUniformLocation(prog, "corner_radius");
++	renderer->shaders.tex_rgbx.corner_enable = glGetUniformLocation(prog, "corner_enable");
+ 	renderer->shaders.tex_rgbx.pos_attrib = glGetAttribLocation(prog, "pos");
+ 
+ 	if (renderer->exts.OES_egl_image_external) {
+@@ -674,6 +682,10 @@ struct wlr_renderer *wlr_gles2_renderer_create(struct wlr_egl *egl) {
+ 		renderer->shaders.tex_ext.tex_proj = glGetUniformLocation(prog, "tex_proj");
+ 		renderer->shaders.tex_ext.tex = glGetUniformLocation(prog, "tex");
+ 		renderer->shaders.tex_ext.alpha = glGetUniformLocation(prog, "alpha");
++		renderer->shaders.tex_ext.corner_geom = glGetUniformLocation(prog, "corner_geom");
++		renderer->shaders.tex_ext.corner_size = glGetUniformLocation(prog, "corner_size");
++		renderer->shaders.tex_ext.corner_radius = glGetUniformLocation(prog, "corner_radius");
++		renderer->shaders.tex_ext.corner_enable = glGetUniformLocation(prog, "corner_enable");
+ 		renderer->shaders.tex_ext.pos_attrib = glGetAttribLocation(prog, "pos");
+ 	}
+ 
+diff --git a/render/gles2/shaders/common.vert b/render/gles2/shaders/common.vert
+index f51548a..9585c31 100644
+--- a/render/gles2/shaders/common.vert
++++ b/render/gles2/shaders/common.vert
+@@ -2,9 +2,11 @@ uniform mat3 proj;
+ uniform mat3 tex_proj;
+ attribute vec2 pos;
+ varying vec2 v_texcoord;
++varying vec2 v_local_pos;
+ 
+ void main() {
+ 	vec3 pos3 = vec3(pos, 1.0);
+ 	gl_Position = vec4(pos3 * proj, 1.0);
+ 	v_texcoord = (pos3 * tex_proj).xy;
++	v_local_pos = pos;
+ }
+diff --git a/render/gles2/shaders/tex_external.frag b/render/gles2/shaders/tex_external.frag
+index 73909fe..14046ed 100644
+--- a/render/gles2/shaders/tex_external.frag
++++ b/render/gles2/shaders/tex_external.frag
+@@ -7,9 +7,46 @@ precision mediump float;
+ #endif
+ 
+ varying vec2 v_texcoord;
++varying vec2 v_local_pos;
+ uniform samplerExternalOES texture0;
+ uniform float alpha;
++uniform vec4 corner_geom;
++uniform vec2 corner_size;
++uniform float corner_radius;
++uniform vec4 corner_enable;
++
++float squircle_alpha() {
++	if (corner_radius <= 0.0) {
++		return 1.0;
++	}
++	vec2 p = v_local_pos * corner_geom.zw + corner_geom.xy;
++	float r = min(corner_radius, min(corner_size.x, corner_size.y) * 0.5);
++	vec2 q = vec2(0.0);
++	float enabled = 0.0;
++	if (p.x < r && p.y < r) {
++		q = vec2(r - p.x, r - p.y);
++		enabled = corner_enable.x;
++	} else if (p.x > corner_size.x - r && p.y < r) {
++		q = vec2(p.x - (corner_size.x - r), r - p.y);
++		enabled = corner_enable.y;
++	} else if (p.x < r && p.y > corner_size.y - r) {
++		q = vec2(r - p.x, p.y - (corner_size.y - r));
++		enabled = corner_enable.z;
++	} else if (p.x > corner_size.x - r && p.y > corner_size.y - r) {
++		q = vec2(p.x - (corner_size.x - r), p.y - (corner_size.y - r));
++		enabled = corner_enable.w;
++	}
++	if (enabled < 0.5) {
++		return 1.0;
++	}
++	vec2 u = q / r;
++	vec2 u2 = u * u;
++	float f = dot(u2, u2) - 1.0;
++	float grad = (4.0 / r) * length(u2 * u);
++	float dist = f / max(grad, 1e-5);
++	return clamp(0.5 - dist, 0.0, 1.0);
++}
+ 
+ void main() {
+-	gl_FragColor = texture2D(texture0, v_texcoord) * alpha;
++	gl_FragColor = texture2D(texture0, v_texcoord) * (alpha * squircle_alpha());
+ }
+diff --git a/render/gles2/shaders/tex_rgba.frag b/render/gles2/shaders/tex_rgba.frag
+index c0a0dea..321d8f1 100644
+--- a/render/gles2/shaders/tex_rgba.frag
++++ b/render/gles2/shaders/tex_rgba.frag
+@@ -5,9 +5,46 @@ precision mediump float;
+ #endif
+ 
+ varying vec2 v_texcoord;
++varying vec2 v_local_pos;
+ uniform sampler2D tex;
+ uniform float alpha;
++uniform vec4 corner_geom;
++uniform vec2 corner_size;
++uniform float corner_radius;
++uniform vec4 corner_enable;
++
++float squircle_alpha() {
++	if (corner_radius <= 0.0) {
++		return 1.0;
++	}
++	vec2 p = v_local_pos * corner_geom.zw + corner_geom.xy;
++	float r = min(corner_radius, min(corner_size.x, corner_size.y) * 0.5);
++	vec2 q = vec2(0.0);
++	float enabled = 0.0;
++	if (p.x < r && p.y < r) {
++		q = vec2(r - p.x, r - p.y);
++		enabled = corner_enable.x;
++	} else if (p.x > corner_size.x - r && p.y < r) {
++		q = vec2(p.x - (corner_size.x - r), r - p.y);
++		enabled = corner_enable.y;
++	} else if (p.x < r && p.y > corner_size.y - r) {
++		q = vec2(r - p.x, p.y - (corner_size.y - r));
++		enabled = corner_enable.z;
++	} else if (p.x > corner_size.x - r && p.y > corner_size.y - r) {
++		q = vec2(p.x - (corner_size.x - r), p.y - (corner_size.y - r));
++		enabled = corner_enable.w;
++	}
++	if (enabled < 0.5) {
++		return 1.0;
++	}
++	vec2 u = q / r;
++	vec2 u2 = u * u;
++	float f = dot(u2, u2) - 1.0;
++	float grad = (4.0 / r) * length(u2 * u);
++	float dist = f / max(grad, 1e-5);
++	return clamp(0.5 - dist, 0.0, 1.0);
++}
+ 
+ void main() {
+-	gl_FragColor = texture2D(tex, v_texcoord) * alpha;
++	gl_FragColor = texture2D(tex, v_texcoord) * (alpha * squircle_alpha());
+ }
+diff --git a/render/gles2/shaders/tex_rgbx.frag b/render/gles2/shaders/tex_rgbx.frag
+index ae40ad5..c42161e 100644
+--- a/render/gles2/shaders/tex_rgbx.frag
++++ b/render/gles2/shaders/tex_rgbx.frag
+@@ -5,9 +5,46 @@ precision mediump float;
+ #endif
+ 
+ varying vec2 v_texcoord;
++varying vec2 v_local_pos;
+ uniform sampler2D tex;
+ uniform float alpha;
++uniform vec4 corner_geom;
++uniform vec2 corner_size;
++uniform float corner_radius;
++uniform vec4 corner_enable;
++
++float squircle_alpha() {
++	if (corner_radius <= 0.0) {
++		return 1.0;
++	}
++	vec2 p = v_local_pos * corner_geom.zw + corner_geom.xy;
++	float r = min(corner_radius, min(corner_size.x, corner_size.y) * 0.5);
++	vec2 q = vec2(0.0);
++	float enabled = 0.0;
++	if (p.x < r && p.y < r) {
++		q = vec2(r - p.x, r - p.y);
++		enabled = corner_enable.x;
++	} else if (p.x > corner_size.x - r && p.y < r) {
++		q = vec2(p.x - (corner_size.x - r), r - p.y);
++		enabled = corner_enable.y;
++	} else if (p.x < r && p.y > corner_size.y - r) {
++		q = vec2(r - p.x, p.y - (corner_size.y - r));
++		enabled = corner_enable.z;
++	} else if (p.x > corner_size.x - r && p.y > corner_size.y - r) {
++		q = vec2(p.x - (corner_size.x - r), p.y - (corner_size.y - r));
++		enabled = corner_enable.w;
++	}
++	if (enabled < 0.5) {
++		return 1.0;
++	}
++	vec2 u = q / r;
++	vec2 u2 = u * u;
++	float f = dot(u2, u2) - 1.0;
++	float grad = (4.0 / r) * length(u2 * u);
++	float dist = f / max(grad, 1e-5);
++	return clamp(0.5 - dist, 0.0, 1.0);
++}
+ 
+ void main() {
+-	gl_FragColor = vec4(texture2D(tex, v_texcoord).rgb, 1.0) * alpha;
++	gl_FragColor = vec4(texture2D(tex, v_texcoord).rgb, 1.0) * (alpha * squircle_alpha());
+ }
+diff --git a/render/pixman/pass.c b/render/pixman/pass.c
+index af738bb..cf70196 100644
+--- a/render/pixman/pass.c
++++ b/render/pixman/pass.c
+@@ -1,7 +1,98 @@
+ #include <assert.h>
++#include <math.h>
+ #include <stdlib.h>
+ #include "render/pixman.h"
+ 
++struct pixman_squircle_cache {
++	int ri;
++	int r_q8;
++	int alpha_q8;
++	pixman_image_t *masks[4];
++};
++
++static struct pixman_squircle_cache squircle_cache = {0};
++
++static pixman_image_t *get_squircle_corner_mask(int corner_idx, float r, float alpha) {
++	int ri = (int)ceilf(r);
++	if (ri <= 0) {
++		return NULL;
++	}
++	int r_q8 = (int)lroundf(r * 256.0f);
++	int alpha_q8 = (int)lroundf(alpha * 256.0f);
++	if (squircle_cache.ri == ri && squircle_cache.r_q8 == r_q8 &&
++			squircle_cache.alpha_q8 == alpha_q8 &&
++			squircle_cache.masks[corner_idx] != NULL) {
++		return squircle_cache.masks[corner_idx];
++	}
++	if (squircle_cache.ri != ri || squircle_cache.r_q8 != r_q8 ||
++			squircle_cache.alpha_q8 != alpha_q8) {
++		for (int i = 0; i < 4; i++) {
++			if (squircle_cache.masks[i]) {
++				pixman_image_unref(squircle_cache.masks[i]);
++				squircle_cache.masks[i] = NULL;
++			}
++		}
++		squircle_cache.ri = ri;
++		squircle_cache.r_q8 = r_q8;
++		squircle_cache.alpha_q8 = alpha_q8;
++	}
++
++	pixman_image_t *img = pixman_image_create_bits(PIXMAN_a8, ri, ri, NULL, 0);
++	if (!img) {
++		return NULL;
++	}
++	uint8_t *data = (uint8_t *)pixman_image_get_data(img);
++	int stride = pixman_image_get_stride(img);
++	bool flip_x = (corner_idx == 1 || corner_idx == 3);
++	bool flip_y = (corner_idx == 2 || corner_idx == 3);
++
++	for (int iy = 0; iy < ri; iy++) {
++		float dy = flip_y ? ((float)ri - (iy + 0.5f)) : (iy + 0.5f);
++		uint8_t *row = data + iy * stride;
++		for (int ix = 0; ix < ri; ix++) {
++			float dx = flip_x ? ((float)ri - (ix + 0.5f)) : (ix + 0.5f);
++			float cov = 1.0f;
++			if (dx < r && dy < r) {
++				float ux = (r - dx) / r;
++				float uy = (r - dy) / r;
++				float ux2 = ux * ux;
++				float uy2 = uy * uy;
++				float f = ux2 * ux2 + uy2 * uy2 - 1.0f;
++				float gx = ux2 * ux;
++				float gy = uy2 * uy;
++				float grad = (4.0f / r) * hypotf(gx, gy);
++				float dist = f / fmaxf(grad, 1e-5f);
++				cov = 0.5f - dist;
++				if (cov < 0.0f) {
++					cov = 0.0f;
++				} else if (cov > 1.0f) {
++					cov = 1.0f;
++				}
++			}
++			int v = (int)lroundf(cov * alpha * 255.0f);
++			row[ix] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
++		}
++	}
++
++	squircle_cache.masks[corner_idx] = img;
++	return img;
++}
++
++static void composite_texture_quad(pixman_op_t op,
++		pixman_image_t *src, pixman_image_t *mask, pixman_image_t *dst,
++		bool transformed, const struct wlr_box *src_box,
++		const struct wlr_box *dst_box, int mask_x, int mask_y) {
++	if (transformed) {
++		pixman_image_composite32(op, src, mask, dst,
++			0, 0, mask_x, mask_y,
++			dst_box->x, dst_box->y, dst_box->width, dst_box->height);
++	} else {
++		pixman_image_composite32(op, src, mask, dst,
++			src_box->x, src_box->y, mask_x, mask_y,
++			dst_box->x, dst_box->y, src_box->width, src_box->height);
++	}
++}
++
+ static const struct wlr_render_pass_impl render_pass_impl;
+ 
+ static struct wlr_pixman_render_pass *get_render_pass(struct wlr_render_pass *wlr_pass) {
+@@ -75,9 +166,11 @@ static void render_pass_add_texture(struct wlr_render_pass *wlr_pass,
+ 	wlr_box_transform(&src_box_transformed, &src_box, options->transform,
+ 		buffer->buffer->width, buffer->buffer->height);
+ 
+-	if (options->transform != WL_OUTPUT_TRANSFORM_NORMAL ||
+-			src_box_transformed.width != dst_box.width ||
+-			src_box_transformed.height != dst_box.height) {
++	bool transformed = options->transform != WL_OUTPUT_TRANSFORM_NORMAL ||
++		src_box_transformed.width != dst_box.width ||
++		src_box_transformed.height != dst_box.height;
++
++	if (transformed) {
+ 		// Cosinus/sinus values are exact integers for enum wl_output_transform entries
+ 		int tr_cos = 1, tr_sin = 0, tr_x = 0, tr_y = 0;
+ 		switch (options->transform) {
+@@ -105,53 +198,26 @@ static void render_pass_add_texture(struct wlr_render_pass *wlr_pass,
+ 			break;
+ 		}
+ 
+-		// Pixman transforms are generally the opposite of what you expect because they
+-		// apply to the coordinate system rather than the image.  The comments here
+-		// refer to what happens to the image, so all the code between
+-		// pixman_transform_init_identity() and pixman_image_set_transform() is probably
+-		// best read backwards.  Also this means translations are in the opposite
+-		// direction, imagine them as moving the origin around rather than moving the
+-		// image.
+-		//
+-		// Beware that this doesn't work quite the same as wp_viewporter: We apply crop
+-		// before transform and scale, whereas it defines crop in post-transform-scale
+-		// coordinates.  But this only applies to internal wlroots code - the viewporter
+-		// extension code makes sure that to clients everything works as it should.
+-
+ 		struct pixman_transform transform;
+ 		pixman_transform_init_identity(&transform);
+ 
+-		// Apply scaling to get to the dst_box size.  Because the scaling is applied last
+-		// it depends on the whether the rotation swapped width and height, which is why
+-		// we use src_box_transformed instead of src_box.
+ 		pixman_transform_scale(&transform, NULL,
+ 			pixman_double_to_fixed(src_box_transformed.width / (double)dst_box.width),
+ 			pixman_double_to_fixed(src_box_transformed.height / (double)dst_box.height));
+ 
+-		// pixman rotates about the origin which again leaves everything outside of the
+-		// viewport.  Translate the result so that its new top-left corner is back at the
+-		// origin.
+ 		pixman_transform_translate(&transform, NULL,
+ 			-pixman_int_to_fixed(tr_x), -pixman_int_to_fixed(tr_y));
+ 
+-		// Apply the rotation
+ 		pixman_transform_rotate(&transform, NULL,
+ 			pixman_int_to_fixed(tr_cos), pixman_int_to_fixed(tr_sin));
+ 
+-		// Apply flip before rotation
+ 		if (options->transform >= WL_OUTPUT_TRANSFORM_FLIPPED) {
+-			// The flip leaves everything left of the Y axis which is outside the
+-			// viewport. So translate everything back into the viewport.
+ 			pixman_transform_translate(&transform, NULL,
+ 				-pixman_int_to_fixed(src_box.width), pixman_int_to_fixed(0));
+-			// Flip by applying a scale of -1 to the X axis
+ 			pixman_transform_scale(&transform, NULL,
+ 				pixman_int_to_fixed(-1), pixman_int_to_fixed(1));
+ 		}
+ 
+-		// Apply the translation for source crop so the origin is now at the top-left of
+-		// the region we're actually using.  Do this last so all the other transforms
+-		// apply on top of this.
+ 		pixman_transform_translate(&transform, NULL,
+ 			pixman_int_to_fixed(src_box.x), pixman_int_to_fixed(src_box.y));
+ 
+@@ -166,26 +232,87 @@ static void render_pass_add_texture(struct wlr_render_pass *wlr_pass,
+ 			pixman_image_set_filter(texture->image, PIXMAN_FILTER_NEAREST, NULL, 0);
+ 			break;
+ 		}
++	} else {
++		pixman_image_set_transform(texture->image, NULL);
++	}
+ 
+-		// Now composite the result onto the pass buffer.  We specify a source origin of 0,0
+-		// because the x,y part of source crop is already done using the transform. The
+-		// width,height part of source crop is done here by the width and height we pass:
+-		// because of the scaling, cropping at the end by dst_box.{width,height} is
+-		// equivalent to if we cropped at the start by src_box.{width,height}.
+-		pixman_image_composite32(op, texture->image, mask, buffer->image,
+-			0, 0, // source x,y
+-			0, 0, // mask x,y
+-			dst_box.x, dst_box.y, // dest x,y
+-			dst_box.width, dst_box.height // composite width,height
+-		);
++	bool has_corners = options->corner_radius > 0.0f &&
++		options->corner_mask != WLR_CORNER_NONE;
++	struct wlr_box cbox = wlr_box_empty(&options->corner_box) ?
++		dst_box : options->corner_box;
++	float cr = has_corners ?
++		fminf(options->corner_radius, fminf((float)cbox.width, (float)cbox.height) * 0.5f) :
++		0.0f;
++	int ri = (int)ceilf(cr);
++
++	if (has_corners && ri > 0) {
++		struct wlr_box crects[4] = {
++			{ cbox.x, cbox.y, ri, ri },
++			{ cbox.x + cbox.width - ri, cbox.y, ri, ri },
++			{ cbox.x, cbox.y + cbox.height - ri, ri, ri },
++			{ cbox.x + cbox.width - ri, cbox.y + cbox.height - ri, ri, ri },
++		};
++		static const uint8_t cbits[4] = {
++			WLR_CORNER_TOP_LEFT,
++			WLR_CORNER_TOP_RIGHT,
++			WLR_CORNER_BOTTOM_LEFT,
++			WLR_CORNER_BOTTOM_RIGHT,
++		};
++
++		pixman_region32_t base_clip, interior_clip, corner_clip;
++		pixman_region32_init_rect(&base_clip,
++			dst_box.x, dst_box.y, dst_box.width, dst_box.height);
++		if (options->clip) {
++			pixman_region32_intersect(&base_clip, &base_clip, options->clip);
++		}
++		pixman_region32_init(&interior_clip);
++		pixman_region32_copy(&interior_clip, &base_clip);
++		for (int i = 0; i < 4; i++) {
++			if (options->corner_mask & cbits[i]) {
++				pixman_region32_t crgn;
++				pixman_region32_init_rect(&crgn,
++					crects[i].x, crects[i].y, crects[i].width, crects[i].height);
++				pixman_region32_subtract(&interior_clip, &interior_clip, &crgn);
++				pixman_region32_fini(&crgn);
++			}
++		}
+ 
+-		pixman_image_set_transform(texture->image, NULL);
++		if (!pixman_region32_empty(&interior_clip)) {
++			pixman_image_set_clip_region32(buffer->image, &interior_clip);
++			composite_texture_quad(op, texture->image, mask, buffer->image,
++				transformed, &src_box, &dst_box, 0, 0);
++		}
++
++		pixman_region32_init(&corner_clip);
++		for (int i = 0; i < 4; i++) {
++			if (!(options->corner_mask & cbits[i])) {
++				continue;
++			}
++			pixman_region32_intersect_rect(&corner_clip, &base_clip,
++				crects[i].x, crects[i].y, crects[i].width, crects[i].height);
++			if (pixman_region32_empty(&corner_clip)) {
++				continue;
++			}
++			pixman_image_t *cmask = get_squircle_corner_mask(i, cr, alpha);
++			if (!cmask) {
++				continue;
++			}
++			pixman_image_set_clip_region32(buffer->image, &corner_clip);
++			composite_texture_quad(PIXMAN_OP_OVER, texture->image, cmask,
++				buffer->image, transformed, &src_box, &dst_box,
++				dst_box.x - crects[i].x, dst_box.y - crects[i].y);
++		}
++
++		pixman_region32_fini(&corner_clip);
++		pixman_region32_fini(&interior_clip);
++		pixman_region32_fini(&base_clip);
+ 	} else {
+-		// No transforms or crop needed, just a straight blit from the source
++		composite_texture_quad(op, texture->image, mask, buffer->image,
++			transformed, &src_box, &dst_box, 0, 0);
++	}
++
++	if (transformed) {
+ 		pixman_image_set_transform(texture->image, NULL);
+-		pixman_image_composite32(op, texture->image, mask, buffer->image,
+-			src_box.x, src_box.y, 0, 0, dst_box.x, dst_box.y,
+-			src_box.width, src_box.height);
+ 	}
+ 
+ 	pixman_image_set_clip_region32(buffer->image, NULL);
+diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
+index 7bc8b76..9d081ef 100644
+--- a/types/scene/wlr_scene.c
++++ b/types/scene/wlr_scene.c
+@@ -1,4 +1,5 @@
+ #include <assert.h>
++#include <math.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <wlr/backend.h>
+@@ -281,8 +282,46 @@ static void scene_node_opaque_region(struct wlr_scene_node *node, int x, int y,
+ 			pixman_region32_copy(opaque, &scene_buffer->opaque_region);
+ 			pixman_region32_intersect_rect(opaque, opaque, 0, 0, width, height);
+ 			pixman_region32_translate(opaque, x, y);
+-			return;
++		} else {
++			pixman_region32_fini(opaque);
++			pixman_region32_init_rect(opaque, x, y, width, height);
+ 		}
++
++		if (scene_buffer->corner_radius > 0.0f &&
++				scene_buffer->corner_mask != WLR_CORNER_NONE) {
++			struct wlr_box env = wlr_box_empty(&scene_buffer->corner_box) ?
++				(struct wlr_box){ .x = x, .y = y, .width = width, .height = height } :
++				(struct wlr_box){
++					.x = x + scene_buffer->corner_box.x,
++					.y = y + scene_buffer->corner_box.y,
++					.width = scene_buffer->corner_box.width,
++					.height = scene_buffer->corner_box.height,
++				};
++			int r = (int)ceilf(scene_buffer->corner_radius) + 1;
++			pixman_region32_t corner;
++			if (scene_buffer->corner_mask & WLR_CORNER_TOP_LEFT) {
++				pixman_region32_init_rect(&corner, env.x, env.y, r, r);
++				pixman_region32_subtract(opaque, opaque, &corner);
++				pixman_region32_fini(&corner);
++			}
++			if (scene_buffer->corner_mask & WLR_CORNER_TOP_RIGHT) {
++				pixman_region32_init_rect(&corner, env.x + env.width - r, env.y, r, r);
++				pixman_region32_subtract(opaque, opaque, &corner);
++				pixman_region32_fini(&corner);
++			}
++			if (scene_buffer->corner_mask & WLR_CORNER_BOTTOM_LEFT) {
++				pixman_region32_init_rect(&corner, env.x, env.y + env.height - r, r, r);
++				pixman_region32_subtract(opaque, opaque, &corner);
++				pixman_region32_fini(&corner);
++			}
++			if (scene_buffer->corner_mask & WLR_CORNER_BOTTOM_RIGHT) {
++				pixman_region32_init_rect(&corner,
++					env.x + env.width - r, env.y + env.height - r, r, r);
++				pixman_region32_subtract(opaque, opaque, &corner);
++				pixman_region32_fini(&corner);
++			}
++		}
++		return;
+ 	}
+ 
+ 	pixman_region32_fini(opaque);
+@@ -1095,6 +1134,26 @@ void wlr_scene_buffer_set_source_box(struct wlr_scene_buffer *scene_buffer,
+ 	scene_node_update(&scene_buffer->node, NULL);
+ }
+ 
++void wlr_scene_buffer_set_corner_radius(struct wlr_scene_buffer *scene_buffer,
++		float radius, uint8_t mask, const struct wlr_box *corner_box) {
++	if (radius <= 0.0f || mask == WLR_CORNER_NONE) {
++		radius = 0.0f;
++		mask = WLR_CORNER_NONE;
++	}
++	struct wlr_box box = corner_box ? *corner_box : (struct wlr_box){0};
++	if (scene_buffer->corner_radius == radius &&
++			scene_buffer->corner_mask == mask &&
++			wlr_box_equal(&scene_buffer->corner_box, &box)) {
++		return;
++	}
++
++	scene_buffer->corner_radius = radius;
++	scene_buffer->corner_mask = mask;
++	scene_buffer->corner_box = box;
++
++	scene_node_update(&scene_buffer->node, NULL);
++}
++
+ void wlr_scene_buffer_set_dest_size(struct wlr_scene_buffer *scene_buffer,
+ 		int width, int height) {
+ 	if (scene_buffer->dst_width == width && scene_buffer->dst_height == height) {
+@@ -1499,7 +1558,10 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
+ 	case WLR_SCENE_NODE_BUFFER:;
+ 		struct wlr_scene_buffer *scene_buffer = wlr_scene_buffer_from_node(node);
+ 
+-		if (scene_buffer->is_single_pixel_buffer) {
++		bool has_corners = scene_buffer->corner_radius > 0.0f &&
++			scene_buffer->corner_mask != WLR_CORNER_NONE;
++
++		if (scene_buffer->is_single_pixel_buffer && !has_corners) {
+ 			// Render the buffer as a rect, this is likely to be more efficient
+ 			wlr_render_pass_add_rect(data->render_pass, &(struct wlr_render_rect_options){
+ 				.box = dst_box,
+@@ -1538,6 +1600,25 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
+ 			WLR_COLOR_TRANSFER_FUNCTION_SRGB, &srgb_lum);
+ 		float luminance_multiplier = get_luminance_multiplier(&src_lum, &srgb_lum);
+ 
++		float corner_radius = 0.0f;
++		uint8_t corner_mask = WLR_CORNER_NONE;
++		struct wlr_box corner_box = {0};
++		if (has_corners) {
++			corner_radius = scene_buffer->corner_radius * data->scale;
++			corner_mask = scene_buffer->corner_mask;
++			if (!wlr_box_empty(&scene_buffer->corner_box)) {
++				corner_box = (struct wlr_box){
++					.x = x + scene_buffer->corner_box.x,
++					.y = y + scene_buffer->corner_box.y,
++					.width = scene_buffer->corner_box.width,
++					.height = scene_buffer->corner_box.height,
++				};
++				transform_output_box(&corner_box, data);
++			} else {
++				corner_box = dst_box;
++			}
++		}
++
+ 		wlr_render_pass_add_texture(data->render_pass, &(struct wlr_render_texture_options) {
+ 			.texture = texture,
+ 			.src_box = scene_buffer->src_box,
+@@ -1546,7 +1627,7 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
+ 			.clip = &render_region,
+ 			.alpha = &scene_buffer->opacity,
+ 			.filter_mode = scene_buffer->filter_mode,
+-			.blend_mode = !data->output->scene->calculate_visibility ||
++			.blend_mode = has_corners || !data->output->scene->calculate_visibility ||
+ 					!pixman_region32_empty(&opaque) ?
+ 				WLR_RENDER_BLEND_MODE_PREMULTIPLIED : WLR_RENDER_BLEND_MODE_NONE,
+ 			.transfer_function = scene_buffer->transfer_function,
+@@ -1556,6 +1637,9 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
+ 			.luminance_multiplier = &luminance_multiplier,
+ 			.wait_timeline = scene_buffer->wait_timeline,
+ 			.wait_point = scene_buffer->wait_point,
++			.corner_radius = corner_radius,
++			.corner_mask = corner_mask,
++			.corner_box = corner_box,
+ 		});
+ 
+ 		struct wlr_scene_output_sample_event sample_event = {
+@@ -2087,6 +2171,9 @@ static enum scene_direct_scanout_result scene_entry_try_direct_scanout(
+ 	if (buffer->buffer == NULL) {
+ 		return SCANOUT_INELIGIBLE;
+ 	}
++	if (buffer->corner_radius > 0.0f && buffer->corner_mask != WLR_CORNER_NONE) {
++		return SCANOUT_INELIGIBLE;
++	}
+ 
+ 	// The native size of the buffer after any transform is applied
+ 	int default_width = buffer->buffer->width;
