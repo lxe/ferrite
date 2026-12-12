@@ -15,11 +15,16 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$USER_ID}"
 export XDG_SESSION_TYPE=wayland
 export LIBSEAT_BACKEND=noop
 export FREETYPE_PROPERTIES="truetype:interpreter-version=40"
+export FC_FONTATIONS=1
 export FC_ANTIALIAS=true
+export FC_HINTING=true
+export FC_HINTSTYLE=hintslight
 export FC_AUTOHINT=false
 export FC_RGBA=none
 export CAIRO_ANTIALIAS=gray
 export XFT_ANTIALIAS=1
+export XFT_HINTING=1
+export XFT_HINTSTYLE=hintslight
 export XFT_AUTOHINT=0
 export XFT_RGBA=none
 export GTK_THEME=Adwaita:dark
@@ -64,10 +69,14 @@ resolve_scale() {
 }
 
 apply_hinting() {
-  if [ "$1" = 1 ] || [ "$1" = 1.0 ]; then
-    export FC_HINTING=true FC_HINTSTYLE=hintslight XFT_HINTING=1 XFT_HINTSTYLE=hintslight
-  else
-    export FC_HINTING=false FC_HINTSTYLE=hintnone XFT_HINTING=0 XFT_HINTSTYLE=hintnone
+  # Keep native v40 slight hinting active across 1x and fractional HiDPI scales
+  # (matches crisp host font smoothing on 140 PPI 7680x2160@4/3 panels).
+  export FC_HINTING=true FC_HINTSTYLE=hintslight XFT_HINTING=1 XFT_HINTSTYLE=hintslight
+}
+
+labwc_preload_env() {
+  if [ -r /usr/local/lib/libferrite-exact-scale.so ]; then
+    printf 'LD_PRELOAD=/usr/local/lib/libferrite-exact-scale.so'
   fi
 }
 
@@ -92,18 +101,20 @@ if [ -e /dev/nvidia0 ] && [ -e /dev/dri/renderD128 ]; then
   SCALE="${REQ_SCALE:-1.3333334}"
   apply_hinting "$SCALE"
   export FERRITE_ACTIVE_SCALE="$SCALE"
+  export FERRITE_EXACT_SCALE="$SCALE"
   export FERRITE_ACTIVE_MODE="$REQ_MODE"
+  LABWC_PRELOAD="$(labwc_preload_env)"
   LABWC_DBG=""
   grep -qw ferrite.verbose /proc/cmdline 2>/dev/null && LABWC_DBG="-d"
   if [ "$WM" = labwc ]; then
     if [ "$WLR_RENDERER" = pixman ]; then
       unset WLR_RENDER_DRM_DEVICE GBM_BACKEND __GLX_VENDOR_LIBRARY_NAME __EGL_VENDOR_LIBRARY_FILENAMES
-      exec labwc $LABWC_DBG -C /etc/xdg/labwc "$@" 2>"$SWAY_LOG"
+      exec env $LABWC_PRELOAD labwc $LABWC_DBG -C /etc/xdg/labwc "$@" 2>"$SWAY_LOG"
     fi
     # Clean any stale Wayland sockets before launching so readiness checks this instance.
     rm -f "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null || true
     echo "=== desktop launching labwc renderer=$WLR_RENDERER uid=$USER_ID groups=$(id -Gn 2>/dev/null || true) ===" > "$SWAY_LOG"
-    labwc $LABWC_DBG -C /etc/xdg/labwc "$@" 2>>"$SWAY_LOG" &
+    env $LABWC_PRELOAD labwc $LABWC_DBG -C /etc/xdg/labwc "$@" 2>>"$SWAY_LOG" &
     LABWC_PID=$!
     READY=0
     TICKS=0
@@ -139,7 +150,7 @@ if [ -e /dev/nvidia0 ] && [ -e /dev/dri/renderD128 ]; then
     sync
     unset WLR_RENDER_DRM_DEVICE GBM_BACKEND __GLX_VENDOR_LIBRARY_NAME __EGL_VENDOR_LIBRARY_FILENAMES
     export WLR_RENDERER=pixman
-    exec labwc -d -C /etc/xdg/labwc "$@" 2>>"$SWAY_LOG"
+    exec env $LABWC_PRELOAD labwc -d -C /etc/xdg/labwc "$@" 2>>"$SWAY_LOG"
   fi
   if [ -n "$REQ_MODE" ]; then
     printf 'output * mode %s scale %s subpixel none\n' "$REQ_MODE" "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
@@ -202,10 +213,12 @@ else
   HZ=${FERRITE_HZ:-120}
   MODE=${REQ_MODE:-${W}x${H}@${HZ}Hz}
   export FERRITE_ACTIVE_SCALE="$SCALE"
+  export FERRITE_EXACT_SCALE="$SCALE"
   export FERRITE_ACTIVE_MODE="$MODE"
   export WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1
   if [ "$WM" = labwc ]; then
-    exec labwc -C /etc/xdg/labwc "$@" 2>"$SWAY_LOG"
+    LABWC_PRELOAD="$(labwc_preload_env)"
+    exec env $LABWC_PRELOAD labwc -C /etc/xdg/labwc "$@" 2>"$SWAY_LOG"
   fi
   printf 'output * mode %s scale %s subpixel none\n' "$MODE" "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
   exec sway "$@" 2>"$SWAY_LOG"

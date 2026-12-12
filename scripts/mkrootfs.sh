@@ -72,6 +72,12 @@ if command -v wayland-scanner >/dev/null 2>&1 && pkg-config --exists wayland-cli
   sudo install -D -m 755 "$BAR_TMP/ferrite-bar-bin" "$D/usr/local/bin/ferrite-bar-bin"
   rm -rf "$BAR_TMP"
 fi
+if [ -r user/rootfs/labwc/ferrite-exact-scale.c ] && command -v gcc >/dev/null 2>&1; then
+  SCALE_SO=$(mktemp --suffix=.so)
+  gcc -O2 -Wall -Wextra -shared -fPIC user/rootfs/labwc/ferrite-exact-scale.c -ldl -lm -o "$SCALE_SO"
+  sudo install -D -m 755 "$SCALE_SO" "$D/usr/local/lib/libferrite-exact-scale.so"
+  rm -f "$SCALE_SO"
+fi
 sudo install -D -m 644 user/rootfs/fonts-local.conf "$D/etc/fonts/local.conf"
 sudo rm -f "$D/root/.config/sway/config" "$D/root/.config/foot/foot.ini" # where older versions put them
 echo ferrite | sudo tee "$D/etc/hostname" >/dev/null
