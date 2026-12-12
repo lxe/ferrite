@@ -460,16 +460,16 @@ pub fn probe() {
         let pi = match pcms.iter().position(|p| p.device == nid) {
             Some(x) => x,
             None => {
-                pcms.push(Pcm { device: nid, id: "virtio-snd".into(), name: alloc::format!("VirtIO PCM {}", nid), dev_class: 0, dev_subclass: 0, streams: [None, None] });
+                pcms.push(Pcm { device: nid, id: "virtio-snd".into(), name: alloc::format!("VirtIO PCM {}", nid), dev_class: 0, dev_subclass: 0, streams: [Vec::new(), Vec::new()] });
                 pcms.len() - 1
             }
         };
-        if pcms[pi].streams[dir].is_some() { crate::println!("virtio-snd: SID {}: only one substream per direction", i); continue }
-        let meta = Meta { card: card_no, device: nid, stream: dir, id: "virtio-snd".into(), name: alloc::format!("VirtIO PCM {}", nid),
+        if !pcms[pi].streams[dir].is_empty() { crate::println!("virtio-snd: SID {}: only one substream per direction", i); continue }
+        let meta = Meta { card: card_no, device: nid, subdevice: 0, subdevices_count: 1, stream: dir, id: "virtio-snd".into(), name: alloc::format!("VirtIO PCM {}", nid),
             subname: "subdevice #0".into(), dev_class: 0, dev_subclass: 0 };
         let sub = Substream::new(meta, vs.clone());
         vs.sub.set(sub.clone());
-        pcms[pi].streams[dir] = Some(sub);
+        pcms[pi].streams[dir].push(sub);
         crate::println!("virtio-snd: SID {} {} nid {} formats {:#x} rates {:#x} channels {}-{}", i,
             if dir == PLAYBACK { "playback" } else { "capture" }, nid, hw.formats, hw.rates, hw.channels_min, hw.channels_max);
         streams.push(vs);

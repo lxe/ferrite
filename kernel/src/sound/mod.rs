@@ -10,6 +10,7 @@ pub mod ctl;
 pub mod virtio_snd;
 pub mod hda;
 pub mod usb_audio;
+pub mod mixer;
 
 use alloc::format;
 use alloc::string::String;
@@ -31,14 +32,14 @@ const MINOR_PCM_CAPTURE: u64 = 24;
 pub const PLAYBACK: usize = 0;
 pub const CAPTURE: usize = 1;
 
-/// One PCM device: up to one substream per direction.
+/// One PCM device: one or more substreams per direction.
 pub struct Pcm {
     pub device: u32,
     pub id: String,
     pub name: String,
     pub dev_class: u32,
     pub dev_subclass: u32,
-    pub streams: [Option<Arc<Substream>>; 2],
+    pub streams: [Vec<Arc<Substream>>; 2],
 }
 
 pub struct Card {
@@ -54,6 +55,7 @@ pub struct Card {
 
 static CARDS: SpinLock<Vec<Arc<Card>>> = SpinLock::new(Vec::new());
 pub fn card(n: u32) -> Option<Arc<Card>> { CARDS.lock().iter().find(|c| c.number == n).cloned() }
+pub fn cards_snapshot() -> Vec<Arc<Card>> { CARDS.lock().clone() }
 pub fn next_card_number() -> u32 { CARDS.lock().len() as u32 }
 
 /// snd_card_set_id from the short name: its last word, letters and digits only.
@@ -89,8 +91,9 @@ fn open(rdev: u64) -> KResult<Arc<dyn Inode>> {
         MINOR_CONTROL => Ok(ctl::CtlFile::new(c, rdev)),
         t if (MINOR_PCM_PLAYBACK..MINOR_PCM_PLAYBACK + 8).contains(&t) || (MINOR_PCM_CAPTURE..MINOR_PCM_CAPTURE + 8).contains(&t) => {
             let (dir, dev) = if t >= MINOR_PCM_CAPTURE { (CAPTURE, t - MINOR_PCM_CAPTURE) } else { (PLAYBACK, t - MINOR_PCM_PLAYBACK) };
-            let s = c.pcms.iter().find(|p| p.device as u64 == dev).and_then(|p| p.streams[dir].clone()).ok_or(ENODEV)?;
-            Ok(pcm::PcmFile::new(s, rdev))
+            let subs = c.pcms.iter().find(|p| p.device as u64 == dev).map(|p| p.streams[dir].clone()).unwrap_or_default();
+            if subs.is_empty() { return Err(ENODEV) }
+            Ok(pcm::PcmFile::new_multi(subs, rdev))
         }
         _ => Err(ENODEV),
     }
@@ -101,6 +104,7 @@ pub fn init() {
     virtio_snd::probe();
     hda::probe();
     usb_audio::probe();
+    mixer::init();
 }
 
 /// Make a card visible: /dev/snd nodes and /proc/asound entries.
@@ -118,8 +122,8 @@ pub fn register_card(card: Card) {
     for p in &card.pcms {
         // static minors give each direction 8 devices; more would collide
         if p.device >= 8 { crate::println!("snd: card {} PCM device {} has no minor number", n, p.device); continue }
-        if p.streams[PLAYBACK].is_some() { mk(format!("snd/pcmC{}D{}p", n, p.device), n * 32 + MINOR_PCM_PLAYBACK + p.device as u64); }
-        if p.streams[CAPTURE].is_some() { mk(format!("snd/pcmC{}D{}c", n, p.device), n * 32 + MINOR_PCM_CAPTURE + p.device as u64); }
+        if !p.streams[PLAYBACK].is_empty() { mk(format!("snd/pcmC{}D{}p", n, p.device), n * 32 + MINOR_PCM_PLAYBACK + p.device as u64); }
+        if !p.streams[CAPTURE].is_empty() { mk(format!("snd/pcmC{}D{}c", n, p.device), n * 32 + MINOR_PCM_CAPTURE + p.device as u64); }
     }
     procfs(&card, first);
 }
@@ -148,8 +152,8 @@ fn pcm_text() -> String {
     for c in CARDS.lock().iter() {
         for p in &c.pcms {
             s += &format!("{:02}-{:02}: {} : {}", c.number, p.device, p.id, p.name);
-            if p.streams[PLAYBACK].is_some() { s += " : playback 1"; }
-            if p.streams[CAPTURE].is_some() { s += " : capture 1"; }
+            if !p.streams[PLAYBACK].is_empty() { s += &format!(" : playback {}", p.streams[PLAYBACK].len()); }
+            if !p.streams[CAPTURE].is_empty() { s += &format!(" : capture {}", p.streams[CAPTURE].len()); }
             s += "\n";
         }
     }
@@ -163,7 +167,7 @@ fn devices_text() -> String {
         v.push((n * 32, format!("{:3}: [{:2}]   : control\n", n * 32, n)));
         for p in &c.pcms {
             for (dir, base, what) in [(PLAYBACK, MINOR_PCM_PLAYBACK, "digital audio playback"), (CAPTURE, MINOR_PCM_CAPTURE, "digital audio capture")] {
-                if p.streams[dir].is_some() {
+                if !p.streams[dir].is_empty() {
                     let m = n * 32 + base + p.device as u64;
                     v.push((m, format!("{:3}: [{:2}-{:2}]: {}\n", m, n, p.device, what)));
                 }
@@ -192,16 +196,25 @@ fn procfs(card: &Arc<Card>, first: bool) {
     put(&cd, b"id", procgen(move || format!("{}\n", id)));
     for p in &card.pcms {
         for (dir, ch) in [(PLAYBACK, 'p'), (CAPTURE, 'c')] {
-            let Some(s) = p.streams[dir].clone() else { continue };
+            let subs = &p.streams[dir];
+            let Some(first_sub) = subs.first() else { continue };
             let Some(pd) = subdir(&cd, format!("pcm{}{}", p.device, ch).as_bytes()) else { continue };
-            let s1 = s.clone();
+            let s1 = first_sub.clone();
             put(&pd, b"info", procgen(move || s1.info_text()));
-            let Some(sd) = subdir(&pd, b"sub0") else { continue };
-            let (a, b, c, d) = (s.clone(), s.clone(), s.clone(), s.clone());
-            put(&sd, b"info", procgen(move || a.info_text()));
-            put(&sd, b"hw_params", procgen(move || b.hw_params_text()));
-            put(&sd, b"sw_params", procgen(move || c.sw_params_text()));
-            put(&sd, b"status", procgen(move || d.status_text()));
+            for (si, s) in subs.iter().enumerate() {
+                let Some(sd) = subdir(&pd, format!("sub{}", si).as_bytes()) else { continue };
+                let (a, b, c, d) = (s.clone(), s.clone(), s.clone(), s.clone());
+                put(&sd, b"info", procgen(move || a.info_text()));
+                put(&sd, b"hw_params", procgen(move || b.hw_params_text()));
+                put(&sd, b"sw_params", procgen(move || c.sw_params_text()));
+                put(&sd, b"status", procgen(move || d.status_text()));
+            }
         }
+    }
+}
+
+pub(crate) fn register_asound_entry(name: &[u8], node: Arc<dyn Inode>) {
+    if let Some(root) = ASOUND.try_get() {
+        root.insert(name, node);
     }
 }

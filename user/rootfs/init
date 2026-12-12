@@ -82,50 +82,67 @@ if [ -n "$UDEVD" ]; then
     fi
   } > /var/log/ferrite-udev.log 2>&1
 fi
-# Select ALSA playback and capture in background so desktop startup isn't delayed.
+# Select ALSA playback (via FerriteMix multi-client mixer) and capture in background.
 (
 if [ -r /proc/asound/cards ] && [ -r /proc/asound/pcm ] && [ -w /etc ]; then
   _t=0
-  while [ "$_t" -lt 2 ] && ! grep -qE "USB Audio|USB-Audio" /proc/asound/cards 2>/dev/null; do
+  while [ "$_t" -lt 6 ] && ! grep -qiE "USB Audio|Realtek" /proc/asound/cards 2>/dev/null; do
     sleep 0.25
     _t=$((_t + 1))
   done
   PCM=$(awk '
     FNR == NR {
-      if ($1 ~ /^[0-9]+$/ && /USB-Audio|USB Audio/) usb[$1+0] = 1
+      if ($1 ~ /^[0-9]+$/) {
+        c = $1 + 0
+        if (/FerriteMix/) mix[c] = 1
+        else if (/USB-Audio|USB Audio/) {
+          usb[c] = 1
+          if (tolower($0) ~ /mic|camera|webcam/) mic[c] = 1
+        }
+        if (/NVidia|NVIDIA/) hdmi[c] = 1
+      }
       next
     }
     {
       split($1, hw, "-")
-      card = hw[1]+0
-      pcm = card "," (hw[2]+0)
+      card = hw[1] + 0
+      dev = hw[2] + 0
+      if (mix[card]) { mix_pcm = card "," dev; next }
+      pcm = card "," dev
       playback = /playback [1-9]/
       capture = /capture [1-9]/
       if (playback) {
-        rank = usb[card] ? 2 : 1
+        if (usb[card] && !mic[card]) rank = 40
+        else if (!usb[card] && !hdmi[card]) rank = 30
+        else if (usb[card]) rank = 20
+        else rank = 10
+        if (dev == 0) rank += 5
+        if (tolower($0) ~ /speaker/) rank += 3
         if (rank > pb_rank) { pb_rank = rank; pb = pcm; pb_card = card }
       }
       if (capture) {
-        rank = (usb[card] ? 2 : 0) + (playback ? 1 : 2)
+        rank = (usb[card] ? 20 : 10) + (mic[card] ? 10 : 0) + (playback ? 1 : 5)
         if (rank > cap_rank) { cap_rank = rank; cap = pcm }
       }
     }
     END {
       if (pb == "") { pb = cap; split(cap, hw, ","); pb_card = hw[1] }
       if (cap == "") cap = pb
-      if (pb != "") print pb, cap, pb_card
+      if (mix_pcm == "") mix_pcm = pb
+      if (pb != "") print pb, cap, pb_card, mix_pcm
     }
   ' /proc/asound/cards /proc/asound/pcm)
   if [ -n "$PCM" ]; then
-    read -r PB_PCM CAP_PCM PB_CARD <<EOF
+    read -r PB_PCM CAP_PCM PB_CARD MIX_PCM <<EOF
 $PCM
 EOF
+    [ -w /proc/asound/mix_target ] && printf '%s\n' "$PB_PCM" > /proc/asound/mix_target 2>/dev/null || true
     cat > /etc/asound.conf <<ASOUND_EOF
 pcm.!default {
     type asym
     playback.pcm {
         type plug
-        slave.pcm "hw:${PB_PCM}"
+        slave.pcm "hw:${MIX_PCM}"
     }
     capture.pcm {
         type plug

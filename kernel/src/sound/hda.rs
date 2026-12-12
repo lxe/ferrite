@@ -661,10 +661,17 @@ fn probe_one(pci: &crate::pci::Dev) {
     stream.reset_sd();
     STREAMS.lock().push(stream.clone());
 
+    let (card_id, shortname) = match pci.vendor {
+        0x10de => ("NVidia", "HDA NVidia"),
+        0x1002 => ("Generic", "HD-Audio Generic"),
+        _ => ("Intel", "HDA Intel PCH"),
+    };
     let card_no = super::next_card_number();
     let meta = Meta {
         card: card_no,
         device: 0,
+        subdevice: 0,
+        subdevices_count: 1,
         stream: PLAYBACK,
         id: "HDA Generic".into(),
         name: "HDA Generic Analog".into(),
@@ -681,14 +688,14 @@ fn probe_one(pci: &crate::pci::Dev) {
         name: "HDA Generic Analog".into(),
         dev_class: 0,
         dev_subclass: 0,
-        streams: [Some(sub), None],
+        streams: [alloc::vec![sub], Vec::new()],
     };
     super::register_card(Card {
         number: card_no,
-        id: "Intel".into(),
+        id: card_id.into(),
         driver: "HDA-Intel".into(),
-        shortname: "HDA Intel PCH".into(),
-        longname: format!("HDA Intel PCH at {:#x} irq {}", pci.bars[0].addr, vec),
+        shortname: shortname.into(),
+        longname: format!("{} at {:#x} irq {}", shortname, pci.bars[0].addr, vec),
         mixername: String::new(),
         components: String::new(),
         pcms: alloc::vec![pcm],

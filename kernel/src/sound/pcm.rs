@@ -23,6 +23,7 @@
 //! are never held up by them.
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::any::Any;
 use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
@@ -158,6 +159,8 @@ pub trait Backend: Send + Sync {
 pub struct Meta {
     pub card: u32,
     pub device: u32,
+    pub subdevice: u32,
+    pub subdevices_count: u32,
     pub stream: usize,
     pub id: String,
     pub name: String,
@@ -188,6 +191,34 @@ impl Ring {
     fn slice(&self, off: usize, len: usize) -> Option<&mut [u8]> {
         if off.checked_add(len)? > self.bytes { return None }
         Some(unsafe { core::slice::from_raw_parts_mut((self.va() + off as u64) as *mut u8, len) })
+    }
+    /// Safe wrapped copy out of the ring buffer (used by the software mixer).
+    pub(crate) fn read_wrap(&self, byte_off: usize, dst: &mut [u8]) {
+        if self.bytes == 0 || dst.is_empty() { return }
+        let mut pos = byte_off % self.bytes;
+        let mut out_off = 0usize;
+        while out_off < dst.len() {
+            let chunk = (dst.len() - out_off).min(self.bytes - pos);
+            if let Some(src) = self.slice(pos, chunk) {
+                dst[out_off..out_off + chunk].copy_from_slice(src);
+            }
+            out_off += chunk;
+            pos = (pos + chunk) % self.bytes;
+        }
+    }
+    /// Safe wrapped copy into the ring buffer (used by the software mixer).
+    pub(crate) fn write_wrap(&self, byte_off: usize, src: &[u8]) {
+        if self.bytes == 0 || src.is_empty() { return }
+        let mut pos = byte_off % self.bytes;
+        let mut in_off = 0usize;
+        while in_off < src.len() {
+            let chunk = (src.len() - in_off).min(self.bytes - pos);
+            if let Some(dst) = self.slice(pos, chunk) {
+                dst.copy_from_slice(&src[in_off..in_off + chunk]);
+            }
+            in_off += chunk;
+            pos = (pos + chunk) % self.bytes;
+        }
     }
     /// Page `idx` with a reference taken, for a user mapping.
     fn page(&self, idx: u64) -> KResult<usize> {
@@ -293,7 +324,24 @@ impl Substream {
     }
     fn is_playback(&self) -> bool { playback(self.meta.stream) }
     fn lock(&self) -> RtGuard<'_> { RtGuard { g: ManuallyDrop::new(self.st.lock()), wq: &self.wq } }
-    fn opened(&self) -> bool { self.users.load(Ordering::Acquire) > 0 }
+    pub(crate) fn opened(&self) -> bool { self.users.load(Ordering::Acquire) > 0 }
+    /// Non-blocking attempt to claim this substream (for multi-subdevice open).
+    fn try_open(&self) -> KResult<bool> {
+        if self.users.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return Ok(false);
+        }
+        {
+            let mut rt = self.lock();
+            *rt = Rt::new();
+            rt.owner_pid = crate::task::current().pid();
+        }
+        self.backend.sync_stop();
+        if let Err(e) = self.backend.open() {
+            self.put_user();
+            return Err(e);
+        }
+        Ok(true)
+    }
     /// Drop one user (the file or a mapping); the last one frees the substream.
     fn put_user(&self) {
         if self.users.fetch_sub(1, Ordering::AcqRel) == 1 { self.open_wq.wake_all(); }
@@ -994,9 +1042,14 @@ impl Substream {
 
     /// struct snd_pcm_info
     pub fn info_bytes(&self) -> [u8; 288] {
+        self.info_bytes_with_avail(!self.opened() as u32)
+    }
+
+    pub fn info_bytes_with_avail(&self, avail: u32) -> [u8; 288] {
         let m = &self.meta;
         let mut b = [0u8; 288];
         b[0..4].copy_from_slice(&m.device.to_le_bytes());
+        b[4..8].copy_from_slice(&m.subdevice.to_le_bytes());
         b[8..12].copy_from_slice(&(m.stream as u32).to_le_bytes());
         b[12..16].copy_from_slice(&m.card.to_le_bytes());
         super::ctl::cpy(&mut b[16..80], &m.id);
@@ -1004,17 +1057,16 @@ impl Substream {
         super::ctl::cpy(&mut b[160..192], &m.subname);
         b[192..196].copy_from_slice(&m.dev_class.to_le_bytes());
         b[196..200].copy_from_slice(&m.dev_subclass.to_le_bytes());
-        b[200..204].copy_from_slice(&1u32.to_le_bytes());
-        let avail = !self.opened() as u32;
+        b[200..204].copy_from_slice(&m.subdevices_count.max(1).to_le_bytes());
         b[204..208].copy_from_slice(&avail.to_le_bytes());
         b
     }
 
     pub fn info_text(&self) -> String {
         let m = &self.meta;
-        alloc::format!("card: {}\ndevice: {}\nsubdevice: 0\nstream: {}\nid: {}\nname: {}\nsubname: {}\nclass: {}\nsubclass: {}\nsubdevices_count: 1\nsubdevices_avail: {}\n",
-            m.card, m.device, if m.stream == PLAYBACK { "PLAYBACK" } else { "CAPTURE" }, m.id, m.name, m.subname, m.dev_class, m.dev_subclass,
-            !self.opened() as u32)
+        alloc::format!("card: {}\ndevice: {}\nsubdevice: {}\nstream: {}\nid: {}\nname: {}\nsubname: {}\nclass: {}\nsubclass: {}\nsubdevices_count: {}\nsubdevices_avail: {}\n",
+            m.card, m.device, m.subdevice, if m.stream == PLAYBACK { "PLAYBACK" } else { "CAPTURE" }, m.id, m.name, m.subname, m.dev_class, m.dev_subclass,
+            m.subdevices_count.max(1), !self.opened() as u32)
     }
     pub fn hw_params_text(&self) -> String {
         if !self.opened() { return "closed\n".into() }
@@ -1214,6 +1266,125 @@ impl Substream {
         self.maps.fetch_add(1, Ordering::AcqRel);
         Ok(Arc::new(PcmMap { sub: self.clone(), ring, ino, rdev }))
     }
+
+    // ---------------- kernel software-mixer helpers ----------------
+
+    pub(crate) fn mix_hw(&self) -> Hw { self.hw }
+
+    pub(crate) fn mix_open(&self) -> KResult<()> { self.open(O_NONBLOCK) }
+
+    pub(crate) fn mix_close(&self) { self.release() }
+
+    /// Frames currently buffered by userspace and ready for the mixer to read.
+    pub(crate) fn mix_client_queued(&self) -> u64 {
+        let rt = self.st.lock();
+        if !self.running(&rt) || rt.buffer_size == 0 { return 0 }
+        self.hw_avail(&rt).min(rt.buffer_size)
+    }
+
+    /// Configure and prepare a hardware playback substream from kernel context.
+    pub(crate) fn mix_setup(&self, format: u32, channels: u32, rate: u32, period_frames: u64, periods: u32) -> KResult<Arc<Ring>> {
+        let _op = self.op.lock();
+        self.flush_stop();
+        let phys_bits = params::phys_width(format).ok_or(EINVAL)?;
+        let frame_bits = phys_bits * channels;
+        let frame_bytes = (frame_bits / 8) as usize;
+        let buffer_frames = period_frames * periods as u64;
+        let period_bytes = period_frames as usize * frame_bytes;
+        let buffer_bytes = buffer_frames as usize * frame_bytes;
+        let ring = Arc::new(Ring::alloc(buffer_bytes).ok_or(ENOMEM)?);
+        let setup = Setup {
+            format,
+            channels,
+            rate,
+            periods,
+            period_bytes,
+            buffer_bytes,
+            frame_bytes,
+            ring: ring.clone(),
+        };
+        self.backend.hw_params(&setup)?;
+        {
+            let mut rt = self.lock();
+            rt.access = params::ACCESS_RW_INTERLEAVED;
+            rt.format = format;
+            rt.subformat = 0;
+            rt.channels = channels;
+            rt.rate = rate;
+            rt.rate_num = rate;
+            rt.rate_den = 1;
+            rt.period_size = period_frames;
+            rt.periods = periods;
+            rt.buffer_size = buffer_frames;
+            rt.info = self.hw.info;
+            rt.frame_bits = frame_bits;
+            rt.min_align = 1;
+            rt.no_period_wakeup = false;
+            let mut b = buffer_frames.max(1);
+            while b <= (i64::MAX as u64) / 2 { b *= 2; }
+            rt.boundary = b;
+            rt.avail_min = period_frames;
+            rt.start_threshold = period_frames;
+            // Keep running across brief scheduling jitter (re-silenced by mixer)
+            rt.stop_threshold = b;
+            rt.silence_threshold = 0;
+            rt.silence_size = 0;
+            rt.ring = Some(ring.clone());
+            rt.state = SETUP;
+        }
+        self.backend.prepare()?;
+        {
+            let mut rt = self.lock();
+            self.do_reset(&mut rt);
+            rt.appl_ptr = rt.hw_ptr;
+            rt.state = PREPARED;
+        }
+        Ok(ring)
+    }
+
+    /// Wait until the hardware playback ring has at least `min_frames` free (or timeout).
+    pub(crate) fn mix_wait_space(&self, min_frames: u64, timeout_ns: u64) -> u64 {
+        let dl = crate::time::now() + timeout_ns;
+        let _ = wait_until(&[&self.wq], Some(dl), || {
+            let mut rt = self.st.lock();
+            if self.running(&rt) { let _ = self.update_hw_ptr(&mut rt); }
+            let avail = self.avail(&rt);
+            if !self.running(&rt) || avail >= min_frames { Some(()) } else { None }
+        });
+        let mut rt = self.st.lock();
+        if self.running(&rt) { let _ = self.update_hw_ptr(&mut rt); }
+        self.avail(&rt)
+    }
+
+    /// Write mixed PCM frames into the hardware ring, auto-starting on first write.
+    pub(crate) fn mix_write(&self, src: &[u8], frames: u64) -> KResult<u64> {
+        let _op = self.op.lock();
+        self.flush_stop();
+        let mut rt = self.lock();
+        if rt.state == XRUN || rt.state == SETUP {
+            drop(rt);
+            self.prepare()?;
+            rt = self.lock();
+        }
+        if rt.state != PREPARED && rt.state != RUNNING { return Err(EBADFD) }
+        if self.running(&rt) { let _ = self.update_hw_ptr(&mut rt); }
+        let avail = self.avail(&rt);
+        let n = frames.min(avail);
+        if n == 0 { return Ok(0) }
+        let fb = rt.frame_bytes() as u64;
+        let ofs = (rt.appl_ptr % rt.buffer_size) * fb;
+        let nbytes = (n * fb) as usize;
+        if let Some(ring) = rt.ring.as_ref() {
+            ring.write_wrap(ofs as usize, &src[..nbytes.min(src.len())]);
+        }
+        let mut na = rt.appl_ptr + n;
+        if na >= rt.boundary { na -= rt.boundary; }
+        rt.appl_ptr = na;
+        if rt.state == PREPARED && self.hw_avail(&rt) >= rt.start_threshold {
+            self.start(rt, RUNNING)?;
+        }
+        Ok(n)
+    }
 }
 
 fn playback_avail(rt: &Rt) -> u64 {
@@ -1260,21 +1431,79 @@ fn format_name(f: u32) -> String {
 }
 
 /// An open PCM file (one per open(2) of /dev/snd/pcmC*D*{p,c}).
-pub struct PcmFile { sub: Arc<Substream>, ino: u64, rdev: u64 }
+pub struct PcmFile {
+    subs: Vec<Arc<Substream>>,
+    active: SpinLock<Option<Arc<Substream>>>,
+    ino: u64,
+    rdev: u64,
+}
 impl PcmFile {
-    pub fn new(sub: Arc<Substream>, rdev: u64) -> Arc<dyn Inode> { Arc::new(PcmFile { sub, ino: alloc_ino(), rdev }) }
+    #[allow(dead_code)]
+    pub fn new(sub: Arc<Substream>, rdev: u64) -> Arc<dyn Inode> {
+        Arc::new(PcmFile { subs: alloc::vec![sub], active: SpinLock::new(None), ino: alloc_ino(), rdev })
+    }
+    pub fn new_multi(subs: Vec<Arc<Substream>>, rdev: u64) -> Arc<dyn Inode> {
+        Arc::new(PcmFile { subs, active: SpinLock::new(None), ino: alloc_ino(), rdev })
+    }
+    fn current(&self) -> Option<Arc<Substream>> {
+        self.active.lock().clone().or_else(|| self.subs.first().cloned())
+    }
 }
 impl Inode for PcmFile {
     fn stat(&self) -> Stat { Stat { dev: 5, ino: self.ino, mode: S_IFCHR | 0o660, nlink: 1, rdev: self.rdev, blksize: 4096, ..Default::default() } }
     fn kind(&self) -> u32 { S_IFCHR }
     fn seekable(&self) -> bool { false }
-    fn on_open(&self, flags: u32) -> KResult<()> { self.sub.open(flags) }
-    fn on_close(&self, _flags: u32) { self.sub.release() }
-    fn ioctl(&self, f: &File, cmd: u32, arg: u64) -> KResult<i64> { self.sub.ioctl(f, cmd, arg) }
-    fn poll(&self, _f: &File) -> u32 { self.sub.poll() }
-    fn wait_queue(&self) -> Option<&WaitQueue> { Some(&self.sub.wq) }
+    fn on_open(&self, flags: u32) -> KResult<()> {
+        if self.subs.len() == 1 {
+            let s = self.subs[0].clone();
+            s.open(flags)?;
+            *self.active.lock() = Some(s);
+            return Ok(());
+        }
+        loop {
+            for s in &self.subs {
+                if s.try_open()? {
+                    *self.active.lock() = Some(s.clone());
+                    return Ok(());
+                }
+            }
+            if flags & O_NONBLOCK != 0 { return Err(EBUSY) }
+            let dl = crate::time::now() + 20_000_000;
+            match wait_until(&[&self.subs[0].open_wq], Some(dl), || {
+                if self.subs.iter().any(|s| !s.opened()) { Some(()) } else { None }
+            }) {
+                Err(EINTR) => return Err(EINTR),
+                _ => {}
+            }
+        }
+    }
+    fn on_close(&self, _flags: u32) {
+        if let Some(s) = self.active.lock().take() {
+            s.release();
+        }
+    }
+    fn ioctl(&self, f: &File, cmd: u32, arg: u64) -> KResult<i64> {
+        let s = self.current().ok_or(ENODEV)?;
+        if cmd == IOCTL_INFO && self.subs.len() > 1 {
+            let avail = self.subs.iter().filter(|x| !x.opened()).count() as u32;
+            uaccess::copy_to_user(arg, &s.info_bytes_with_avail(avail))?;
+            return Ok(0);
+        }
+        s.ioctl(f, cmd, arg)
+    }
+    fn poll(&self, _f: &File) -> u32 { self.current().map(|s| s.poll()).unwrap_or(POLLERR) }
+    fn wait_queue(&self) -> Option<&WaitQueue> {
+        let active = self.active.lock().clone();
+        if let Some(a) = active {
+            for s in &self.subs {
+                if Arc::ptr_eq(s, &a) { return Some(&s.wq) }
+            }
+        }
+        self.subs.first().map(|s| &s.wq)
+    }
     fn mmap_object(&self, off: u64, len: u64, prot: u32) -> Option<KResult<Arc<dyn Inode>>> {
-        Some(self.sub.mmap(self.ino, self.rdev, off, len, prot))
+        let s = self.current()?;
+        Some(s.mmap(self.ino, self.rdev, off, len, prot))
     }
     fn get_page(&self, _idx: u64) -> KResult<usize> { Err(ENXIO) }
     fn as_any(&self) -> &dyn Any { self }

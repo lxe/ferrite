@@ -111,9 +111,11 @@ impl Inode for CtlFile {
                 let stream = i32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
                 if !(0..=1).contains(&stream) { return Err(EINVAL) }
                 let p = self.card.pcms.iter().find(|p| p.device == dev).ok_or(ENXIO)?;
-                let s = p.streams[stream as usize].as_ref().ok_or(ENOENT)?;
-                if sub >= 1 { return Err(ENXIO) }
-                uaccess::copy_to_user(arg, &s.info_bytes())?;
+                let subs = &p.streams[stream as usize];
+                if subs.is_empty() { return Err(ENOENT) }
+                let s = subs.get(sub as usize).ok_or(ENXIO)?;
+                let avail = subs.iter().filter(|x| !x.opened()).count() as u32;
+                uaccess::copy_to_user(arg, &s.info_bytes_with_avail(avail))?;
                 Ok(0)
             }
             PCM_PREFER_SUBDEVICE => { let v: i32 = uaccess::read(arg)?; self.prefer_subdevice.store(v, Ordering::Relaxed); Ok(0) }
