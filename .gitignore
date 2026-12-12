@@ -1,5 +1,6 @@
 /target
 /loader/target
+/tools/ferrite-model/target
 /build
 /.claude/
 third_party/smoltcp/Cargo.lock

@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
-# Pre-flight 24-vCPU desktop soak gate for Ferrite OS:
+# Pre-flight 24-vCPU bare-metal-parity desktop soak gate for Ferrite OS:
 #   - Boots the real p5 rootfs image (-snapshot, read-only to host disk)
 #   - Uses --features lockdep (runtime lock-order DAG, might_sleep, might_fault)
-#   - Uses 24 vCPUs + `-kvm-pv-ipi` so QEMU exercises the REAL bare-metal
-#     x2APIC ICR IPI path (`wrmsr(0x830)`) rather than KVM PV hypercalls!
-#   - Runs labwc (headless), foot/shell, agy CLI, helium-ferrite loading real
-#     HTTPS pages, concurrent HTTP downloads, and multi-threaded VM/VFS/process
-#     stress simultaneously for SOAK_SECS (default 45s).
+#   - Uses 24 vCPUs + `-kvm-pv-ipi` + `-overcommit cpu-pm=on` + `ferrite.hybrid=16`
+#     so QEMU exercises the REAL bare-metal x2APIC ICR IPI path (`wrmsr(0x830)`),
+#     REAL `MONITOR`/`MWAIT` (`mwait=true`), and hybrid 16 P-core / 8 E-core
+#     scheduling topology!
+#   - Attaches `qemu-xhci` + USB HID keyboard/mouse + `intel-hda` so USB/HID/HDA
+#     interrupts run concurrently under `--features lockdep`.
+#   - Runs a 15s idle warmup past WATCHDOG_TIMEOUT_NS, then a 24-thread burst,
+#     then labwc + foot + agy CLI + helium-ferrite + concurrent HTTP/VFS/MM
+#     stress for SOAK_SECS (default 45s).
 #   - Fails immediately on ANY kernel panic, lockdep violation, BUG: message,
-#     or hung workload.
+#     watchdog strike warning, or hung workload.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -46,12 +50,15 @@ sleep 15
 export WAYLAND_DISPLAY=$(ls "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null | head -1 | xargs -r basename)
 echo "SOAK_WAYLAND=$WAYLAND_DISPLAY"
 
-# 1. Launch Helium (Chromium) with two HTTPS tabs to hammer 24-CPU SMP TLB shootdowns + threads + net
+# 1. Launch foot terminal + Helium (Chromium) with two HTTPS tabs to hammer
+#    24-CPU SMP TLB shootdowns + Wayland SHM + threads + net
+foot -e sh -c 'sleep 40' >/tmp/soak-foot.log 2>&1 &
+FPID=$!
 helium-ferrite https://example.com https://fast.com >/tmp/soak-helium.log 2>&1 &
 HPID=$!
 
-# 2. Launch Antigravity CLI check in parallel
-(agy login --status >/tmp/soak-agy.log 2>&1; agy models >/dev/null 2>&1; echo "SOAK_AGY_RC=$?") &
+# 2. Launch Antigravity CLI check + version/help/models in parallel
+(agy --version >/dev/null 2>&1; agy login --status >/tmp/soak-agy.log 2>&1; agy models >/dev/null 2>&1; echo "SOAK_AGY_RC=$?") &
 APID=$!
 
 # 3. Launch concurrent network + VFS + /proc pressure loop across 24 CPUs
@@ -122,7 +129,7 @@ MPID=$!
 wait "$APID" "$WPID" "$MPID"
 echo "SOAK_HELIUM_ALIVE=$(kill -0 "$HPID" 2>/dev/null && echo YES || echo NO)"
 echo "SOAK_LABWC_ALIVE=$(kill -0 "$LPID" 2>/dev/null && echo YES || echo NO)"
-kill "$HPID" "$LPID" 2>/dev/null || true
+kill "$FPID" "$HPID" "$LPID" 2>/dev/null || true
 sleep 1
 printf 'SOAK_%s\\n' 'DONE_OK'
 """
@@ -132,15 +139,22 @@ cmd = [
     "sudo", "qemu-system-x86_64",
     "-machine", "q35",
     "-enable-kvm", "-cpu", "host,+invtsc,-kvm-pv-ipi",
+    "-overcommit", "cpu-pm=on",
     "-smp", smps, "-m", mem,
     "-display", "none", "-monitor", "none",
     "-serial", "stdio", "-no-reboot",
     "-netdev", "user,id=n0",
     "-device", "virtio-net-pci,netdev=n0,disable-legacy=on",
+    "-device", "qemu-xhci,id=xhci",
+    "-device", "usb-kbd,bus=xhci.0",
+    "-device", "usb-mouse,bus=xhci.0",
+    "-audiodev", "none,id=snd0",
+    "-device", "intel-hda",
+    "-device", "hda-output,audiodev=snd0",
     "-drive", f"id=d0,file={part},format=raw,if=none,snapshot=on",
     "-device", "nvme,drive=d0,serial=ferritesoak",
     "-kernel", "target/x86_64-unknown-none/debug/ferrite",
-    "-append", "console=ttyS0 ip=dhcp root=/dev/nvme0n1 nvme.rw=SERIAL=ferritesoak",
+    "-append", "console=ttyS0 ip=dhcp root=/dev/nvme0n1 nvme.rw=SERIAL=ferritesoak ferrite.hybrid=16",
 ]
 
 p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -205,11 +219,14 @@ finally:
 with open(log_path, "wb") as f:
     f.write(buf)
 
-if failed or b"KERNEL PANIC" in buf or b"BUG:" in buf:
-    print(f"\n[soak-desktop] FAIL: kernel panic or BUG detected! Full log: {log_path}")
+if failed or b"KERNEL PANIC" in buf or b"BUG:" in buf or b"ferrite: watchdog:" in buf:
+    print(f"\n[soak-desktop] FAIL: kernel panic, BUG, or watchdog stall detected! Full log: {log_path}")
+    sys.exit(1)
+if b"16 P-core, 8 E-core, 0 uniform, mwait=true" not in buf:
+    print(f"\n[soak-desktop] FAIL: bare-metal hybrid+mwait parity did not activate! Full log: {log_path}")
     sys.exit(1)
 if b"SOAK_DONE_OK" not in buf or b"SOAK_HELIUM_ALIVE=YES" not in buf or b"SOAK_LABWC_ALIVE=YES" not in buf:
     print(f"\n[soak-desktop] FAIL: soak did not complete cleanly! Full log: {log_path}")
     sys.exit(1)
-print(f"\n[soak-desktop] PASS ({smps} vCPUs, -kvm-pv-ipi, --features lockdep, {soak_secs}s)")
+print(f"\n[soak-desktop] PASS ({smps} vCPUs, 16P/8E hybrid, mwait=true, -kvm-pv-ipi, xhci+hda, --features lockdep, {soak_secs}s)")
 PY

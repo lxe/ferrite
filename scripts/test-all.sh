@@ -20,6 +20,7 @@ run_suite "USB xHCI I/O (usb-io-smoke.sh)"                ./scripts/usb-io-smoke
 run_suite "CUDA/glibc ABI smoke (cuda-smoke.sh)"          ./scripts/cuda-smoke.sh
 run_suite "8-CPU SMP chaos + lockdep (smp-stress.sh)"     ./scripts/smp-stress.sh
 run_suite "Parsers, CRC32 & lock-order proofs (verify-parsers.sh)" ./scripts/verify-parsers.sh
+run_suite "Loom concurrency & Kani formal proofs (verify-models.sh)" ./scripts/verify-models.sh
 
 echo "========================================"
 echo "[test-all] ALL SUITES PASSED"

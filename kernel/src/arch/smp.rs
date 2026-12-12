@@ -379,6 +379,33 @@ pub fn init(madt_apic_ids: &[u32]) {
             }
         }
     }
+    // Allow QEMU/VM soak testing to exercise the bare-metal hybrid P/E-core
+    // scheduler paths via `ferrite.hybrid=<p_count>` when CPUID 0x1A is uniform.
+    if uniform > 0 && p_cores == 0 && e_cores == 0 {
+        if let Some(p_req) = crate::cmdline()
+            .split(' ')
+            .find_map(|a| a.strip_prefix("ferrite.hybrid="))
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            if p_req > 0 && p_req < total as usize {
+                uniform = 0;
+                for i in 0..total as usize {
+                    let p = CPUS[i].load(Ordering::Acquire);
+                    if !p.is_null() {
+                        if i < p_req {
+                            unsafe { (*p).core_type = 0x40; }
+                            p_cores += 1;
+                            p_mask |= 1u64 << i;
+                        } else {
+                            unsafe { (*p).core_type = 0x20; }
+                            e_cores += 1;
+                            e_mask |= 1u64 << i;
+                        }
+                    }
+                }
+            }
+        }
+    }
     P_CORE_MASK.store(p_mask, Ordering::Release);
     E_CORE_MASK.store(e_mask, Ordering::Release);
     crate::println!(

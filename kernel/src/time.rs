@@ -182,6 +182,11 @@ static WATCHDOG_RSP: AtomicU64 = AtomicU64::new(0);
 static WATCHDOG_RBP: AtomicU64 = AtomicU64::new(0);
 static WATCHDOG_RFLAGS: AtomicU64 = AtomicU64::new(0);
 static WATCHDOG_BT: [AtomicU64; WATCHDOG_BT_DEPTH] = [const { AtomicU64::new(0) }; WATCHDOG_BT_DEPTH];
+/// Per-CPU strike-1 timestamp: requires 2 consecutive watchdog intervals with
+/// the same stale `watchdog_ns` (plus a diagnostic `TIMER_VEC` nudge on strike 1)
+/// before declaring a fatal HARD LOCKUP, preventing single-tick glitches from
+/// crashing a healthy desktop while still catching genuine IRQ-off deadlocks.
+static WATCHDOG_STRIKES: [AtomicU64; crate::arch::smp::MAX_CPUS] = [const { AtomicU64::new(0) }; crate::arch::smp::MAX_CPUS];
 
 /// Arm the cross-CPU hard-lockup watchdog once SMP APs are running.
 ///
@@ -329,12 +334,31 @@ fn watchdog_check(now_ns: u64, my_cpu: usize) {
         let p = crate::arch::smp::percpu_of(c);
         if p.is_null() { continue }
         let last = unsafe { (*p).watchdog_ns.load(Ordering::Acquire) };
-        if last == 0 { continue }
+        if last == 0 {
+            if WATCHDOG_STRIKES[c].load(Ordering::Relaxed) != 0 {
+                WATCHDOG_STRIKES[c].store(0, Ordering::Relaxed);
+            }
+            continue;
+        }
         let age = now_ns.saturating_sub(last);
         if age > WATCHDOG_TIMEOUT_NS {
             // Re-read once to rule out a concurrent disarm-to-idle or refresh.
             let last2 = unsafe { (*p).watchdog_ns.load(Ordering::Acquire) };
-            if last2 == 0 || now_ns.saturating_sub(last2) <= WATCHDOG_TIMEOUT_NS { continue }
+            if last2 == 0 || now_ns.saturating_sub(last2) <= WATCHDOG_TIMEOUT_NS {
+                WATCHDOG_STRIKES[c].store(0, Ordering::Relaxed);
+                continue;
+            }
+            // Strike 1: nudge with TIMER_VEC so a missed LAPIC deadline self-heals
+            // and wait one more watchdog tick before panicking.
+            if WATCHDOG_STRIKES[c].load(Ordering::Relaxed) != last2 {
+                WATCHDOG_STRIKES[c].store(last2, Ordering::Relaxed);
+                crate::println!(
+                    "ferrite: watchdog: CPU {} stalled {} ms (strike 1/2), nudging",
+                    c, age / 1_000_000
+                );
+                crate::irq::send_ipi(crate::arch::smp::apic_id_of(c), crate::irq::TIMER_VEC);
+                continue;
+            }
             if WATCHDOG_TARGET_CPU.compare_exchange(u32::MAX, c as u32, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
                 WATCHDOG_DONE.store(false, Ordering::Release);
                 crate::irq::send_nmi(crate::arch::smp::apic_id_of(c));
@@ -351,6 +375,8 @@ fn watchdog_check(now_ns: u64, my_cpu: usize) {
                 );
             }
             return;
+        } else if WATCHDOG_STRIKES[c].load(Ordering::Relaxed) != 0 {
+            WATCHDOG_STRIKES[c].store(0, Ordering::Relaxed);
         }
     }
 }

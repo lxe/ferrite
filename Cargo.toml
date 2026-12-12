@@ -1,5 +1,6 @@
 [workspace]
 members = ["kernel"]
+exclude = ["tools/ferrite-model"]
 resolver = "3"
 
 [profile.dev]
