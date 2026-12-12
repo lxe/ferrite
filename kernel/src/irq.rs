@@ -266,7 +266,8 @@ pub fn quiesce_all() {
     }
 }
 
-pub fn dispatch(vec: u8) {
+pub fn dispatch(vec: u8, from_user: bool) {
+    crate::arch::gdt::percpu().acct_intr.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let wd_idle = crate::time::watchdog_irq_enter();
     match vec {
         v if v >= MSI_FIRST && (v as usize) < MSI_FIRST as usize + MSI_COUNT => {
@@ -283,7 +284,7 @@ pub fn dispatch(vec: u8) {
             }
             eoi();
         }
-        TIMER_VEC => { eoi(); crate::time::timer_irq(wd_idle); }
+        TIMER_VEC => { eoi(); crate::time::timer_irq(wd_idle, from_user); }
         RESCHED_VEC => { eoi(); crate::task::sched::set_need_resched(); }
         KICK_VEC => { eoi(); }
         TLB_SHOOTDOWN_VEC => { crate::mm::vm::tlb_shootdown_ipi(); eoi(); }

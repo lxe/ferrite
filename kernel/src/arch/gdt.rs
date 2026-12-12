@@ -54,6 +54,15 @@ pub struct PerCpu {
     pub slice_end: AtomicU64,     // per-CPU preemption slice deadline (u64::MAX = none)
     pub timer_armed: AtomicU64,   // per-CPU LAPIC armed deadline in ns (u64::MAX = none)
     pub watchdog_ns: AtomicU64,   // last timer/sched heartbeat in ns (0 = unarmed)
+    // Per-CPU tickless state-transition accounting (read by /proc/stat & /proc/uptime)
+    pub acct_user_ns: AtomicU64,
+    pub acct_sys_ns: AtomicU64,
+    pub acct_idle_ns: AtomicU64,
+    pub acct_irq_ns: AtomicU64,
+    pub acct_last_ns: AtomicU64,
+    pub acct_state: AtomicU32,    // 0=idle, 1=sys, 2=user
+    pub acct_ctxt: AtomicU64,
+    pub acct_intr: AtomicU64,
     #[cfg(feature = "lockdep")]
     pub atomic_depth: AtomicU32,  // active spinlock/rwlock nesting depth (debug/lockdep only)
     #[cfg(feature = "lockdep")]
@@ -74,6 +83,14 @@ impl PerCpu {
             idle: 0, prev_drop: 0, fpu_owner: 0, base_owner: 0, active_mm: 0,
             slice_end: AtomicU64::new(u64::MAX), timer_armed: AtomicU64::new(u64::MAX),
             watchdog_ns: AtomicU64::new(0),
+            acct_user_ns: AtomicU64::new(0),
+            acct_sys_ns: AtomicU64::new(0),
+            acct_idle_ns: AtomicU64::new(0),
+            acct_irq_ns: AtomicU64::new(0),
+            acct_last_ns: AtomicU64::new(0),
+            acct_state: AtomicU32::new(1),
+            acct_ctxt: AtomicU64::new(0),
+            acct_intr: AtomicU64::new(0),
             #[cfg(feature = "lockdep")]
             atomic_depth: AtomicU32::new(0),
             #[cfg(feature = "lockdep")]

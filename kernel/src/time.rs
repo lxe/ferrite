@@ -417,14 +417,153 @@ fn reprogram_local_inner(from_idle_irq: bool) {
     cpu::irq_restore(irq);
 }
 
-pub fn timer_irq(from_idle: bool) {
+/// CPU accounting states stored in `PerCpu::acct_state`.
+pub const ACCT_IDLE: u32 = 0;
+pub const ACCT_SYS: u32 = 1;
+pub const ACCT_USER: u32 = 2;
+
+// Linux fixed-point loadavg (11 fractional bits: FIXED_1 = 2048, sampled every 5s)
+const LOAD_FIXED_1: u64 = 1 << 11;
+const LOAD_EXP_1: u64 = 1884;  // 1/exp(5s/1m)
+const LOAD_EXP_5: u64 = 2014;  // 1/exp(5s/5m)
+const LOAD_EXP_15: u64 = 2037; // 1/exp(5s/15m)
+static LOAD_AVG: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static LAST_LOAD_NS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn charge_acct(pc: &crate::arch::gdt::PerCpu, now_ns: u64, state: u32) -> u64 {
+    let prev = pc.acct_last_ns.swap(now_ns, Ordering::Relaxed);
+    if prev == 0 || now_ns <= prev {
+        return 0;
+    }
+    let dt = now_ns - prev;
+    match state {
+        ACCT_IDLE => { pc.acct_idle_ns.fetch_add(dt, Ordering::Relaxed); }
+        ACCT_USER => { pc.acct_user_ns.fetch_add(dt, Ordering::Relaxed); }
+        _ => { pc.acct_sys_ns.fetch_add(dt, Ordering::Relaxed); }
+    }
+    dt
+}
+
+#[inline]
+pub fn acct_enter_idle() {
+    let now_ns = now();
+    let pc = crate::arch::gdt::percpu();
+    let prev_state = pc.acct_state.swap(ACCT_IDLE, Ordering::Relaxed);
+    charge_acct(pc, now_ns, prev_state);
+}
+
+#[inline]
+pub fn acct_exit_idle() {
+    let now_ns = now();
+    let pc = crate::arch::gdt::percpu();
+    let prev_state = pc.acct_state.swap(ACCT_SYS, Ordering::Relaxed);
+    charge_acct(pc, now_ns, prev_state);
+}
+
+/// Account elapsed runtime on context switch and transition to next task's state.
+/// Note: per-task `utime_ns` is owned exclusively by `sched::schedule` (in sync
+/// with `last_sched_in` for `CLOCK_THREAD_CPUTIME_ID`), so `acct_switch` only
+/// updates per-CPU `/proc/stat` counters.
+#[inline]
+pub fn acct_switch(next_is_idle: bool, next_is_user: bool, now_ns: u64) {
+    let pc = crate::arch::gdt::percpu();
+    pc.acct_ctxt.fetch_add(1, Ordering::Relaxed);
+    let next_state = if next_is_idle { ACCT_IDLE } else if next_is_user { ACCT_USER } else { ACCT_SYS };
+    let prev_state = pc.acct_state.swap(next_state, Ordering::Relaxed);
+    let _ = charge_acct(pc, now_ns, prev_state);
+}
+
+/// Snapshot `(user_ns, sys_ns, idle_ns, irq_ns, ctxt, intr)` for CPU `c`,
+/// folding in any live in-flight delta since `acct_last_ns`.
+pub fn cpu_acct_snapshot(c: usize, now_ns: u64) -> (u64, u64, u64, u64, u64, u64) {
+    let p = crate::arch::smp::percpu_of(c);
+    let pc: &crate::arch::gdt::PerCpu = if !p.is_null() {
+        unsafe { &*p }
+    } else if c == 0 {
+        crate::arch::gdt::percpu()
+    } else {
+        return (0, 0, now_ns, 0, 0, 0);
+    };
+    let mut u = pc.acct_user_ns.load(Ordering::Relaxed);
+    let mut s = pc.acct_sys_ns.load(Ordering::Relaxed);
+    let mut i = pc.acct_idle_ns.load(Ordering::Relaxed);
+    let q = pc.acct_irq_ns.load(Ordering::Relaxed);
+    let ctxt = pc.acct_ctxt.load(Ordering::Relaxed);
+    let intr = pc.acct_intr.load(Ordering::Relaxed);
+    let last = pc.acct_last_ns.load(Ordering::Relaxed);
+    let st = pc.acct_state.load(Ordering::Relaxed);
+    let live = if last == 0 {
+        now_ns.saturating_sub(u + s + i + q)
+    } else {
+        now_ns.saturating_sub(last)
+    };
+    match st {
+        ACCT_IDLE => i += live,
+        ACCT_USER => u += live,
+        _ => s += live,
+    }
+    (u, s, i, q, ctxt, intr)
+}
+
+/// Return current `(1m, 5m, 15m)` load averages scaled by 100 (for `X.YY` formatting).
+pub fn loadavg_centi() -> (u64, u64, u64) {
+    let to_centi = |v: u64| ((v * 100) + (LOAD_FIXED_1 / 2)) >> 11;
+    (
+        to_centi(LOAD_AVG[0].load(Ordering::Relaxed)),
+        to_centi(LOAD_AVG[1].load(Ordering::Relaxed)),
+        to_centi(LOAD_AVG[2].load(Ordering::Relaxed)),
+    )
+}
+
+fn update_loadavg(now_ns: u64) {
+    let last = LAST_LOAD_NS.load(Ordering::Relaxed);
+    if now_ns.saturating_sub(last) < 5_000_000_000 {
+        return;
+    }
+    if LAST_LOAD_NS
+        .compare_exchange(last, now_ns, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let active = (crate::task::sched::nr_active() as u64) * LOAD_FIXED_1;
+    let calc = |prev: u64, exp: u64| -> u64 {
+        let v = prev * exp + active * (LOAD_FIXED_1 - exp);
+        (v + (LOAD_FIXED_1 / 2)) >> 11
+    };
+    LOAD_AVG[0].store(calc(LOAD_AVG[0].load(Ordering::Relaxed), LOAD_EXP_1), Ordering::Relaxed);
+    LOAD_AVG[1].store(calc(LOAD_AVG[1].load(Ordering::Relaxed), LOAD_EXP_5), Ordering::Relaxed);
+    LOAD_AVG[2].store(calc(LOAD_AVG[2].load(Ordering::Relaxed), LOAD_EXP_15), Ordering::Relaxed);
+}
+
+pub fn timer_irq(from_idle: bool, from_user: bool) {
     let now = now();
     let pc = crate::arch::gdt::percpu();
     pc.timer_armed.store(u64::MAX, Ordering::Relaxed);
     if !from_idle {
         pc.watchdog_ns.store(now.max(1), Ordering::Release);
     }
+    // Sample per-CPU thermal sensor (throttled to 500ms; no-op when unsupported)
+    crate::hwmon::sample_this_cpu(now);
+    // Tickless CPU accounting update: attribute elapsed time to idle/user/sys
+    let cur_state = if from_idle || pc.current == pc.idle {
+        ACCT_IDLE
+    } else if from_user {
+        ACCT_USER
+    } else {
+        ACCT_SYS
+    };
+    pc.acct_state.store(cur_state, Ordering::Relaxed);
+    let dt = charge_acct(pc, now, cur_state);
+    if dt > 0 && cur_state == ACCT_SYS && pc.current != 0 && pc.current != pc.idle {
+        let cur = unsafe { &*(pc.current as *const crate::task::Task) };
+        if cur.tid != 0 {
+            cur.stime_ns.fetch_add(dt, Ordering::Relaxed);
+        }
+    }
     if pc.cpu_id == 0 {
+        update_loadavg(now);
         crate::vdso::tick(now);
         loop {
             let f = {

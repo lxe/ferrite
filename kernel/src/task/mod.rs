@@ -294,6 +294,7 @@ pub struct Task {
     pub exit_code: AtomicI32,
     pub start_time: u64,
     pub utime_ns: AtomicU64,
+    pub stime_ns: AtomicU64,
     pub last_sched_in: AtomicU64,
     pub vruntime: AtomicU64,
 }
@@ -354,6 +355,7 @@ impl Task {
             clear_child_tid: AtomicU64::new(0), robust_list: AtomicU64::new(0),
             vfork_done: SpinLock::new(None), comm: SpinLock::new([0; 16]),
             exit_code: AtomicI32::new(0), start_time: now, utime_ns: AtomicU64::new(0),
+            stime_ns: AtomicU64::new(0),
             last_sched_in: AtomicU64::new(now),
             vruntime: AtomicU64::new(sched::min_vruntime()),
         });

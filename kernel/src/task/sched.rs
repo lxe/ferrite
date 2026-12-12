@@ -761,6 +761,9 @@ pub fn schedule() {
     }
 
     gdt::set_kernel_stack(n.kstack_top());
+    let next_is_idle = core::ptr::eq(next_ptr, pc.idle as *const Task);
+    let next_is_user = !next_is_idle && n.proc.pid != 0;
+    crate::time::acct_switch(next_is_idle, next_is_user, now_ns);
     pc.current = next_ptr as u64;
     unsafe {
         pc.prev_drop = prev_ptr as u64;
@@ -805,11 +808,13 @@ pub fn idle_loop() -> ! {
 
         if smp::online_cpus() <= 1 {
             if !RQS[0].0.lock().q.is_empty() {
+                crate::time::acct_exit_idle();
                 cpu::irq_enable();
                 schedule();
                 continue;
             }
             let t_start = crate::time::now();
+            crate::time::acct_enter_idle();
             if poll_ns > 0 {
                 cpu::irq_enable();
                 let deadline = t_start.saturating_add(poll_ns);
@@ -823,12 +828,14 @@ pub fn idle_loop() -> ! {
                     cpu::pause();
                 }
                 if woke {
+                    crate::time::acct_exit_idle();
                     if crate::inet::pending() { crate::inet::softirq(); }
                     schedule();
                     continue;
                 }
                 cpu::irq_disable();
                 if crate::inet::pending() {
+                    crate::time::acct_exit_idle();
                     cpu::irq_enable();
                     continue;
                 }
@@ -838,6 +845,7 @@ pub fn idle_loop() -> ! {
                 let total_ns = crate::time::now().saturating_sub(t_start);
                 poll_ns = adjust_halt_poll(poll_ns, total_ns, HALT_POLL_START_UP_NS, HALT_POLL_MAX_UP_NS);
             } else {
+                crate::time::acct_exit_idle();
                 cpu::irq_enable();
                 schedule();
             }
@@ -845,6 +853,7 @@ pub fn idle_loop() -> ! {
         }
 
         if !RQS[my_cpu].0.lock().q.is_empty() {
+            crate::time::acct_exit_idle();
             crate::time::watchdog_exit_idle();
             IDLE_CPUS.fetch_and(!my_bit, Ordering::AcqRel);
             cpu::irq_enable();
@@ -852,6 +861,7 @@ pub fn idle_loop() -> ! {
             continue;
         }
         if let Some(stolen) = try_steal(my_cpu) {
+            crate::time::acct_exit_idle();
             crate::time::watchdog_exit_idle();
             IDLE_CPUS.fetch_and(!my_bit, Ordering::AcqRel);
             rq_push(my_cpu, stolen);
@@ -861,6 +871,7 @@ pub fn idle_loop() -> ! {
         }
 
         let t_start = crate::time::now();
+        crate::time::acct_enter_idle();
         crate::time::watchdog_enter_idle();
         IDLE_CPUS.fetch_or(my_bit, Ordering::SeqCst);
 
@@ -901,6 +912,7 @@ pub fn idle_loop() -> ! {
         }
 
         if woke || (my_cpu == 0 && crate::inet::pending()) {
+            crate::time::acct_exit_idle();
             crate::time::watchdog_exit_idle();
             IDLE_CPUS.fetch_and(!my_bit, Ordering::AcqRel);
             cpu::irq_enable();
@@ -921,6 +933,7 @@ pub fn idle_loop() -> ! {
                 poll_ns = adjust_halt_poll(poll_ns, total_ns, HALT_POLL_START_SMP_NS, HALT_POLL_MAX_SMP_NS);
             }
         } else {
+            crate::time::acct_exit_idle();
             crate::time::watchdog_exit_idle();
             IDLE_CPUS.fetch_and(!my_bit, Ordering::AcqRel);
             cpu::irq_enable();
@@ -934,4 +947,13 @@ pub fn nr_running() -> usize {
     let mut sum = 0;
     for c in 0..n { sum += RQS[c].0.lock().q.len(); }
     sum
+}
+
+/// Number of runnable + currently-executing non-idle tasks (for `/proc/loadavg` and `procs_running`).
+pub fn nr_active() -> usize {
+    let n = (smp::online_cpus() as usize).min(smp::MAX_CPUS);
+    let queued = nr_running();
+    let idle_mask = IDLE_CPUS.load(Ordering::Relaxed);
+    let busy_cpus = (0..n).filter(|&c| (idle_mask & (1u64 << c)) == 0).count();
+    queued + busy_cpus
 }

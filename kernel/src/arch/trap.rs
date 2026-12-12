@@ -145,7 +145,7 @@ extern "C" fn trap_handler(f: &mut TrapFrame) {
         14 => crate::mm::vm::page_fault(f),
         32..=127 | 240..=255 => {
             super::gdt::irq_enter();
-            crate::irq::dispatch(f.vector as u8);
+            crate::irq::dispatch(f.vector as u8, from_user);
             super::gdt::irq_exit();
         }
         _ => crate::task::signal::exception(f),

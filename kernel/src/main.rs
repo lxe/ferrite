@@ -16,6 +16,7 @@ mod errno;
 mod fb;
 mod fb_font;
 mod fs;
+mod hwmon;
 mod input;
 mod irq;
 mod kexec;
@@ -218,6 +219,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     task::sched::init_idle(idle);
     task::sched::start_aps(idle_proc, idle_fs, kmm);
     time::enable_watchdog();
+    hwmon::init();
     task::kthread::init();
     usb::start_async_probe();
 

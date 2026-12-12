@@ -321,21 +321,68 @@ impl Inode for ProcDir {
                     })),
                     "meminfo" => ProcFile::new(0o444, Box::new(meminfo)),
                     "cpuinfo" => ProcFile::new(0o444, Box::new(cpuinfo)),
-                    "uptime" => ProcFile::new(0o444, Box::new(|| { let t = crate::time::now(); Ok(format!("{}.{:02} {}.{:02}\n", t / 1_000_000_000, (t / 10_000_000) % 100, t / 1_000_000_000, (t / 10_000_000) % 100).into_bytes()) })),
-                    "loadavg" => ProcFile::new(0o444, Box::new(|| Ok(format!("0.00 0.00 0.00 {}/{} {}\n", task::sched::nr_running() + 1, task::all_tids().len(), task::all_tids().last().copied().unwrap_or(1)).into_bytes()))),
+                    "uptime" => ProcFile::new(0o444, Box::new(|| {
+                        let now = crate::time::now();
+                        let n = crate::arch::smp::online_cpus() as usize;
+                        let mut idle_sum = 0u64;
+                        for c in 0..n {
+                            idle_sum += crate::time::cpu_acct_snapshot(c, now).2;
+                        }
+                        Ok(format!(
+                            "{}.{:02} {}.{:02}\n",
+                            now / 1_000_000_000,
+                            (now / 10_000_000) % 100,
+                            idle_sum / 1_000_000_000,
+                            (idle_sum / 10_000_000) % 100
+                        ).into_bytes())
+                    })),
+                    "loadavg" => ProcFile::new(0o444, Box::new(|| {
+                        let (l1, l5, l15) = crate::time::loadavg_centi();
+                        let tids = task::all_tids();
+                        let running = task::sched::nr_active().max(1);
+                        Ok(format!(
+                            "{}.{:02} {}.{:02} {}.{:02} {}/{} {}\n",
+                            l1 / 100, l1 % 100,
+                            l5 / 100, l5 % 100,
+                            l15 / 100, l15 % 100,
+                            running, tids.len().max(1), tids.last().copied().unwrap_or(1)
+                        ).into_bytes())
+                    })),
                     "mounts" => ProcFile::new(0o444, Box::new(|| Ok(super::mounts_text()))),
                     "filesystems" => ProcFile::new(0o444, Box::new(|| Ok(b"nodev\ttmpfs\nnodev\tproc\nnodev\tdevtmpfs\nnodev\tsysfs\nnodev\tpipefs\n".to_vec()))),
                     "version" => ProcFile::new(0o444, Box::new(|| Ok(format!("Linux version {} (ferrite) {}\n", crate::syscall::misc::RELEASE, crate::syscall::misc::VERSION).into_bytes()))),
                     "cmdline" => ProcFile::new(0o444, Box::new(|| { let mut v = crate::cmdline().as_bytes().to_vec(); v.push(b'\n'); Ok(v) })),
                     "stat" => ProcFile::new(0o444, Box::new(|| {
-                        let t = crate::time::now() / 10_000_000;
-                        let n = crate::arch::smp::online_cpus();
-                        let mut s = format!("cpu  {} 0 0 {} 0 0 0 0 0 0\n", t * n as u64, t * n as u64);
+                        let now = crate::time::now();
+                        let n = crate::arch::smp::online_cpus() as usize;
+                        let mut tot_u = 0u64;
+                        let mut tot_s = 0u64;
+                        let mut tot_i = 0u64;
+                        let mut tot_q = 0u64;
+                        let mut tot_ctxt = 0u64;
+                        let mut tot_intr = 0u64;
+                        let mut per_cpu = String::new();
                         for c in 0..n {
-                            s.push_str(&format!("cpu{} {} 0 0 {} 0 0 0 0 0 0\n", c, t, t));
+                            let (u, s, i, q, ctxt, intr) = crate::time::cpu_acct_snapshot(c, now);
+                            let (ut, st, it, qt) = (u / 10_000_000, s / 10_000_000, i / 10_000_000, q / 10_000_000);
+                            tot_u += ut;
+                            tot_s += st;
+                            tot_i += it;
+                            tot_q += qt;
+                            tot_ctxt += ctxt;
+                            tot_intr += intr;
+                            per_cpu.push_str(&format!("cpu{} {} 0 {} {} 0 {} 0 0 0 0\n", c, ut, st, it, qt));
                         }
-                        s.push_str(&format!("intr 0\nctxt 0\nbtime {}\nprocesses {}\nprocs_running {}\nprocs_blocked 0\n",
-                            crate::time::boot_epoch_ns() / 1_000_000_000, task::all_tids().len(), task::sched::nr_running() + 1));
+                        let mut s = format!("cpu  {} 0 {} {} 0 {} 0 0 0 0\n", tot_u, tot_s, tot_i, tot_q);
+                        s.push_str(&per_cpu);
+                        s.push_str(&format!(
+                            "intr {}\nctxt {}\nbtime {}\nprocesses {}\nprocs_running {}\nprocs_blocked 0\n",
+                            tot_intr,
+                            tot_ctxt,
+                            crate::time::boot_epoch_ns() / 1_000_000_000,
+                            task::all_tids().len(),
+                            task::sched::nr_active().max(1)
+                        ));
                         Ok(s.into_bytes())
                     })),
                     "devices" => ProcFile::new(0o444, Box::new(|| Ok(format!("Character devices:\n  1 mem\n  4 /dev/vc/0\n  4 tty\n  4 ttyS\n  5 /dev/tty\n  5 /dev/console\n{}\nBlock devices:\n", super::dev::chrdev_lines()).into_bytes()))),
@@ -523,7 +570,11 @@ pub fn new_root_for(pid_ns: Arc<crate::ns::PidNs>) -> Arc<dyn Inode> {
 fn meminfo() -> KResult<Vec<u8>> {
     let (total, free) = crate::mm::frame::stats();
     let (t, f) = (total * 4, free * 4);
-    Ok(format!("MemTotal:       {:8} kB\nMemFree:        {:8} kB\nMemAvailable:   {:8} kB\nBuffers:               0 kB\nCached:                0 kB\nSwapCached:            0 kB\nActive:                0 kB\nInactive:              0 kB\nShmem:                 0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n", t, f, f).into_bytes())
+    let used = t.saturating_sub(f);
+    Ok(format!(
+        "MemTotal:       {:8} kB\nMemFree:        {:8} kB\nMemAvailable:   {:8} kB\nBuffers:               0 kB\nCached:                0 kB\nSwapCached:            0 kB\nActive:         {:8} kB\nInactive:              0 kB\nActive(anon):   {:8} kB\nInactive(anon):        0 kB\nActive(file):          0 kB\nInactive(file):        0 kB\nShmem:                 0 kB\nKReclaimable:          0 kB\nSlab:                  0 kB\nSReclaimable:          0 kB\nSUnreclaim:            0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n",
+        t, f, f, used, used
+    ).into_bytes())
 }
 
 fn cpuinfo() -> KResult<Vec<u8>> {
@@ -559,9 +610,26 @@ fn pid_stat(pid: i32, pid_ns: &Arc<crate::ns::PidNs>) -> KResult<Vec<u8>> {
     let ppid = p.inner.lock().parent.upgrade().map(|par| par.pid_in_ns(pid_ns)).unwrap_or(0);
     let (pgid, sid) = (p.pgid_in_ns(pid_ns), p.sid_in_ns(pid_ns));
     let start = t.as_ref().map(|t| t.start_time / 10_000_000).unwrap_or(0);
-    let nthreads = p.inner.lock().threads.len().max(1);
-    Ok(format!("{} ({}) {} {} {} {} 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 {} 0 {} 0 0 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
-        vpid, comm, st, ppid, pgid, sid, nthreads, start).into_bytes())
+    let (utime, stime, nthreads) = {
+        let pi = p.inner.lock();
+        let nt = pi.threads.len().max(1);
+        let (mut ut, mut st) = (0u64, 0u64);
+        if pid == p.pid {
+            for th in &pi.threads {
+                ut += th.utime_ns.load(core::sync::atomic::Ordering::Relaxed);
+                st += th.stime_ns.load(core::sync::atomic::Ordering::Relaxed);
+            }
+        } else if let Some(ref th) = t {
+            ut = th.utime_ns.load(core::sync::atomic::Ordering::Relaxed);
+            st = th.stime_ns.load(core::sync::atomic::Ordering::Relaxed);
+        }
+        (ut / 10_000_000, st / 10_000_000, nt)
+    };
+    let (vp, rss_pages) = t.as_ref().map(|th| th.mm().mem_stats()).unwrap_or((0, 0));
+    let vsize_bytes = vp * 4096;
+    let last_cpu = t.as_ref().map(|th| th.last_cpu.load(core::sync::atomic::Ordering::Relaxed)).unwrap_or(0);
+    Ok(format!("{} ({}) {} {} {} {} 0 -1 4194560 0 0 0 0 {} {} 0 0 20 0 {} 0 {} {} {} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 {} 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+        vpid, comm, st, ppid, pgid, sid, utime, stime, nthreads, start, vsize_bytes, rss_pages, last_cpu).into_bytes())
 }
 
 fn pid_status(pid: i32, pid_ns: &Arc<crate::ns::PidNs>) -> KResult<Vec<u8>> {
@@ -588,9 +656,18 @@ fn pid_status(pid: i32, pid_ns: &Arc<crate::ns::PidNs>) -> KResult<Vec<u8>> {
     }
     let (nthreads, groups_str) = {
         let pi = p.inner.lock();
-        let gs: Vec<String> = pi.groups.iter().map(|gg| format!("{}", viewer_uns.from_kgid(*gg))).collect();
-        (pi.threads.len().max(1), gs.join(" "))
+        let mut gids: Vec<u32> = pi.groups.iter().map(|gg| viewer_uns.from_kgid(*gg)).collect();
+        gids.sort_unstable();
+        gids.dedup();
+        let mut gs = String::new();
+        for gg in gids {
+            gs.push_str(&format!("{} ", gg));
+        }
+        (pi.threads.len().max(1), gs)
     };
+    let ncpus = crate::arch::smp::online_cpus().max(1);
+    let cpu_mask = if ncpus >= 64 { u64::MAX } else { (1u64 << ncpus) - 1 };
+    let cpu_list = if ncpus == 1 { String::from("0") } else { format!("0-{}", ncpus - 1) };
     let vtgid = p.pid_in_ns(pid_ns);
     let vpid = t.as_ref().map(|x| x.tid_in_ns(pid_ns)).unwrap_or(vtgid);
     let vppid = p.inner.lock().parent.upgrade().map(|par| par.pid_in_ns(pid_ns)).unwrap_or(0);
@@ -600,10 +677,10 @@ fn pid_status(pid: i32, pid_ns: &Arc<crate::ns::PidNs>) -> KResult<Vec<u8>> {
     let start_lvl = (pid_ns.level as usize).min(chain.len().saturating_sub(1));
     let nspid_str: Vec<String> = chain[start_lvl..].iter().map(|x| format!("{}", x)).collect();
     let nspid_line = nspid_str.join("\t");
-    Ok(format!("Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{}\nNStgid:\t{}\nNSpid:\t{}\nVmSize:\t{:8} kB\nVmRSS:\t{:8} kB\nThreads:\t{}\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nNoNewPrivs:\t{}\nSeccomp:\t{}\nCpus_allowed:\t1\nCpus_allowed_list:\t0\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
+    Ok(format!("Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{}\nNStgid:\t{}\nNSpid:\t{}\nVmSize:\t{:8} kB\nVmRSS:\t{:8} kB\nThreads:\t{}\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nNoNewPrivs:\t{}\nSeccomp:\t{}\nCpus_allowed:\t{:x}\nCpus_allowed_list:\t{}\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
         comm, st, vtgid, vpid, vppid, tracer_pid, u, eu, su, eu, g, eg, sg, eg, groups_str, nspid_line, nspid_line, vsize_kb, rss_kb, nthreads, pend,
         p.shared_pending.load(core::sync::atomic::Ordering::Relaxed), mask, sig_ign, sig_cgt,
-        c.cap_inheritable, c.cap_permitted, c.cap_effective, c.cap_bounding, nnp, secc).into_bytes())
+        c.cap_inheritable, c.cap_permitted, c.cap_effective, c.cap_bounding, nnp, secc, cpu_mask, cpu_list).into_bytes())
 }
 
 fn maps(pid: i32) -> KResult<Vec<u8>> {
