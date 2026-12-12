@@ -34,9 +34,9 @@ GEN_BIN="$OUT_DIR/target-gen/x86_64-unknown-none/release-fat/ferrite"
 
 echo "=== [2/3] Collecting live kernel profile via /proc/pgo (bench + netbench) ==="
 mkdir -p "$OUT_DIR/tests"
-musl-gcc -static -O2 -o "$OUT_DIR/tests/bench" user/bench/bench.c
-musl-gcc -static -O2 -o "$OUT_DIR/tests/true" user/bench/true.c
-musl-gcc -static -O2 -o "$OUT_DIR/tests/netbench" user/bench/netbench.c
+musl-gcc -static -O2 -o "$OUT_DIR/tests/bench" tests/bench/bench.c
+musl-gcc -static -O2 -o "$OUT_DIR/tests/true" tests/bench/true.c
+musl-gcc -static -O2 -o "$OUT_DIR/tests/netbench" tests/bench/netbench.c
 
 ROOT=$(mktemp -d)
 trap 'rm -rf "$ROOT"' EXIT

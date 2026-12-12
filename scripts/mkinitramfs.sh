@@ -9,7 +9,7 @@ BUSYBOX=$(command -v busybox)
 cp "$BUSYBOX" "$ROOT"/bin/busybox
 for a in $("$BUSYBOX" --list-full); do [ -e "$ROOT/$a" ] || ln -s /bin/busybox "$ROOT/$a"; done
 cp build/tests/* "$ROOT"/tests/ 2>/dev/null || true
-[ -d user/scripts ] && cp user/scripts/* "$ROOT"/tests/ 2>/dev/null || true
+[ -d tests/shell ] && cp tests/shell/* "$ROOT"/tests/ 2>/dev/null || true
 # glibc runtime for dynamically linked binaries (Arch: /usr/lib; Debian/Ubuntu: /lib64, /lib/x86_64-linux-gnu)
 mkdir -p "$ROOT"/usr/lib
 for l in ld-linux-x86-64.so.2 libc.so.6 libm.so.6; do
@@ -21,7 +21,7 @@ for l in ld-linux-x86-64.so.2 libc.so.6 libm.so.6; do
   cp -L "$found" "$ROOT"/usr/lib/
 done
 ln -s usr/lib "$ROOT"/lib64; ln -s usr/lib "$ROOT"/lib
-# FULL=1: CPython 3 (trimmed stdlib + extension deps) and the user/py tests
+# FULL=1: CPython 3 (trimmed stdlib + extension deps) and the tests/py tests
 if [ -n "$FULL" ]; then
   PV=$(python3 -c 'import sys;print(f"python{sys.version_info[0]}.{sys.version_info[1]}")')
   cp -L /usr/bin/python3 "$ROOT"/usr/bin/python3
@@ -29,7 +29,7 @@ if [ -n "$FULL" ]; then
     --exclude turtledemo --exclude '__pycache__' --exclude 'config-*' /usr/lib/$PV "$ROOT"/usr/lib/
   for so in /usr/bin/python3 /usr/lib/$PV/lib-dynload/*.so; do ldd "$so" | awk '/=> \//{print $3}'; done | sort -u |
     while read -r l; do [ -e "$ROOT/usr/lib/$(basename "$l")" ] || cp -L "$l" "$ROOT"/usr/lib/; done
-  for t in user/py/*.py; do cp "$t" "$ROOT"/tests/py_$(basename "$t" .py); chmod +x "$ROOT"/tests/py_$(basename "$t" .py); done
+  for t in tests/py/*.py; do cp "$t" "$ROOT"/tests/py_$(basename "$t" .py); chmod +x "$ROOT"/tests/py_$(basename "$t" .py); done
 fi
 # BINS="zsh curl ...": host binaries with their shared-library closure
 add_libs() { ldd "$1" 2>/dev/null | awk '/=> \//{print $3}' | while read -r l; do [ -e "$ROOT/usr/lib/$(basename "$l")" ] || cp -L "$l" "$ROOT"/usr/lib/; done; }
@@ -46,7 +46,7 @@ for b in $BINS; do
           KV=$(file -b /boot/vmlinuz-linux | sed -n 's/.*version \([^ ]*\).*/\1/p'); mkdir -p "$ROOT"/lib/modules/net
           for m in net/core/failover drivers/net/net_failover drivers/net/virtio_net drivers/pps/pps_core drivers/ptp/ptp drivers/net/ethernet/intel/igc/igc; do
             zstd -qdc /lib/modules/$KV/kernel/$m.ko.zst > "$ROOT"/lib/modules/net/$(basename $m).ko; done
-          cp user/net-up.sh "$ROOT"/bin/net-up; chmod +x "$ROOT"/bin/net-up
+          cp tests/net-up.sh "$ROOT"/bin/net-up; chmod +x "$ROOT"/bin/net-up
           mkdir -p "$ROOT"/etc/ssl/certs; cp -L /etc/ssl/certs/ca-certificates.crt "$ROOT"/etc/ssl/certs/
           printf 'nameserver 10.0.2.3\n' > "$ROOT"/etc/resolv.conf
           printf '127.0.0.1 localhost\n::1 localhost\n' > "$ROOT"/etc/hosts

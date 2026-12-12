@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Arch disk root + Sway desktop on ferrite, end to end in QEMU.
+"""Arch disk root + labwc desktop on ferrite, end to end in QEMU.
 
-Boots ferrite with root= on an image from `scripts/mkrootfs.sh -i` (Bochs
+Boots ferrite with root= on an image from `ferrite-userland/rootfs/mkrootfs.sh` (Bochs
 framebuffer under /dev/dri/card0, USB keyboard and mouse on xHCI, user networking), then:
   1. console: gcc, cargo, python, pacman, git, curl over HTTPS
-  2. `desktop`: Sway on /dev/dri/card0 + native libinput via udev; real USB keystrokes (QMP
+  2. `desktop`: labwc on /dev/dri/card0 + native libinput via udev; real USB keystrokes (QMP
      send-key) open a terminal and type into it, USB mouse motion and clicks
      move focus; screenshots go to build/desktop-*.png
-  3. Super+Shift+E exits Sway; the text console must come back, and the
-     keystrokes typed in Sway must not have reached the console shell
+  3. Super+Shift+E exits labwc; the text console must come back, and the
+     keystrokes typed in labwc must not have reached the console shell
   4. repeat as uid 1000 with supplementary video and input groups; require
      actual udev-managed 0660 root:video/input nodes and prove GUI input works
      without root privileges. A missing test account is created in the guest
@@ -17,7 +17,7 @@ Usage: desktop-smoke.py IMG [KERNEL]
        desktop-smoke.py --autostart IMG [KERNEL]
 The optional autostart test expects an image with a UID-1000 login account
 already in video/input; it boots with ferrite.desktop and tests the GUI and
-the login shell after exiting Sway.
+the login shell after exiting labwc.
 """
 import argparse, json, os, re, socket, subprocess, sys, tempfile, threading, time
 
@@ -171,7 +171,7 @@ def exercise_desktop(uid, autostart=False):
     if autostart:
         # /tmp is fresh at boot. No serial shell is running until Sway exits.
         if not wait(r"drm: mode set", 60):
-            raise RuntimeError("automatic Sway startup never set a DRM mode")
+            raise RuntimeError("automatic labwc startup never set a DRM mode")
     else:
         require(f"rm -f {files} && printf 'CI_%s\\n' CLEAN", r"^CI_CLEAN\r*$")
         ser.sendall(b"desktop\r")
@@ -194,14 +194,14 @@ def exercise_desktop(uid, autostart=False):
 
     leaked = terminal_text(buf)
     if b"fastfetch" in leaked or b"typed-in-foot" in leaked:
-        fails.append(f"uid {uid}: Sway keystrokes reached the serial shell")
+        fails.append(f"uid {uid}: labwc keystrokes reached the serial shell")
     require(f"test $(cat /tmp/uid-typed-{uid}) = {uid} && "
             f"test $(stat -c %u /tmp/foot-typed-{uid}) = {uid} && "
             f"grep -qx typed-in-foot /tmp/foot-typed-{uid} && "
             f"grep -qi ferrite /tmp/ff-typed-{uid} && "
             "printf 'CI_%s\\n' GUI", r"^CI_GUI\r*$")
-    print(f"PASS: uid {uid} Sway, USB keyboard/mouse, foot, and return to console", flush=True)
-    run("cat /run/user/$(id -u)/sway.log /var/log/ferrite-sway.log 2>/dev/null | "
+    print(f"PASS: uid {uid} labwc, USB keyboard/mouse, foot, and return to console", flush=True)
+    run("cat /run/user/$(id -u)/labwc.log /var/log/ferrite-labwc.log 2>/dev/null | "
         "grep -E 'libinput|ERROR' | head -5; printf 'CI_%s\\n' LOGDONE", r"^CI_LOGDONE\r*$", 15)
 
 try:

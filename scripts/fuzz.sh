@@ -10,7 +10,7 @@ TIMEOUT=${TIMEOUT:-60}
 
 cargo build -q ${RELEASE:+--release} 2>&1 | grep -E '^error' && exit 1
 mkdir -p build/fuzz/tests
-musl-gcc -static -O2 -pthread -o build/fuzz/tests/fuzz user/bench/fuzz.c
+musl-gcc -static -O2 -pthread -o build/fuzz/tests/fuzz tests/bench/fuzz.c
 
 ROOT=$(mktemp -d)
 trap 'rm -rf "$ROOT"' EXIT

@@ -5,7 +5,7 @@
 # (kernel/src/nv_rs/mock.rs) playing the FSP, the GSP-FMC and GSP-RM: FSP
 # chain-of-trust message, GSP_FMC_BOOT_PARAMS, WPR meta and the radix-3
 # GSP-RM image, LibOS arguments and logs, the RPC queues, GSP_INIT_DONE and
-# one RPC round trip. Then user/nvrs/nvrs_smoke.c drives /dev/nvidiactl,
+# one RPC round trip. Then tests/nvrs/nvrs_smoke.c drives /dev/nvidiactl,
 # /dev/nvidia0 and /dev/nvidia-uvm through nv-rs-core's transport and UVM.
 #
 # The firmware files are test containers made here (real ELF32/ELF64 layouts,
@@ -17,7 +17,7 @@ cd "$(dirname "$0")/.."
 [ -d build/nvdriver/src ] || { echo "build/nvdriver missing: run scripts/fetch-nvdriver.sh" >&2; exit 1; }
 S=build/nvdriver-smoke; rm -rf $S; mkdir -p $S/root/lib/firmware/nvidia/gb202/gsp $S/root/lib/firmware/nvidia/580.178.04 $S/root/usr/bin
 cargo build -q --features nvdriver
-musl-gcc -static -O2 -Wall -o $S/root/usr/bin/nvrs_smoke user/nvrs/nvrs_smoke.c
+musl-gcc -static -O2 -Wall -o $S/root/usr/bin/nvrs_smoke tests/nvrs/nvrs_smoke.c
 
 python3 -I - $S/root/lib/firmware/nvidia <<'EOF'
 import struct, sys

@@ -5,7 +5,7 @@
 # Usage: sound-smoke.sh [ferrite|linux] [virtio|hda] [tone|tests]
 #   tone (default): aplay -D hw:0,0 /tone.wav, then plughw resampling; the WAV
 #                   must hold exactly the 2 s tone
-#   tests:          the user/sound C tests (non-blocking + poll, underrun
+#   tests:          the tests/sound C tests (non-blocking + poll, underrun
 #                   recovery, mmap), aplay on the default device and
 #                   speaker-test; each prints its own PASS/FAIL line and the
 #                   WAV check only reports the frequency
@@ -16,7 +16,7 @@ set -e
 cd "$(dirname "$0")/.."
 K=${1:-ferrite}; DEV=${2:-virtio}; MODE=${3:-tone}
 S=build/sound-smoke; mkdir -p $S/bin
-for t in user/sound/*.c; do gcc -O2 -Wall -Wextra -o $S/bin/$(basename $t .c) $t -lasound -lm; done
+for t in tests/sound/*.c; do gcc -O2 -Wall -Wextra -o $S/bin/$(basename $t .c) $t -lasound -lm; done
 python3 scripts/wavcheck.py --make $S/tone.wav 440 2.0
 cat > $S/init <<'EOI'
 #!/bin/sh

@@ -17,7 +17,7 @@ else
     FERRITE=target/x86_64-unknown-none/debug/ferrite
 fi
 
-musl-gcc -O2 -static -pthread -Wall -Wextra -Wno-clobbered -o build/fuzz-smp/fuzz-smp user/bench/fuzz-smp.c
+musl-gcc -O2 -static -pthread -Wall -Wextra -Wno-clobbered -o build/fuzz-smp/fuzz-smp tests/bench/fuzz-smp.c
 
 ROOT=$(mktemp -d)
 trap 'rm -rf "$ROOT"' EXIT

@@ -4,7 +4,7 @@
 # e.g. compare.sh signals   or   compare.sh 'fs_*'   (names without .sh)
 #
 # If a kernel stops producing serial output for STALL seconds (default 30;
-# tests have their own 10 s limit inside the VM, see user/runner.sh), QEMU is
+# tests have their own 10 s limit inside the VM, see tests/runner.sh), QEMU is
 # killed, the test that was running is marked "--- HUNG", and the VM is booted
 # again with only the tests that sort after it, so one kernel hang or panic
 # doesn't hide the rest of the results. Per-test diffs land in build/cmp/diff/.
@@ -14,7 +14,7 @@ cargo build -q 2>&1 | grep -E '^error' && exit 1
 ./scripts/build-tests.sh
 mkdir -p build/cmp
 rm -rf build/cmp/diff; mkdir -p build/cmp/diff
-ONLY=${1:-} ./scripts/mkinitramfs.sh build/cmp/tests.cpio user/runner.sh
+ONLY=${1:-} ./scripts/mkinitramfs.sh build/cmp/tests.cpio tests/runner.sh
 extract() { sed -n '/@@BEGIN/,/@@END/p' | tr -d '\r' | grep -v '@@' || true; }
 
 # boot KERNEL CPIO RAWFILE: run QEMU, killing it early if output stalls.
@@ -43,7 +43,7 @@ suite() {
     [ -n "$last" ] || break
     echo "--- HUNG" >> build/cmp/$K.out
     echo "[compare] $K stopped responding during $last; rebooting for the remaining tests" >&2
-    ONLY=${ONLY_GLOB:-} AFTER=$last ./scripts/mkinitramfs.sh build/cmp/rest.cpio user/runner.sh
+    ONLY=${ONLY_GLOB:-} AFTER=$last ./scripts/mkinitramfs.sh build/cmp/rest.cpio tests/runner.sh
     [ -n "$(cpio -it < build/cmp/rest.cpio 2>/dev/null | grep '^tests/.')" ] || break
     cpio=build/cmp/rest.cpio
   done

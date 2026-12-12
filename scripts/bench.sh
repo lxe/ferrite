@@ -4,12 +4,12 @@ set -e
 cd "$(dirname "$0")/.."
 cargo build -q ${RELEASE:+--release} 2>&1 | grep -E '^error' && exit 1
 mkdir -p build/bench/tests
-musl-gcc -static -O2 -o build/bench/tests/bench user/bench/bench.c
-musl-gcc -static -O2 -o build/bench/tests/true user/bench/true.c
+musl-gcc -static -O2 -o build/bench/tests/bench tests/bench/bench.c
+musl-gcc -static -O2 -o build/bench/tests/true tests/bench/true.c
 ROOT=$(mktemp -d); trap 'rm -rf "$ROOT"' EXIT
 mkdir -p "$ROOT"/bin "$ROOT"/sbin "$ROOT"/tests "$ROOT"/proc "$ROOT"/tmp "$ROOT"/dev
 cp /usr/bin/busybox "$ROOT"/bin/; for a in sh mount poweroff; do ln -s busybox "$ROOT"/bin/$a; done
-cp build/bench/tests/* "$ROOT"/tests/; cp user/bench-runner.sh "$ROOT"/init
+cp build/bench/tests/* "$ROOT"/tests/; cp tests/bench-runner.sh "$ROOT"/init
 (cd "$ROOT" && find . | cpio -o -H newc --quiet) > build/bench/bench.cpio
 CPU=${CPU:-6}
 if [ -n "$RELEASE" ]; then K=target/x86_64-unknown-none/release/ferrite; else K=target/x86_64-unknown-none/debug/ferrite; fi

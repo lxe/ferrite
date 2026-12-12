@@ -40,7 +40,7 @@ SMP=8 ./scripts/fuzz-smp.sh
 ./scripts/gpt-ext4-root-smoke.sh             # Direct GPT NVMe ext4 root boot (no initramfs) + e2fsck
 ./scripts/nvme-fs-smoke.sh                   # NVMe sequential read, ext4 ELF exec, R/W FAT32
 ./scripts/nvme-fence-smoke.sh                # Read-only default and nvme.rw= partition write fence
-./scripts/mkrootfs.sh -i build/root.img      # Build Arch-based ext4 desktop rootfs image
+USERLAND=$(./scripts/fetch-userland.sh) && "$USERLAND/rootfs/mkrootfs.sh" build/root.img
 
 # Desktop and audio
 ./scripts/desktop-smoke.py build/root.img

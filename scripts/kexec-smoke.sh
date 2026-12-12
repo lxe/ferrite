@@ -20,7 +20,7 @@ else
   KBIN=target/x86_64-unknown-none/debug/ferrite
 fi
 
-gcc -O2 -Wall -Wextra -o "$W/root/bin/ferrite-kexec" user/kexec/ferrite-kexec.c
+gcc -O2 -Wall -Wextra -o "$W/root/bin/ferrite-kexec" tests/kexec/ferrite-kexec.c
 cp /usr/bin/busybox "$W/root/bin/busybox"
 for a in sh mount cat echo grep nproc sync poweroff ls; do
   ln -sf /bin/busybox "$W/root/bin/$a"

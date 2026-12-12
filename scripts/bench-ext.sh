@@ -10,7 +10,7 @@ TIMEOUT=${TIMEOUT:-120}
 
 cargo build -q ${RELEASE:+--release} 2>&1 | grep -E '^error' && exit 1
 mkdir -p build/bench-ext/tests
-musl-gcc -static -O2 -pthread -o build/bench-ext/tests/bench-ext user/bench/bench-ext.c
+musl-gcc -static -O2 -pthread -o build/bench-ext/tests/bench-ext tests/bench/bench-ext.c
 
 ROOT=$(mktemp -d)
 trap 'rm -rf "$ROOT"' EXIT

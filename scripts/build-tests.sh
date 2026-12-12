@@ -1,5 +1,5 @@
 #!/bin/sh
-# Compile every user/tests/*.c statically with musl. The -Wno-* flags silence
+# Compile every tests/abi/*.c statically with musl. The -Wno-* flags silence
 # warnings about the deliberately bad pointers the error-path tests pass.
 set -e
 mkdir -p build/tests
@@ -20,12 +20,12 @@ if ! printf '#include <linux/futex.h>\n' | musl-gcc -E - >/dev/null 2>&1; then
   UAPI_FLAG="-idirafter build/musl-uapi"
 fi
 
-for f in user/tests/*.c; do
+for f in tests/abi/*.c; do
   n=$(basename "$f" .c)
   musl-gcc -static -O2 -Wall -Wno-stringop-overflow -Wno-stringop-overread -Wno-array-bounds -Wno-format-truncation -Wno-nonnull $UAPI_FLAG -o build/tests/$n "$f" -lpthread
 done
 # glibc, dynamically linked (the ABI libcuda needs)
-for f in user/glibc/*.c; do
+for f in tests/glibc/*.c; do
   n=$(basename "$f" .c)
   gcc -O2 -Wall -pthread -o build/tests/glibc_$n "$f" -ldl -lm
 done

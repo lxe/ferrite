@@ -1,6 +1,6 @@
 #!/bin/sh
 # Stage 2 proof: boot ferrite (build it with --features nvidia) with NVIDIA's
-# user-space libcuda in the initramfs and run user/cuda/cuinit.c twice (the
+# user-space libcuda in the initramfs and run tests/cuda/cuinit.c twice (the
 # second run checks that closing the first one's files cleaned up). With no
 # GPU in QEMU, cuInit must return CUDA_ERROR_NO_DEVICE (100).
 # NVARGS=nvtrace logs every NVIDIA ioctl; STRACE=1 adds ferrite's syscall trace.
@@ -16,8 +16,8 @@ if [ -z "${FERRITE:-}" ]; then
   FERRITE=target/nvidia/x86_64-unknown-none/release/ferrite
 fi
 export FERRITE
-cc -O2 -o $S/cuinit user/cuda/cuinit.c -ldl
-cc -O2 -o $S/nvdev user/cuda/nvdev.c
+cc -O2 -o $S/cuinit tests/cuda/cuinit.c -ldl
+cc -O2 -o $S/nvdev tests/cuda/nvdev.c
 cat > $S/init <<'EOI'
 #!/bin/sh
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin HOME=/root

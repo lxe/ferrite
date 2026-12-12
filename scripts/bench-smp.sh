@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 mkdir -p build/bench-smp
 
 cargo build -q --release
-musl-gcc -O2 -static -pthread -Wall -Wextra -o build/bench-smp/bench-smp user/bench/bench-smp.c
+musl-gcc -O2 -static -pthread -Wall -Wextra -o build/bench-smp/bench-smp tests/bench/bench-smp.c
 
 ROOT=$(mktemp -d)
 trap 'rm -rf "$ROOT"' EXIT

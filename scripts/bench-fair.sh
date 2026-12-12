@@ -9,7 +9,7 @@
 # - Linux booted with mitigations=off nokaslr audit=0 clocksource=tsc tsc=reliable
 #   nowatchdog nmi_watchdog=0 to match ferrite's no-mitigations direct-TSC setup.
 # - Both pinned to the same P-core thread (CPU=6 by default).
-# - Optional NET=1 adds TCP loopback benchmarks (user/bench/netbench.c).
+# - Optional NET=1 adds TCP loopback benchmarks (tests/bench/netbench.c).
 # - Optional WRITE_DOCS=1 writes docs/bench-linux-tuned.txt and docs/bench-ferrite.txt.
 set -e
 cd "$(dirname "$0")/.."
@@ -21,10 +21,10 @@ TIMEOUT=${TIMEOUT:-120}
 
 cargo build -q ${RELEASE:+--release} 2>&1 | grep -E '^error' && exit 1
 mkdir -p build/bench-fair/tests
-musl-gcc -static -O2 -o build/bench-fair/tests/bench user/bench/bench.c
-musl-gcc -static -O2 -o build/bench-fair/tests/true user/bench/true.c
+musl-gcc -static -O2 -o build/bench-fair/tests/bench tests/bench/bench.c
+musl-gcc -static -O2 -o build/bench-fair/tests/true tests/bench/true.c
 if [ -n "$NET" ]; then
-  musl-gcc -static -O2 -o build/bench-fair/tests/netbench user/bench/netbench.c
+  musl-gcc -static -O2 -o build/bench-fair/tests/netbench tests/bench/netbench.c
 fi
 
 ROOT=$(mktemp -d)

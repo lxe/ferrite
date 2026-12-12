@@ -1,9 +1,0 @@
-# ferrite's disk root: Arch packages installed by scripts/mkrootfs.sh (pacstrap)
-base base-devel
-# languages and tools
-rust python git curl wget openssh rsync jq ripgrep fd tree unzip zip less man-db man-pages
-zsh tmux neovim btop htop fastfetch busybox
-# hardware
-pciutils usbutils alsa-utils evtest
-# desktop: Sway + labwc (wlroots stacking WM) on /dev/dri/card0, foot, fuzzel, Thunar, GTK3 + icons
-sway swaybg swayidle labwc wlr-randr foot fuzzel thunar grim slurp wl-clipboard gtk3 adwaita-icon-theme inter-font ttf-iosevkaterm-nerd ttf-jetbrains-mono ttf-dejavu

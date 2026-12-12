@@ -5,7 +5,7 @@ set -e
 cd "$(dirname "$0")/.."
 ./scripts/build-tests.sh
 mkdir -p build/cmp
-ONLY=${1:-} ./scripts/mkinitramfs.sh build/cmp/linux-check.cpio user/runner.sh
+ONLY=${1:-} ./scripts/mkinitramfs.sh build/cmp/linux-check.cpio tests/runner.sh
 extract() { sed -n '/@@BEGIN/,/@@END/p' | tr -d '\r' | grep -v '@@'; }
 for i in 1 2; do
   TIMEOUT=${TIMEOUT:-120} ./scripts/run.sh linux build/cmp/linux-check.cpio > build/cmp/linux$i.raw 2>&1 || true
