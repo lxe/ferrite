@@ -1,0 +1,12 @@
+[Icon Theme]
+Name=Ferrite-Icons
+Comment=Cohesive 1.75px geometric symbolic icon theme for Ferrite OS
+Inherits=Adwaita,hicolor
+Directories=symbolic/actions
+
+[symbolic/actions]
+Context=Actions
+Size=16
+MinSize=8
+MaxSize=512
+Type=Scalable

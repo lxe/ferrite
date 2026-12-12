@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=X-GNOME-Metatheme
+Name=Ferrite-Dark
+Comment=Obsidian dark theme aligned to SuperHarness's hue-268 design system
+Encoding=UTF-8
+
+[X-GNOME-Metatheme]
+GtkTheme=Ferrite-Dark
+IconTheme=Adwaita
+CursorTheme=Adwaita

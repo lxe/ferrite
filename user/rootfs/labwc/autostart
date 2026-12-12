@@ -1,4 +1,10 @@
 #!/bin/sh
+# Ensure user-local binaries and XDG directories are active for all launched apps
+export PATH="$HOME/.local/bin:$PATH"
+export XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+export XDG_DATA_DIRS="${XDG_DATA_DIRS:-$XDG_DATA_HOME:/usr/local/share:/usr/share}"
+export GTK_THEME="${GTK_THEME:-Ferrite-Dark}"
+
 # Apply unified Ferrite HiDPI scale + optional mode on labwc startup
 if command -v wlr-randr >/dev/null 2>&1; then
   OUT=$(wlr-randr 2>/dev/null | awk 'NR==1{print $1}')
@@ -11,6 +17,8 @@ if command -v wlr-randr >/dev/null 2>&1; then
     fi
   fi
 fi
-swaybg -c '#11111b' >/dev/null 2>&1 &
+
+swaybg -c '#0e1015' >/dev/null 2>&1 &
 /etc/xdg/labwc/ferrite-bar >/dev/null 2>&1 &
+command -v ferrite-yapyap >/dev/null 2>&1 && ferrite-yapyap autostart >/dev/null 2>&1 &
 foot >/dev/null 2>&1 &

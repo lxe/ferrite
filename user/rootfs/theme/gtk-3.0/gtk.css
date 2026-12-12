@@ -1,0 +1,838 @@
+/* Ferrite-Dark — GTK3 Theme (OKLCH hue-268 Obsidian palette).
+ * Surfaces: #0e1015 (code) -> #101218 (rail) -> #15171d (canvas) -> #181b22 (subtle)
+ *           -> #1c1f26 (popover) -> #20232b (raised) -> #242830 (bubble) -> #292c35 (hover)
+ * Ink:      #eef0f5 (primary) -> #c6c9d0 (secondary) -> #8e929c (muted) -> #646770 (faint)
+ * Semantic: #818cf8 (accent) / #60a5fa (info) / #34d399 (success) / #fbbf24 (warn) / #fb7185 (danger)
+ */
+
+@define-color sh_surface_code #0e1015;
+@define-color sh_surface_rail #101218;
+@define-color sh_surface_canvas #15171d;
+@define-color sh_surface_subtle #181b22;
+@define-color sh_surface_popover #1c1f26;
+@define-color sh_surface_raised #20232b;
+@define-color sh_surface_bubble #242830;
+@define-color sh_surface_hover #292c35;
+
+@define-color sh_ink_primary #eef0f5;
+@define-color sh_ink_secondary #c6c9d0;
+@define-color sh_ink_muted #8e929c;
+@define-color sh_ink_faint #646770;
+
+@define-color sh_accent #818cf8;
+@define-color sh_info #60a5fa;
+@define-color sh_success #34d399;
+@define-color sh_warning #fbbf24;
+@define-color sh_danger #fb7185;
+
+/* Standard GTK3 named colors */
+@define-color theme_fg_color @sh_ink_primary;
+@define-color theme_text_color @sh_ink_primary;
+@define-color theme_bg_color @sh_surface_canvas;
+@define-color theme_base_color @sh_surface_rail;
+@define-color theme_selected_bg_color rgba(255, 255, 255, 0.12);
+@define-color theme_selected_fg_color @sh_ink_primary;
+@define-color insensitive_bg_color @sh_surface_subtle;
+@define-color insensitive_fg_color @sh_ink_faint;
+@define-color insensitive_base_color @sh_surface_code;
+@define-color borders rgba(255, 255, 255, 0.095);
+@define-color unfocused_borders rgba(255, 255, 255, 0.055);
+@define-color warning_color @sh_warning;
+@define-color error_color @sh_danger;
+@define-color success_color @sh_success;
+
+* {
+  outline-color: rgba(255, 255, 255, 0.22);
+  outline-style: solid;
+  outline-offset: -2px;
+  outline-width: 1px;
+  -gtk-outline-radius: 6px;
+}
+
+window,
+.background {
+  background-color: @sh_surface_canvas;
+  color: @sh_ink_primary;
+  font-family: "Inter", "Inter Variable", "Cantarell", "DejaVu Sans", sans-serif;
+  font-size: 13.5px;
+}
+
+window.csd {
+  border-radius: 12px;
+}
+
+decoration {
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.095);
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.72), 0 4px 16px rgba(0, 0, 0, 0.44);
+  margin: 10px;
+}
+
+decoration:backdrop {
+  border-color: rgba(255, 255, 255, 0.055);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.52);
+}
+
+selection,
+*:selected {
+  background-color: rgba(129, 140, 248, 0.28);
+  color: @sh_ink_primary;
+}
+
+/* ---------------- Headerbar & Titlebar ---------------- */
+
+headerbar,
+.titlebar {
+  min-height: 44px;
+  padding: 0 14px;
+  background-color: @sh_surface_rail;
+  background-image: none;
+  color: @sh_ink_primary;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.055);
+  box-shadow: none;
+}
+
+headerbar:backdrop,
+.titlebar:backdrop {
+  background-color: @sh_surface_code;
+  color: @sh_ink_muted;
+}
+
+headerbar .title {
+  font-weight: 600;
+  font-size: 14px;
+  color: @sh_ink_primary;
+}
+
+headerbar .subtitle {
+  font-size: 12px;
+  color: @sh_ink_muted;
+}
+
+headerbar button.titlebutton {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 7px;
+  background-color: transparent;
+  border: none;
+  box-shadow: none;
+  color: @sh_ink_muted;
+}
+
+headerbar button.titlebutton:hover {
+  background-color: rgba(255, 255, 255, 0.07);
+  color: @sh_ink_primary;
+}
+
+headerbar button.titlebutton.close:hover {
+  background-color: rgba(244, 63, 94, 0.80);
+  color: #ffffff;
+}
+
+/* ---------------- Labels & Links ---------------- */
+
+label {
+  color: inherit;
+}
+
+label.dim-label {
+  color: @sh_ink_muted;
+}
+
+label:disabled {
+  color: @sh_ink_faint;
+}
+
+*:link,
+button.link {
+  color: @sh_info;
+}
+
+/* ---------------- Separators ---------------- */
+
+separator {
+  background-color: rgba(255, 255, 255, 0.055);
+  min-width: 1px;
+  min-height: 1px;
+}
+
+/* ---------------- Buttons ---------------- */
+
+button {
+  min-height: 30px;
+  padding: 4px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  background-color: @sh_surface_raised;
+  background-image: none;
+  color: @sh_ink_primary;
+  font-weight: 500;
+  font-size: 13px;
+  text-shadow: none;
+  -gtk-icon-shadow: none;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out;
+}
+
+button image {
+  margin-right: 5px;
+}
+
+button.image-button image,
+headerbar button.titlebutton image {
+  margin-right: 0;
+}
+
+button:hover {
+  background-color: @sh_surface_bubble;
+  border-color: rgba(255, 255, 255, 0.13);
+}
+
+button:active,
+button:checked {
+  background-color: @sh_surface_hover;
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+button:disabled {
+  opacity: 0.40;
+  box-shadow: none;
+}
+
+button.flat {
+  background-color: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: @sh_ink_muted;
+}
+
+button.flat:hover {
+  background-color: rgba(255, 255, 255, 0.06);
+  color: @sh_ink_primary;
+}
+
+button.flat:active,
+button.flat:checked {
+  background-color: rgba(255, 255, 255, 0.10);
+  color: @sh_ink_primary;
+}
+
+button.suggested-action {
+  background-color: #252934;
+  color: @sh_ink_primary;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.30), inset 0 1px 0 rgba(255, 255, 255, 0.11);
+}
+
+button.suggested-action:hover {
+  background-color: #2c313e;
+  border-color: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+button.suggested-action:active {
+  background-color: #1d2029;
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.34);
+}
+
+button.destructive-action {
+  background-color: rgba(244, 63, 94, 0.14);
+  color: #fda4af;
+  border-color: rgba(244, 63, 94, 0.28);
+  box-shadow: none;
+}
+
+button.destructive-action:hover {
+  background-color: rgba(244, 63, 94, 0.24);
+  color: #fecdd3;
+  border-color: rgba(244, 63, 94, 0.45);
+}
+
+/* ---------------- Entries & Spinbuttons ---------------- */
+
+entry {
+  min-height: 32px;
+  padding: 4px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background-color: @sh_surface_rail;
+  background-image: none;
+  color: @sh_ink_primary;
+  caret-color: @sh_ink_primary;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.32);
+  transition: background-color 140ms ease-out, border-color 140ms ease-out;
+}
+
+entry:focus {
+  background-color: @sh_surface_subtle;
+  border-color: rgba(255, 255, 255, 0.20);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.20), 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+entry:disabled {
+  background-color: @sh_surface_code;
+  color: @sh_ink_faint;
+}
+
+entry image {
+  color: @sh_ink_muted;
+  margin-left: 6px;
+}
+
+entry image:hover {
+  color: @sh_ink_primary;
+}
+
+spinbutton {
+  border-radius: 8px;
+  background-color: @sh_surface_rail;
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.32);
+}
+
+spinbutton:focus-within {
+  background-color: @sh_surface_subtle;
+  border-color: rgba(255, 255, 255, 0.20);
+}
+
+spinbutton entry,
+spinbutton entry:focus,
+spinbutton entry:disabled {
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  background-color: transparent;
+  min-width: 44px;
+}
+
+spinbutton button {
+  min-height: 24px;
+  min-width: 28px;
+  padding: 2px 6px;
+  border: none;
+  border-left: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 0;
+  background-color: transparent;
+  box-shadow: none;
+  color: @sh_ink_muted;
+}
+
+spinbutton button:last-child {
+  border-radius: 0 7px 7px 0;
+}
+
+spinbutton button:hover {
+  background-color: rgba(255, 255, 255, 0.06);
+  color: @sh_ink_primary;
+}
+
+/* ---------------- Monochrome Porcelain Switch ---------------- */
+
+switch {
+  min-width: 38px;
+  min-height: 20px;
+  border-radius: 9999px;
+  border: 1px solid rgba(255, 255, 255, 0.095);
+  background-color: @sh_surface_raised;
+  background-image: none;
+  color: transparent;
+  font-size: 0;
+  box-shadow: none;
+  transition: background-color 150ms ease-out, border-color 150ms ease-out;
+}
+
+switch:hover {
+  border-color: rgba(255, 255, 255, 0.17);
+}
+
+switch:checked {
+  background-color: @sh_ink_primary;
+  border-color: @sh_ink_primary;
+}
+
+switch slider {
+  min-width: 14px;
+  min-height: 14px;
+  margin: 2px;
+  border-radius: 9999px;
+  border: none;
+  background-color: @sh_ink_muted;
+  background-image: none;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  transition: background-color 150ms ease-out;
+}
+
+switch:checked slider {
+  background-color: @sh_surface_rail;
+}
+
+switch:disabled {
+  opacity: 0.38;
+}
+
+/* ---------------- Checkboxes & Radios ---------------- */
+
+checkbutton,
+radiobutton {
+  color: @sh_ink_secondary;
+  padding: 3px 2px;
+}
+
+checkbutton:hover,
+radiobutton:hover {
+  color: @sh_ink_primary;
+}
+
+checkbutton check {
+  -gtk-icon-source: none;
+  min-width: 15px;
+  min-height: 15px;
+  margin-right: 8px;
+  border-radius: 4px;
+  border: 1.5px solid rgba(255, 255, 255, 0.18);
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+}
+
+checkbutton:hover check {
+  border-color: @sh_ink_muted;
+}
+
+checkbutton check:checked {
+  -gtk-icon-source: -gtk-icontheme("object-select-symbolic");
+  border-color: @sh_ink_primary;
+  background-color: @sh_ink_primary;
+  color: @sh_surface_rail;
+}
+
+radiobutton radio {
+  -gtk-icon-source: none;
+  min-width: 15px;
+  min-height: 15px;
+  margin-right: 8px;
+  border-radius: 9999px;
+  border: 1.5px solid rgba(255, 255, 255, 0.18);
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+}
+
+radiobutton:hover radio {
+  border-color: @sh_ink_muted;
+}
+
+radiobutton radio:checked {
+  border-color: @sh_ink_primary;
+  background-color: @sh_ink_primary;
+  box-shadow: inset 0 0 0 3px @sh_surface_canvas;
+}
+
+/* ---------------- ComboBox / Select & Menus / Popovers ---------------- */
+
+combobox button.combo {
+  min-height: 32px;
+  padding: 4px 10px 4px 12px;
+  border-radius: 10px;
+  background-color: @sh_surface_raised;
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  color: @sh_ink_primary;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+combobox button.combo:hover {
+  background-color: @sh_surface_bubble;
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+combobox arrow {
+  color: @sh_ink_muted;
+  min-width: 14px;
+  min-height: 14px;
+}
+
+menu,
+.menu,
+.context-menu {
+  background-color: @sh_surface_popover;
+  border: 1px solid rgba(255, 255, 255, 0.095);
+  border-radius: 12px;
+  padding: 5px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+menu menuitem {
+  min-height: 28px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  color: @sh_ink_secondary;
+}
+
+menu menuitem:hover {
+  background-color: rgba(255, 255, 255, 0.08);
+  color: @sh_ink_primary;
+}
+
+menu separator {
+  margin: 4px 6px;
+}
+
+popover,
+popover.background {
+  background-color: @sh_surface_popover;
+  border: 1px solid rgba(255, 255, 255, 0.095);
+  border-radius: 12px;
+  padding: 6px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+/* ---------------- Sliders (Scale) & Progress / Level Bars ---------------- */
+
+scale {
+  min-height: 20px;
+  padding: 4px 0;
+}
+
+scale trough {
+  min-height: 4px;
+  min-width: 4px;
+  border-radius: 9999px;
+  background-color: rgba(255, 255, 255, 0.10);
+  border: none;
+}
+
+scale highlight {
+  border-radius: 9999px;
+  background-color: @sh_ink_secondary;
+  border: none;
+}
+
+scale slider {
+  min-width: 14px;
+  min-height: 14px;
+  margin: -5px;
+  border-radius: 9999px;
+  background-color: @sh_ink_primary;
+  background-image: none;
+  border: 2px solid @sh_surface_popover;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+}
+
+scale slider:hover {
+  background-color: #ffffff;
+}
+
+scale:disabled {
+  opacity: 0.40;
+}
+
+progressbar trough {
+  min-height: 6px;
+  border-radius: 9999px;
+  background-color: rgba(255, 255, 255, 0.08);
+  border: none;
+}
+
+progressbar progress {
+  min-height: 6px;
+  border-radius: 9999px;
+  background-color: @sh_success;
+  border: none;
+}
+
+progressbar text {
+  color: @sh_ink_muted;
+  font-size: 11.5px;
+}
+
+levelbar trough {
+  min-height: 6px;
+  border-radius: 9999px;
+  background-color: rgba(255, 255, 255, 0.08);
+  border: none;
+  padding: 0;
+}
+
+levelbar block {
+  border-radius: 9999px;
+  border: none;
+}
+
+levelbar block.filled {
+  background-color: @sh_success;
+}
+
+levelbar block.high {
+  background-color: @sh_warning;
+}
+
+levelbar block.full {
+  background-color: @sh_danger;
+}
+
+/* ---------------- Lists, Trees & Scrollbars ---------------- */
+
+list {
+  background-color: transparent;
+  color: @sh_ink_primary;
+}
+
+list row {
+  background-color: transparent;
+  color: @sh_ink_secondary;
+  border-radius: 8px;
+  transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+
+list row:hover {
+  background-color: rgba(255, 255, 255, 0.05);
+  color: @sh_ink_primary;
+}
+
+list row:selected,
+list row:selected:hover,
+list row:selected:focus {
+  background-color: rgba(255, 255, 255, 0.10);
+  background-image: none;
+  color: @sh_ink_primary;
+}
+
+scrolledwindow {
+  background-color: transparent;
+}
+
+scrollbar {
+  background-color: transparent;
+  border: none;
+}
+
+scrollbar trough {
+  background-color: transparent;
+  border: none;
+}
+
+scrollbar slider {
+  min-width: 5px;
+  min-height: 24px;
+  margin: 2px;
+  border-radius: 9999px;
+  background-color: rgba(255, 255, 255, 0.10);
+}
+
+scrollbar slider:hover {
+  background-color: rgba(255, 255, 255, 0.22);
+}
+
+scrollbar button {
+  min-width: 0;
+  min-height: 0;
+  opacity: 0;
+}
+
+/* ---------------- Notebook / Tabs ---------------- */
+
+notebook header {
+  background-color: @sh_surface_rail;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.055);
+}
+
+notebook tab {
+  padding: 8px 14px;
+  color: @sh_ink_muted;
+  border: none;
+  background-color: transparent;
+}
+
+notebook tab:checked {
+  color: @sh_ink_primary;
+  box-shadow: inset 0 -2px 0 @sh_ink_primary;
+}
+
+/* ---------------- Tooltips & Frames ---------------- */
+
+tooltip,
+tooltip.background {
+  background-color: @sh_surface_popover;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 8px;
+  color: @sh_ink_primary;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.50);
+}
+
+frame > border {
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  border-radius: 10px;
+}
+
+dialog {
+  background-color: @sh_surface_popover;
+}
+
+/* ---------------- Menubar, Toolbar, Paned & Actionbar ---------------- */
+
+menubar,
+.menubar {
+  background-color: @sh_surface_rail;
+  color: @sh_ink_secondary;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.055);
+  padding: 2px 6px;
+}
+
+menubar > menuitem {
+  padding: 5px 10px;
+  border-radius: 7px;
+  color: @sh_ink_secondary;
+}
+
+menubar > menuitem:hover {
+  background-color: rgba(255, 255, 255, 0.07);
+  color: @sh_ink_primary;
+}
+
+toolbar,
+.toolbar,
+.primary-toolbar {
+  background-color: @sh_surface_rail;
+  color: @sh_ink_primary;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.055);
+  padding: 6px 10px;
+  box-shadow: none;
+}
+
+toolbar button,
+.toolbar button {
+  min-height: 28px;
+  padding: 3px 9px;
+}
+
+actionbar > revealer > box,
+statusbar {
+  background-color: @sh_surface_rail;
+  color: @sh_ink_muted;
+  border-top: 1px solid rgba(255, 255, 255, 0.055);
+  padding: 6px 14px;
+  font-size: 12px;
+}
+
+paned > separator {
+  min-width: 1px;
+  min-height: 1px;
+  background-color: rgba(255, 255, 255, 0.055);
+  background-image: none;
+}
+
+/* ---------------- Linked Button Groups & Pathbar ---------------- */
+
+.linked > button,
+.path-bar button {
+  border-radius: 0;
+  border-right-width: 0;
+}
+
+.linked > button:first-child,
+.path-bar button:first-child {
+  border-radius: 9px 0 0 9px;
+}
+
+.linked > button:last-child,
+.path-bar button:last-child {
+  border-radius: 0 9px 9px 0;
+  border-right-width: 1px;
+}
+
+.linked > button:only-child,
+.path-bar button:only-child {
+  border-radius: 9px;
+  border-right-width: 1px;
+}
+
+.path-bar button.toggle:checked,
+.path-bar button:checked {
+  background-color: #252934;
+  color: @sh_ink_primary;
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+/* ---------------- Views, TreeViews, IconViews & Sidebars (Thunar / FileChooser) ---------------- */
+
+.view,
+textview text,
+iconview,
+treeview.view {
+  background-color: @sh_surface_canvas;
+  color: @sh_ink_primary;
+}
+
+treeview.view:hover,
+iconview:hover {
+  background-color: rgba(255, 255, 255, 0.04);
+}
+
+treeview.view:selected,
+treeview.view:selected:focus,
+iconview:selected,
+iconview:selected:focus {
+  background-color: rgba(255, 255, 255, 0.11);
+  color: @sh_ink_primary;
+  border-radius: 7px;
+}
+
+treeview.view header button {
+  min-height: 28px;
+  padding: 4px 10px;
+  border-radius: 0;
+  border: none;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  border-right: 1px solid rgba(255, 255, 255, 0.045);
+  background-color: @sh_surface_rail;
+  color: @sh_ink_muted;
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: none;
+}
+
+treeview.view header button:hover {
+  background-color: @sh_surface_subtle;
+  color: @sh_ink_primary;
+}
+
+.sidebar,
+placessidebar,
+placessidebar list,
+.thunar .shortcuts-pane,
+.thunar .shortcuts-pane treeview.view,
+.thunar .tree-pane,
+.thunar .tree-pane treeview.view {
+  background-color: @sh_surface_rail;
+  color: @sh_ink_secondary;
+}
+
+.thunar .standard-view,
+.thunar .standard-view .view,
+.thunar .standard-view iconview,
+.thunar .standard-view treeview.view {
+  background-color: @sh_surface_canvas;
+  color: @sh_ink_primary;
+}
+
+.thunar toolbar,
+.thunar .location-bar {
+  background-color: @sh_surface_rail;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.055);
+}
+
+placessidebar row {
+  padding: 5px 10px;
+  margin: 1px 8px;
+  border-radius: 9px;
+}
+
+infobar {
+  background-color: @sh_surface_subtle;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  color: @sh_ink_primary;
+}

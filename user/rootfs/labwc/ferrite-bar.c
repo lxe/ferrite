@@ -30,11 +30,12 @@ typedef struct {
 } Button;
 
 static Button buttons[] = {
-    { "Hide",   NULL, 0, 0, 0, 0 },
-    { "Apps",   "fuzzel", 0, 0, 0, 0 },
-    { "Helium", "helium-ferrite", 0, 0, 0, 0 },
-    { "Term",   "foot", 0, 0, 0, 0 },
-    { "AGY",    "foot sh -lc 'if command -v resume >/dev/null 2>&1; then resume; else cd \"$HOME/ferrite\" 2>/dev/null; agy -c; fi; exec zsh'", 0, 0, 0, 0 },
+    { "Hide",     NULL, 0, 0, 0, 0 },
+    { "Settings", "ferrite-settings", 0, 0, 0, 0 },
+    { "Apps",     "fuzzel", 0, 0, 0, 0 },
+    { "Helium",   "helium-ferrite", 0, 0, 0, 0 },
+    { "Term",     "foot", 0, 0, 0, 0 },
+    { "AGY",      "foot sh -lc 'if command -v resume >/dev/null 2>&1; then resume; else cd \"$HOME/ferrite\" 2>/dev/null; agy -c; fi; exec zsh'", 0, 0, 0, 0 },
 };
 static const int N_BUTTONS = (int)(sizeof(buttons) / sizeof(buttons[0]));
 
@@ -44,10 +45,11 @@ typedef struct {
 } Hint;
 
 static const Hint hints[] = {
-    { "Super+A", "AGY" },
-    { "Super+Enter / C-A-T", "Term" },
-    { "Super+B", "Helium" },
+    { "Super+,", "Settings" },
+    { "Super+Enter", "Term" },
     { "Super+D", "Apps" },
+    { "Super+B", "Helium" },
+    { "Super+Shift+S", "Shot" },
     { "Alt+Tab", "Switch" },
     { "Super+Left/Right", "Snap" },
     { "Super+Q", "Close" },
@@ -137,20 +139,20 @@ static void render(void) {
     cairo_set_font_options(cr, fo);
     cairo_scale(cr, scale, scale);
 
-    // Background (#181825, 96% opaque)
+    // Surface rail (#101218, 97% opaque)
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-    cairo_set_source_rgba(cr, 0x18 / 255.0, 0x18 / 255.0, 0x25 / 255.0, 0.96);
+    cairo_set_source_rgba(cr, 0x10 / 255.0, 0x12 / 255.0, 0x18 / 255.0, 0.97);
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
-    // Subtle 1px top border (#313244)
-    cairo_set_source_rgb(cr, 0x31 / 255.0, 0x32 / 255.0, 0x44 / 255.0);
+    // Hairline 1px top border (rgba(255,255,255,0.055) over rail -> #1d1f25)
+    cairo_set_source_rgb(cr, 0x1d / 255.0, 0x1f / 255.0, 0x25 / 255.0);
     cairo_rectangle(cr, 0, 0, logical_w, 1.0);
     cairo_fill(cr);
 
     PangoLayout *layout = pango_cairo_create_layout(cr);
-    PangoFontDescription *fd_reg = pango_font_description_from_string("IosevkaTerm Nerd Font Mono 10");
-    PangoFontDescription *fd_bold = pango_font_description_from_string("IosevkaTerm Nerd Font Mono Bold 10");
+    PangoFontDescription *fd_reg = pango_font_description_from_string("Inter 9.5");
+    PangoFontDescription *fd_bold = pango_font_description_from_string("Inter Medium 9.5");
     pango_cairo_context_set_font_options(pango_layout_get_context(layout), fo);
 
     // Draw right-aligned action buttons first so we know max X for shortcut hints
@@ -171,21 +173,23 @@ static void render(void) {
 
         bool hov = (i == hover_btn);
         bool is_hide = (buttons[i].cmd == NULL);
-        rounded_rect(cr, rx, btn_y, bw, btn_h, 4.0);
+        rounded_rect(cr, rx, btn_y, bw, btn_h, 6.0);
         if (hov) {
-            if (is_hide) cairo_set_source_rgb(cr, 0x45 / 255.0, 0x32 / 255.0, 0x44 / 255.0);
-            else         cairo_set_source_rgb(cr, 0x45 / 255.0, 0x47 / 255.0, 0x5a / 255.0);
+            if (is_hide) cairo_set_source_rgba(cr, 0xf4 / 255.0, 0x3f / 255.0, 0x5e / 255.0, 0.24);
+            else         cairo_set_source_rgb(cr, 0x24 / 255.0, 0x28 / 255.0, 0x30 / 255.0);
         } else {
-            cairo_set_source_rgb(cr, 0x26 / 255.0, 0x26 / 255.0, 0x38 / 255.0);
+            cairo_set_source_rgb(cr, 0x20 / 255.0, 0x23 / 255.0, 0x2b / 255.0);
         }
         cairo_fill_preserve(cr);
         cairo_set_line_width(cr, 1.0);
-        if (hov) cairo_set_source_rgb(cr, 0x89 / 255.0, 0xb4 / 255.0, 0xfa / 255.0);
-        else     cairo_set_source_rgb(cr, 0x3b / 255.0, 0x3d / 255.0, 0x52 / 255.0);
+        if (hov && is_hide) cairo_set_source_rgba(cr, 0xfb / 255.0, 0x71 / 255.0, 0x85 / 255.0, 0.45);
+        else if (hov)       cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.14);
+        else                cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.075);
         cairo_stroke(cr);
 
-        if (is_hide) cairo_set_source_rgb(cr, 0xf3 / 255.0, 0x8b / 255.0, 0xa8 / 255.0);
-        else         cairo_set_source_rgb(cr, 0x89 / 255.0, 0xb4 / 255.0, 0xfa / 255.0);
+        if (is_hide) cairo_set_source_rgb(cr, 0xfd / 255.0, 0xa4 / 255.0, 0xaf / 255.0);
+        else if (hov) cairo_set_source_rgb(cr, 0xee / 255.0, 0xf0 / 255.0, 0xf5 / 255.0);
+        else         cairo_set_source_rgb(cr, 0xc6 / 255.0, 0xc9 / 255.0, 0xd0 / 255.0);
         cairo_move_to(cr, rx + 8.0, btn_y + (btn_h - (double)th) / 2.0);
         pango_cairo_show_layout(cr, layout);
         rx -= 6.0;
@@ -208,24 +212,24 @@ static void render(void) {
         double item_w = (double)kw + 10.0 + 5.0 + (double)dw + 14.0;
         if (x + item_w > max_hint_x) break;
 
-        // Keycap pill
+        // Subtle keycap pill (white/6% over rail)
         double pill_w = (double)kw + 10.0;
         double pill_h = (double)logical_h - 10.0;
         double pill_y = 5.0;
-        rounded_rect(cr, x, pill_y, pill_w, pill_h, 3.5);
-        cairo_set_source_rgb(cr, 0x24 / 255.0, 0x24 / 255.0, 0x36 / 255.0);
+        rounded_rect(cr, x, pill_y, pill_w, pill_h, 5.0);
+        cairo_set_source_rgb(cr, 0x1c / 255.0, 0x1f / 255.0, 0x26 / 255.0);
         cairo_fill(cr);
 
         pango_layout_set_font_description(layout, fd_bold);
         pango_layout_set_text(layout, hints[i].key, -1);
-        cairo_set_source_rgb(cr, 0x89 / 255.0, 0xb4 / 255.0, 0xfa / 255.0);
+        cairo_set_source_rgb(cr, 0xee / 255.0, 0xf0 / 255.0, 0xf5 / 255.0);
         cairo_move_to(cr, x + 5.0, pill_y + (pill_h - (double)kh) / 2.0);
         pango_cairo_show_layout(cr, layout);
 
-        // Description label
+        // Description label (ink-muted #8e929c)
         pango_layout_set_font_description(layout, fd_reg);
         pango_layout_set_text(layout, hints[i].desc, -1);
-        cairo_set_source_rgb(cr, 0xcd / 255.0, 0xd6 / 255.0, 0xf4 / 255.0);
+        cairo_set_source_rgb(cr, 0x8e / 255.0, 0x92 / 255.0, 0x9c / 255.0);
         cairo_move_to(cr, x + pill_w + 5.0, ((double)logical_h - (double)dh) / 2.0);
         pango_cairo_show_layout(cr, layout);
 

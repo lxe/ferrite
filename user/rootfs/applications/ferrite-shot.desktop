@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Screenshot
+GenericName=Screen Capture
+Comment=Select a region or screen to copy to clipboard and save to ~/Pictures/Screenshots
+Exec=ferrite-shot
+Icon=applets-screenshooter
+Terminal=false
+Categories=Utility;Graphics;
+Keywords=screenshot;capture;grim;slurp;
+StartupNotify=false

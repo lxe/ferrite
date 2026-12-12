@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "ferrite-settings"
+version = "0.1.0"
+edition = "2024"
+description = "Unified GTK3 Settings for Ferrite OS (Sound, YapYap Dictation, Keyboard, Mouse, Display, Sensors)"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

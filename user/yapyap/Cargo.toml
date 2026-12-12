@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "ferrite-yapyap"
+version = "0.1.0"
+edition = "2024"
+description = "Native Rust push-to-talk YapYap dictation client & Wayland virtual keyboard typer for Ferrite OS"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

@@ -2,37 +2,39 @@
 <labwc_config>
   <core>
     <decoration>server</decoration>
-    <gap>4</gap>
+    <gap>6</gap>
   </core>
   <theme>
-    <name>ferrite</name>
-    <cornerRadius>6</cornerRadius>
+    <name>Ferrite-Dark</name>
+    <cornerRadius>10</cornerRadius>
+    <dropShadows>yes</dropShadows>
+    <dropShadowsOnTiled>no</dropShadowsOnTiled>
     <font place="ActiveWindow">
-      <name>IosevkaTerm Nerd Font Mono</name>
+      <name>Inter</name>
       <size>10</size>
       <weight>semibold</weight>
     </font>
     <font place="InactiveWindow">
-      <name>IosevkaTerm Nerd Font Mono</name>
+      <name>Inter</name>
       <size>10</size>
     </font>
     <font place="MenuHeader">
-      <name>IosevkaTerm Nerd Font Mono</name>
+      <name>Inter</name>
       <size>10</size>
       <weight>semibold</weight>
     </font>
     <font place="MenuItem">
-      <name>IosevkaTerm Nerd Font Mono</name>
+      <name>Inter</name>
       <size>10</size>
     </font>
     <font place="OnScreenDisplay">
-      <name>IosevkaTerm Nerd Font Mono</name>
+      <name>Inter</name>
       <size>10</size>
     </font>
   </theme>
   <keyboard>
     <default/>
-    <!-- Terminal: Super+Enter, Alt+Enter, Ctrl+Alt+T (works in both Mac and Win keyboard modes) -->
+    <!-- Terminal: Super+Enter, Alt+Enter, Ctrl+Alt+T -->
     <keybind key="W-Return">
       <action name="Execute" command="foot"/>
     </keybind>
@@ -62,6 +64,27 @@
     </keybind>
     <keybind key="C-A-a">
       <action name="Execute" command="foot sh -lc 'cd &quot;$HOME/ferrite&quot; 2&gt;/dev/null; agy -c; exec zsh'"/>
+    </keybind>
+    <!-- File Manager (Thunar) -->
+    <keybind key="W-e">
+      <action name="Execute" command="thunar"/>
+    </keybind>
+    <!-- Ferrite Settings (unified Sound, Dictation, Keyboard/Mouse, Display, System) -->
+    <keybind key="W-comma">
+      <action name="Execute" command="ferrite-settings"/>
+    </keybind>
+    <keybind key="W-v">
+      <action name="Execute" command="ferrite-settings --page sound"/>
+    </keybind>
+    <keybind key="W-i">
+      <action name="Execute" command="ferrite-settings --page input"/>
+    </keybind>
+    <!-- Screenshot (region/window select -> clipboard + ~/Pictures/Screenshots/) -->
+    <keybind key="W-S-s">
+      <action name="Execute" command="ferrite-shot"/>
+    </keybind>
+    <keybind key="Print">
+      <action name="Execute" command="ferrite-shot"/>
     </keybind>
     <!-- Toggle on-screen shortcut bar -->
     <keybind key="W-slash">
@@ -140,4 +163,16 @@
       <pointerSpeed>0.0</pointerSpeed>
     </device>
   </libinput>
+  <windowRules>
+    <!-- Borderless CSD apps: compositor drop shadows + crisp resize border without duplicate titlebar -->
+    <windowRule identifier="antigravity" type="normal">
+      <action name="SetDecorations" decorations="border" forceSSD="yes"/>
+    </windowRule>
+    <windowRule identifier="helium" type="normal">
+      <action name="SetDecorations" decorations="border" forceSSD="yes"/>
+    </windowRule>
+    <windowRule identifier="ferrite-settings" type="normal">
+      <action name="SetDecorations" decorations="border" forceSSD="yes"/>
+    </windowRule>
+  </windowRules>
 </labwc_config>

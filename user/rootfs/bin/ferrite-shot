@@ -1,0 +1,38 @@
+#!/bin/sh
+# ferrite-shot: Interactive Wayland screenshot tool for Ferrite OS.
+# Drag to select any region/window (or click an output), saves PNG to
+# ~/Pictures/Screenshots/ AND copies the PNG to the Wayland clipboard.
+set -eu
+
+OUT_DIR="${FERRITE_SHOT_DIR:-$HOME/Pictures/Screenshots}"
+mkdir -p "$OUT_DIR"
+STAMP="$(date '+%Y-%m-%d_%H-%M-%S')"
+FILE="$OUT_DIR/ferrite-${STAMP}.png"
+
+if ! command -v grim >/dev/null 2>&1; then
+  echo "ferrite-shot: grim not found" >&2
+  exit 1
+fi
+
+if command -v slurp >/dev/null 2>&1; then
+  # If a compositor window-geometry helper exists, feed clickable window rects to slurp
+  GEOM=""
+  if command -v swaymsg >/dev/null 2>&1 && [ -n "${SWAYSOCK:-}" ]; then
+    GEOM=$(swaymsg -t get_tree 2>/dev/null | jq -r '.. | select(.pid? and .visible?) | .rect | "\(.x),\(.y) \(.width)x\(.height)"' | slurp -d -b '#0e101588' -c '#eef0f5cc' -s '#818cf822' -w 2) || exit 0
+  else
+    # labwc / wlroots: drag any region/window, or click to pick an output
+    GEOM=$(slurp -d -o -b '#0e101588' -c '#eef0f5cc' -s '#818cf822' -w 2) || exit 0
+  fi
+  [ -n "$GEOM" ] || exit 0
+  grim -g "$GEOM" "$FILE"
+else
+  # Fallback if slurp is not installed yet: capture full screen
+  grim "$FILE"
+fi
+
+if command -v wl-copy >/dev/null 2>&1; then
+  wl-copy --type image/png < "$FILE"
+fi
+
+printf '%s\n' "$FILE" > /tmp/ferrite-shot.last
+echo "ferrite-shot: saved $FILE"

@@ -128,15 +128,14 @@ if [ -r /proc/asound/cards ] && [ -r /proc/asound/pcm ] && [ -w /etc ]; then
     END {
       if (pb == "") { pb = cap; split(cap, hw, ","); pb_card = hw[1] }
       if (cap == "") cap = pb
-      if (mix_pcm == "") mix_pcm = pb
-      if (pb != "") print pb, cap, pb_card, mix_pcm
+      if (mix_pcm == "") { mix_pcm = pb; mix_card = pb_card } else { split(mix_pcm, mh, ","); mix_card = mh[1] }
+      if (pb != "") print pb, cap, mix_card, mix_pcm
     }
   ' /proc/asound/cards /proc/asound/pcm)
   if [ -n "$PCM" ]; then
-    read -r PB_PCM CAP_PCM PB_CARD MIX_PCM <<EOF
+    read -r PB_PCM CAP_PCM CTL_CARD MIX_PCM <<EOF
 $PCM
 EOF
-    [ -w /proc/asound/mix_target ] && printf '%s\n' "$PB_PCM" > /proc/asound/mix_target 2>/dev/null || true
     cat > /etc/asound.conf <<ASOUND_EOF
 pcm.!default {
     type asym
@@ -151,7 +150,7 @@ pcm.!default {
 }
 ctl.!default {
     type hw
-    card ${PB_CARD}
+    card ${CTL_CARD}
 }
 ASOUND_EOF
   fi

@@ -1,26 +1,39 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <openbox_menu>
   <menu id="root-menu" label="Ferrite OS">
-    <item label="Terminal (foot)">
+    <item label="Terminal">
       <action name="Execute" command="foot"/>
     </item>
-    <item label="Antigravity (resume)">
-      <action name="Execute" command="foot sh -lc 'cd ~/ferrite 2>/dev/null; agy -c; exec zsh'"/>
+    <item label="Files">
+      <action name="Execute" command="thunar"/>
     </item>
-    <item label="Browser (Helium)">
-      <action name="Execute" command="helium-ferrite"/>
+    <item label="Settings">
+      <action name="Execute" command="ferrite-settings"/>
     </item>
     <item label="Launcher (fuzzel)">
       <action name="Execute" command="fuzzel"/>
     </item>
+    <separator/>
+    <item label="Antigravity (GUI)">
+      <action name="Execute" command="antigravity"/>
+    </item>
+    <item label="Antigravity (CLI resume)">
+      <action name="Execute" command="foot sh -lc 'cd &quot;$HOME/ferrite&quot; 2&gt;/dev/null; agy -c; exec zsh'"/>
+    </item>
+    <item label="Browser (Helium)">
+      <action name="Execute" command="helium-ferrite"/>
+    </item>
+    <item label="Screenshot">
+      <action name="Execute" command="ferrite-shot"/>
+    </item>
+    <separator/>
     <item label="Toggle Shortcut Bar">
       <action name="Execute" command="/etc/xdg/labwc/ferrite-bar toggle"/>
     </item>
-    <separator/>
-    <item label="Reconfigure">
+    <item label="Reconfigure labwc">
       <action name="Reconfigure"/>
     </item>
-    <item label="Exit labwc">
+    <item label="Exit to Shell">
       <action name="Exit"/>
     </item>
   </menu>

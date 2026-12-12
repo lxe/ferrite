@@ -1,33 +1,52 @@
-# Catppuccin Mocha theme for labwc on Ferrite OS
-border.width: 2
-padding.height: 5
-window.titlebar.padding.width: 8
-window.titlebar.padding.height: 4
+# Ferrite-Dark — OKLCH hue-268 Obsidian theme for labwc
+border.width: 1
+padding.height: 6
+window.titlebar.padding.width: 10
+window.titlebar.padding.height: 5
 
-window.active.border.color: #89b4fa
-window.inactive.border.color: #45475a
+# Hairline borders (line-subtle on canvas / line-hairline on rail)
+window.active.border.color: #2b2d32
+window.inactive.border.color: #1d1f25
 
-window.active.title.bg.color: #1e1e2e
-window.inactive.title.bg.color: #181825
+# Deep soft compositor shadows
+window.active.shadow.size: 48
+window.inactive.shadow.size: 28
+window.active.shadow.color: #000000b4
+window.inactive.shadow.color: #00000072
 
-window.active.label.text.color: #cdd6f4
-window.inactive.label.text.color: #6c7086
+# Titlebar surfaces (surface-rail active, surface-code inactive)
+window.active.title.bg.color: #101218
+window.inactive.title.bg.color: #0e1015
 
-window.active.button.unpressed.image.color: #cdd6f4
-window.active.button.close.unpressed.image.color: #f38ba8
-window.active.button.max.unpressed.image.color: #a6e3a1
-window.active.button.iconify.unpressed.image.color: #f9e2af
-window.inactive.button.unpressed.image.color: #585b70
+# Porcelain / faint ink
+window.active.label.text.color: #eef0f5
+window.inactive.label.text.color: #646770
 
+# Restrained monochrome window buttons (rose only on close hover)
+window.active.button.unpressed.image.color: #8e929c
+window.active.button.hover.image.color: #eef0f5
+window.active.button.close.hover.image.color: #fb7185
+window.inactive.button.unpressed.image.color: #464954
+
+# Elevated popover menus (surface-popover #1c1f26)
 menu.border.width: 1
-menu.border.color: #45475a
-menu.items.bg.color: #1e1e2e
-menu.items.text.color: #cdd6f4
-menu.items.active.bg.color: #89b4fa
-menu.items.active.text.color: #11111b
-menu.separator.color: #313244
+menu.border.color: #32343b
+menu.items.bg.color: #1c1f26
+menu.items.text.color: #c6c9d0
+menu.items.active.bg.color: #2a2c33
+menu.items.active.text.color: #eef0f5
+menu.items.padding.x: 10
+menu.items.padding.y: 6
+menu.separator.color: #282b32
+menu.separator.width: 1
 
-osd.bg.color: #1e1e2e
-osd.border.color: #89b4fa
-osd.border.width: 2
-osd.label.text.color: #cdd6f4
+# On-Screen Display (Alt-Tab switcher)
+osd.bg.color: #1c1f26
+osd.border.color: #32343b
+osd.border.width: 1
+osd.label.text.color: #eef0f5
+osd.window-switcher.width: 560
+osd.window-switcher.padding: 8
+osd.window-switcher.item.padding.x: 10
+osd.window-switcher.item.padding.y: 6
+osd.window-switcher.item.active.border.width: 1

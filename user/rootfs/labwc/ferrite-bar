@@ -23,6 +23,11 @@ else
   stop_bar >/dev/null 2>&1 || true
 fi
 
+if [ -x "$HOME/.local/bin/ferrite-bar-bin" ]; then
+  "$HOME/.local/bin/ferrite-bar-bin" >/dev/null 2>&1 &
+  echo "$!" > "$PIDFILE"
+  exit 0
+fi
 if [ -x /usr/local/bin/ferrite-bar-bin ]; then
   /usr/local/bin/ferrite-bar-bin >/dev/null 2>&1 &
   echo "$!" > "$PIDFILE"

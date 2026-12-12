@@ -50,11 +50,18 @@ sudo install -D -m 644 user/rootfs/zshrc "$D/root/.zshrc"
 # system-wide, so every user gets the current version (per-user copies would go stale)
 sudo install -D -m 644 user/rootfs/sway.config "$D/etc/sway/config"
 sudo install -D -m 644 user/rootfs/foot.ini "$D/etc/xdg/foot/foot.ini"
+sudo install -D -m 644 user/rootfs/fuzzel.ini "$D/etc/xdg/fuzzel/fuzzel.ini"
 sudo install -D -m 644 user/rootfs/labwc/rc.xml "$D/etc/xdg/labwc/rc.xml"
 sudo install -D -m 644 user/rootfs/labwc/menu.xml "$D/etc/xdg/labwc/menu.xml"
 sudo install -D -m 755 user/rootfs/labwc/autostart "$D/etc/xdg/labwc/autostart"
 sudo install -D -m 755 user/rootfs/labwc/ferrite-bar "$D/etc/xdg/labwc/ferrite-bar"
-sudo install -D -m 644 user/rootfs/labwc/themerc "$D/usr/share/themes/ferrite/openbox-3/themerc"
+sudo install -D -m 644 user/rootfs/theme/index.theme "$D/usr/share/themes/Ferrite-Dark/index.theme"
+sudo install -D -m 644 user/rootfs/theme/gtk-3.0/gtk.css "$D/usr/share/themes/Ferrite-Dark/gtk-3.0/gtk.css"
+sudo install -D -m 644 user/rootfs/labwc/themerc "$D/usr/share/themes/Ferrite-Dark/openbox-3/themerc"
+sudo install -D -m 644 user/rootfs/icons/Ferrite-Icons/index.theme "$D/usr/share/icons/Ferrite-Icons/index.theme"
+sudo install -d -m 755 "$D/usr/share/icons/Ferrite-Icons/symbolic/actions"
+sudo install -m 644 user/rootfs/icons/Ferrite-Icons/symbolic/actions/*.svg "$D/usr/share/icons/Ferrite-Icons/symbolic/actions/"
+sudo install -D -m 644 user/rootfs/theme/gtk-3.0/settings.ini "$D/etc/gtk-3.0/settings.ini"
 if command -v wayland-scanner >/dev/null 2>&1 && pkg-config --exists wayland-client pangocairo cairo 2>/dev/null; then
   BAR_TMP=$(mktemp -d)
   wayland-scanner client-header /usr/share/wayland-protocols/stable/viewporter/viewporter.xml "$BAR_TMP/viewporter-client-protocol.h"
@@ -78,6 +85,18 @@ if [ -r user/rootfs/labwc/ferrite-exact-scale.c ] && command -v gcc >/dev/null 2
   sudo install -D -m 755 "$SCALE_SO" "$D/usr/local/lib/libferrite-exact-scale.so"
   rm -f "$SCALE_SO"
 fi
+if [ -r user/yapyap/Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
+  (cd user/yapyap && cargo build --release)
+  sudo install -D -m 755 user/yapyap/target/x86_64-unknown-linux-gnu/release/ferrite-yapyap "$D/usr/local/bin/ferrite-yapyap"
+  sudo ln -sf ferrite-yapyap "$D/usr/local/bin/yapyap"
+fi
+if [ -r user/settings/Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
+  (cd user/settings && cargo build --release)
+  sudo install -D -m 755 user/settings/target/x86_64-unknown-linux-gnu/release/ferrite-settings "$D/usr/local/bin/ferrite-settings"
+fi
+sudo install -D -m 755 user/rootfs/bin/ferrite-shot "$D/usr/local/bin/ferrite-shot"
+sudo install -D -m 644 user/rootfs/applications/ferrite-settings.desktop "$D/usr/share/applications/ferrite-settings.desktop"
+sudo install -D -m 644 user/rootfs/applications/ferrite-shot.desktop "$D/usr/share/applications/ferrite-shot.desktop"
 sudo install -D -m 644 user/rootfs/fonts-local.conf "$D/etc/fonts/local.conf"
 sudo rm -f "$D/root/.config/sway/config" "$D/root/.config/foot/foot.ini" # where older versions put them
 echo ferrite | sudo tee "$D/etc/hostname" >/dev/null
