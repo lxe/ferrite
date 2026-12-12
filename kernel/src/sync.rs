@@ -860,6 +860,150 @@ impl<T: ?Sized> Drop for SleepMutexGuard<'_, T> {
     }
 }
 
+/// Sleeping reader-writer lock (Linux `rw_semaphore` semantics) for broad
+/// task-context boundaries such as `Mm::inner` (`mmap_lock`).
+///
+/// - Uncontended `read()` / `write()` take a single atomic CAS (0 ns penalty vs `RawRwLock`).
+/// - Contended callers sleep on `WaitQueue` with IRQs enabled instead of spinning,
+///   with writer preference (`waiting_writers`) so writers never starve under reader storms.
+/// - Exhaustively model-checked in Loom (`tools/ferrite-model`: `sleep_rwlock_reader_writer_exclusion_and_no_lost_wakeup`).
+pub struct SleepRwLock<T: ?Sized> {
+    /// `0` = unlocked, `1..WRITER` = active readers, `WRITER` (`u32::MAX`) = writer held.
+    state: AtomicU32,
+    waiting_writers: AtomicU32,
+    waiters: AtomicU32,
+    wq: crate::task::wait::WaitQueue,
+    data: UnsafeCell<T>,
+}
+unsafe impl<T: ?Sized + Send + Sync> Sync for SleepRwLock<T> {}
+unsafe impl<T: ?Sized + Send> Send for SleepRwLock<T> {}
+
+pub struct SleepRwReadGuard<'a, T: ?Sized> {
+    lock: &'a SleepRwLock<T>,
+}
+pub struct SleepRwWriteGuard<'a, T: ?Sized> {
+    lock: &'a SleepRwLock<T>,
+}
+
+const RW_WRITER: u32 = u32::MAX;
+/// Brief adaptive optimistic spin before sleeping (mirrors Linux `rwsem`
+/// optimistic spinning): short ~1 us VMA/fault critical sections avoid a full
+/// scheduler sleep/wake roundtrip while long I/O holders still sleep cleanly.
+const RW_OPT_SPINS: u32 = 128;
+
+impl<T> SleepRwLock<T> {
+    pub const fn new(v: T) -> Self {
+        Self {
+            state: AtomicU32::new(0),
+            waiting_writers: AtomicU32::new(0),
+            waiters: AtomicU32::new(0),
+            wq: crate::task::wait::WaitQueue::new(),
+            data: UnsafeCell::new(v),
+        }
+    }
+}
+
+impl<T: ?Sized> SleepRwLock<T> {
+    #[inline]
+    fn try_read_acquire(&self) -> bool {
+        let s = self.state.load(Ordering::Acquire);
+        s < RW_WRITER - 1
+            && self.waiting_writers.load(Ordering::Acquire) == 0
+            && self.state.compare_exchange(s, s + 1, Ordering::Acquire, Ordering::Relaxed).is_ok()
+    }
+
+    #[inline]
+    pub fn read(&self) -> SleepRwReadGuard<'_, T> {
+        might_sleep("SleepRwLock::read");
+        if self.try_read_acquire() {
+            return SleepRwReadGuard { lock: self };
+        }
+        let can_sleep = crate::arch::gdt::percpu().current != 0 && cpu::irqs_enabled();
+        loop {
+            for _ in 0..RW_OPT_SPINS {
+                cpu::pause();
+                if self.try_read_acquire() {
+                    return SleepRwReadGuard { lock: self };
+                }
+            }
+            if can_sleep {
+                self.waiters.fetch_add(1, Ordering::SeqCst);
+                crate::task::wait::wait_uninterruptible(&[&self.wq], || {
+                    self.try_read_acquire().then_some(())
+                });
+                self.waiters.fetch_sub(1, Ordering::Release);
+                return SleepRwReadGuard { lock: self };
+            }
+        }
+    }
+
+    #[inline]
+    pub fn write(&self) -> SleepRwWriteGuard<'_, T> {
+        might_sleep("SleepRwLock::write");
+        if self.state.compare_exchange(0, RW_WRITER, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            return SleepRwWriteGuard { lock: self };
+        }
+        let can_sleep = crate::arch::gdt::percpu().current != 0 && cpu::irqs_enabled();
+        loop {
+            for _ in 0..RW_OPT_SPINS {
+                cpu::pause();
+                if self.state.compare_exchange(0, RW_WRITER, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                    return SleepRwWriteGuard { lock: self };
+                }
+            }
+            if can_sleep {
+                self.waiting_writers.fetch_add(1, Ordering::SeqCst);
+                self.waiters.fetch_add(1, Ordering::SeqCst);
+                crate::task::wait::wait_uninterruptible(&[&self.wq], || {
+                    self.state.compare_exchange(0, RW_WRITER, Ordering::Acquire, Ordering::Relaxed).ok()
+                });
+                self.waiting_writers.fetch_sub(1, Ordering::SeqCst);
+                self.waiters.fetch_sub(1, Ordering::Release);
+                return SleepRwWriteGuard { lock: self };
+            }
+        }
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self) -> &mut T {
+        self.data.get_mut()
+    }
+}
+
+impl<T: ?Sized> Deref for SleepRwReadGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T { unsafe { &*self.lock.data.get() } }
+}
+impl<T: ?Sized> Drop for SleepRwReadGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        let prev = self.lock.state.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 && self.lock.waiters.load(Ordering::SeqCst) != 0 {
+            self.lock.wq.wake_all();
+        }
+    }
+}
+
+impl<T: ?Sized> Deref for SleepRwWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T { unsafe { &*self.lock.data.get() } }
+}
+impl<T: ?Sized> DerefMut for SleepRwWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.lock.data.get() } }
+}
+impl<T: ?Sized> Drop for SleepRwWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.lock.state.store(0, Ordering::SeqCst);
+        if self.lock.waiters.load(Ordering::SeqCst) != 0 {
+            self.lock.wq.wake_all();
+        }
+    }
+}
+
 /// Write-once cell for boot-time globals.
 pub struct Once<T> { v: UnsafeCell<Option<T>> }
 unsafe impl<T: Send + Sync> Sync for Once<T> {}

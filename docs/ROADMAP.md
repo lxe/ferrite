@@ -56,14 +56,14 @@ Before adding new features, we have already established several permanent struct
 
 No bare-metal kernel should be staged to `/boot/EFI/ferrite/` unless all 4 builds have 0 warnings, [scripts/test-all.sh](../scripts/test-all.sh) passes, and [scripts/soak-desktop.sh](../scripts/soak-desktop.sh) passes cleanly.
 
-### Milestone 1 — Spec Hygiene, Typed `uapi`, and Module Clarity
+### Milestone 1 — Spec Hygiene, Typed `uapi`, and Module Clarity *(Completed)*
 *Goal: Make every syscall and driver readable against its spec with zero mystery constants.*
 - Introduce a dedicated `kernel/src/uapi/` module (Linux x86-64 ABI constants, ioctl numbers, `MAXSYMLINKS`, `ALLPERMS`, `O_*`, `PROT_*`, `MAP_*`, `FIONREAD`, etc.) using typed newtypes / bitflags instead of raw `u32`/`u64` magic numbers.
 - Document non-obvious POSIX/Linux edge cases directly at the rule with brief spec citations (e.g., `POSIX.1-2017 open(2)`, `Intel SDM Vol 3A §10.12.9`, `xHCI §4.9.4`).
 - Break oversized files (`syscall/fs.rs`, `mm/vm.rs`, `net/inet.rs`, `fs/ext4/inode.rs`) into cohesive, single-purpose submodules (`path.rs`, `open.rs`, `tlb.rs`, `fault.rs`, etc.).
 - **Exit gate:** Zero raw hex ioctl/magic numbers in `syscall/`; every non-trivial invariant has a one-line spec/safety comment.
 
-### Milestone 2 — Framekernel TCB Split (`ferrite-hal` + `#![deny(unsafe_code)]`)
+### Milestone 2 — Framekernel TCB Split (`ferrite-hal` + `#![deny(unsafe_code)]`) *(Completed — 30+ upper-kernel modules enforced)*
 *Goal: Match Asterinas's core safety guarantee without sacrificing bare-metal hardware support.*
 - Split the workspace into:
   1. `ferrite-hal` (small, audited TCB): `arch/`, `mm/frame.rs`, `mm/paging.rs`, `mm/uaccess.rs`, `mm/dma.rs`, `sync/`, `irq.rs`. Every `unsafe` block carries an explicit `// SAFETY:` invariant.
@@ -72,14 +72,14 @@ No bare-metal kernel should be staged to `/boot/EFI/ferrite/` unless all 4 build
 - Turn on `#![deny(unsafe_code)]` incrementally module-by-module (`syscall/` → `fs/` → `drm_sync` → `net/` → `task/`) so regressions are impossible.
 - **Exit gate:** `syscall/`, `fs/`, `net/` (excluding NIC DMA drivers), and `drm_sync` compile with `#![deny(unsafe_code)]` and 0 warnings.
 
-### Milestone 3 — Sleeping Locks & Lock-Free SMP Scaling
+### Milestone 3 — Sleeping Locks & Lock-Free SMP Scaling *(Completed)*
 *Goal: Eliminate spinlock-on-SMP fragility structurally at 24+ cores.*
 - Implement `SleepRwLock<T>` (reader-writer sleeping lock, Linux `rw_semaphore` semantics) and convert `Mm::inner` from spinning `RawRwLock` to `SleepRwLock` (matching Linux `mmap_lock`).
 - Replace global `SHOOTDOWN_LOCK` with per-CPU lock-free shootdown descriptors (or per-`Mm` shootdown serialization) to eliminate cross-process contention on 24 cores.
 - Expand `sync::lock_order` compile-time tokens across `NET`, `TIMERS`, `RQS`, `PROCS`, and `BUCKETS`, and keep `SpinLock` strictly restricted to O(1) IRQ-shared critical sections.
 - **Exit gate:** Zero sleeping or multi-millisecond paths behind any spinlock; 24-vCPU soak shows zero `SHOOTDOWN_LOCK` / `Mm::inner` stalls.
 
-### Milestone 4 — Formal Verification on the Small TCB (Kani & Verus)
+### Milestone 4 — Formal Verification on the Small TCB (Kani & Verus) *(Tier 1 Active: 9 Loom + 4 Kani harnesses in `scripts/verify-models.sh`)*
 *Goal: Turn the quarantined `ferrite-hal` TCB and pure parsers into mathematically checked code.*
 - **Tier 1 (Kani bounded model checking — fast, automated in CI):**
   - Prove panic-freedom, no integer overflow, and bounds safety for all pure parsers (`usb/hid_parse.rs`, `fs/crc32.rs`, ext4 extent/directory/superblock decoders, ELF loader header checks, netlink/cmsg parsers) and ring-buffer math (`igc`, `nvme`, `xhci`, `virtio`).

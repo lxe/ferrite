@@ -10,7 +10,7 @@ use crate::arch::{cpu, gdt, smp};
 use crate::arch::trap::TrapFrame;
 use crate::errno::*;
 use crate::fs::Inode;
-use crate::sync::RawRwLock;
+use crate::sync::SleepRwLock;
 use super::paging::{self, table, A, ADDR_MASK, D, NX, P, PCD, PS, PWT, U, W};
 use super::{frame, page_ptr, PAGE_SIZE, USER_END};
 
@@ -68,7 +68,7 @@ pub struct Mm {
     /// Monotonic TLB invalidation generation (unique base per `Mm`, incremented on
     /// every flush so stale PCIDs on remote CPUs flush automatically on CR3 load).
     pub tlb_gen: AtomicU64,
-    pub inner: RawRwLock<MmInner>,
+    pub inner: SleepRwLock<MmInner>,
 }
 
 static NEXT_MM_GEN: AtomicU64 = AtomicU64::new(1);
@@ -98,7 +98,7 @@ impl Mm {
             pcid: paging::alloc_pcid(),
             active_cpus: AtomicU64::new(0),
             tlb_gen: AtomicU64::new(base_gen),
-            inner: RawRwLock::new(MmInner {
+            inner: SleepRwLock::new(MmInner {
                 vmas: BTreeMap::new(), brk_start: 0, brk: 0, mmap_base: 0x7f00_0000_0000,
                 free_hint: 0x7f00_0000_0000,
                 exe: None, exe_path: Vec::new(), arg: (0, 0), env: (0, 0),

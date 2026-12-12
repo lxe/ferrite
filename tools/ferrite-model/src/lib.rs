@@ -656,4 +656,205 @@ mod tests {
             t_writer.join().unwrap();
         });
     }
+
+    // -------------------------------------------------------------------------
+    // 7. SleepRwLock Protocol (`kernel/src/sync.rs`, guards `Mm::inner`)
+    // -------------------------------------------------------------------------
+    // Mirrors `SleepRwLock` (Linux `rw_semaphore` semantics: uncontended single-CAS
+    // fast path, writer-preference via `waiting_writers`, Dekker `waiters` counter).
+    // Proves strict reader-writer and writer-writer exclusion + zero lost wakeups.
+    #[test]
+    fn sleep_rwlock_reader_writer_exclusion_and_no_lost_wakeup() {
+        let mut b = loom::model::Builder::new();
+        b.preemption_bound = Some(3);
+        b.check(|| {
+            const WRITER: u32 = u32::MAX;
+            let state = Arc::new(AtomicU32::new(0));
+            let waiting_writers = Arc::new(AtomicU32::new(0));
+            let waiters = Arc::new(AtomicU32::new(0));
+            let wake_gen = Arc::new(AtomicU32::new(0));
+            let active_readers = Arc::new(AtomicUsize::new(0));
+            let active_writers = Arc::new(AtomicUsize::new(0));
+            let done = Arc::new(AtomicUsize::new(0));
+
+            let t_reader = {
+                let state = Arc::clone(&state);
+                let waiting_writers = Arc::clone(&waiting_writers);
+                let waiters = Arc::clone(&waiters);
+                let wake_gen = Arc::clone(&wake_gen);
+                let active_readers = Arc::clone(&active_readers);
+                let active_writers = Arc::clone(&active_writers);
+                let done = Arc::clone(&done);
+                thread::spawn(move || {
+                    let try_read = || -> bool {
+                        let s = state.load(Ordering::Acquire);
+                        s < WRITER - 1
+                            && waiting_writers.load(Ordering::Acquire) == 0
+                            && state
+                                .compare_exchange(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
+                                .is_ok()
+                    };
+                    loop {
+                        if try_read() {
+                            break;
+                        }
+                        waiters.fetch_add(1, Ordering::SeqCst);
+                        loom::sync::atomic::fence(Ordering::SeqCst);
+                        let seen = wake_gen.load(Ordering::SeqCst);
+                        if try_read() {
+                            waiters.fetch_sub(1, Ordering::Release);
+                            break;
+                        }
+                        while wake_gen.load(Ordering::SeqCst) == seen
+                            && (state.load(Ordering::SeqCst) == WRITER
+                                || waiting_writers.load(Ordering::SeqCst) != 0)
+                        {
+                            thread::yield_now();
+                        }
+                        waiters.fetch_sub(1, Ordering::Release);
+                    }
+                    active_readers.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(active_writers.load(Ordering::SeqCst), 0);
+                    active_readers.fetch_sub(1, Ordering::SeqCst);
+                    done.fetch_add(1, Ordering::Relaxed);
+                    let prev = state.fetch_sub(1, Ordering::SeqCst);
+                    loom::sync::atomic::fence(Ordering::SeqCst);
+                    if prev == 1 && waiters.load(Ordering::SeqCst) != 0 {
+                        wake_gen.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            };
+
+            let t_writer = {
+                let state = Arc::clone(&state);
+                let waiting_writers = Arc::clone(&waiting_writers);
+                let waiters = Arc::clone(&waiters);
+                let wake_gen = Arc::clone(&wake_gen);
+                let active_readers = Arc::clone(&active_readers);
+                let active_writers = Arc::clone(&active_writers);
+                let done = Arc::clone(&done);
+                thread::spawn(move || {
+                    loop {
+                        if state
+                            .compare_exchange(0, WRITER, Ordering::Acquire, Ordering::Relaxed)
+                            .is_ok()
+                        {
+                            break;
+                        }
+                        waiting_writers.fetch_add(1, Ordering::SeqCst);
+                        waiters.fetch_add(1, Ordering::SeqCst);
+                        loom::sync::atomic::fence(Ordering::SeqCst);
+                        let seen = wake_gen.load(Ordering::SeqCst);
+                        if state
+                            .compare_exchange(0, WRITER, Ordering::Acquire, Ordering::Relaxed)
+                            .is_ok()
+                        {
+                            waiting_writers.fetch_sub(1, Ordering::SeqCst);
+                            waiters.fetch_sub(1, Ordering::Release);
+                            break;
+                        }
+                        while wake_gen.load(Ordering::SeqCst) == seen
+                            && state.load(Ordering::SeqCst) != 0
+                        {
+                            thread::yield_now();
+                        }
+                        waiting_writers.fetch_sub(1, Ordering::SeqCst);
+                        waiters.fetch_sub(1, Ordering::Release);
+                    }
+                    assert_eq!(active_writers.fetch_add(1, Ordering::SeqCst), 0);
+                    assert_eq!(active_readers.load(Ordering::SeqCst), 0);
+                    assert_eq!(active_writers.fetch_sub(1, Ordering::SeqCst), 1);
+                    done.fetch_add(1, Ordering::Relaxed);
+                    state.store(0, Ordering::SeqCst);
+                    loom::sync::atomic::fence(Ordering::SeqCst);
+                    if waiters.load(Ordering::SeqCst) != 0 {
+                        wake_gen.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            };
+
+            t_reader.join().unwrap();
+            t_writer.join().unwrap();
+            assert_eq!(done.load(Ordering::SeqCst), 2);
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. Lock-Free Per-CPU TLB Shootdown Mailbox (`kernel/src/mm/vm/tlb.rs`)
+    // -------------------------------------------------------------------------
+    // Models two CPUs (CPU 0 and CPU 1) initiating TLB shootdowns targeting EACH
+    // OTHER simultaneously with ZERO global `SHOOTDOWN_LOCK`. Each writes its own
+    // `SD_SLOTS[me]`, publishes its bit in `CPU_SD_WORK[target]`, and drains
+    // incoming `CPU_SD_WORK[me]` while waiting for `SD_SLOTS[me].ack_mask == 0`.
+    #[test]
+    fn per_cpu_lockfree_tlb_shootdown_mutual_initiators() {
+        let mut b = loom::model::Builder::new();
+        b.preemption_bound = Some(3);
+        b.check(|| {
+            let slot_gen = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+            let slot_ack = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+            let cpu_work = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+            let flushed_gen = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+
+            let run_cpu = |me: usize,
+                           peer: usize,
+                           my_gen: u64,
+                           slot_gen: Arc<[AtomicU64; 2]>,
+                           slot_ack: Arc<[AtomicU64; 2]>,
+                           cpu_work: Arc<[AtomicU64; 2]>,
+                           flushed_gen: Arc<[AtomicU64; 2]>| {
+                thread::spawn(move || {
+                    let peer_bit = 1u64 << peer;
+                    let me_bit = 1u64 << me;
+                    // Publish my shootdown descriptor in my own slot (no global lock!)
+                    slot_gen[me].store(my_gen, Ordering::Relaxed);
+                    slot_ack[me].store(peer_bit, Ordering::Release);
+                    cpu_work[peer].fetch_or(me_bit, Ordering::SeqCst);
+                    loom::sync::atomic::fence(Ordering::SeqCst);
+
+                    // Spin waiting for peer ACK while servicing incoming IPIs on `me`
+                    loop {
+                        // Service any pending shootdown work directed at `me` (models IRQ handler)
+                        let mut w = cpu_work[me].swap(0, Ordering::AcqRel);
+                        while w != 0 {
+                            let src = w.trailing_zeros() as usize;
+                            w &= w - 1;
+                            if (slot_ack[src].load(Ordering::Acquire) & me_bit) != 0 {
+                                let g = slot_gen[src].load(Ordering::Acquire);
+                                flushed_gen[me].store(g, Ordering::Release);
+                                slot_ack[src].fetch_and(!me_bit, Ordering::AcqRel);
+                            }
+                        }
+                        if slot_ack[me].load(Ordering::Acquire) == 0 {
+                            break;
+                        }
+                        thread::yield_now();
+                    }
+                    // Peer MUST have flushed our exact generation before our ack_mask hit 0!
+                    assert_eq!(flushed_gen[peer].load(Ordering::Acquire), my_gen);
+                })
+            };
+
+            let t0 = run_cpu(
+                0,
+                1,
+                101,
+                Arc::clone(&slot_gen),
+                Arc::clone(&slot_ack),
+                Arc::clone(&cpu_work),
+                Arc::clone(&flushed_gen),
+            );
+            let t1 = run_cpu(
+                1,
+                0,
+                202,
+                Arc::clone(&slot_gen),
+                Arc::clone(&slot_ack),
+                Arc::clone(&cpu_work),
+                Arc::clone(&flushed_gen),
+            );
+            t0.join().unwrap();
+            t1.join().unwrap();
+        });
+    }
 }

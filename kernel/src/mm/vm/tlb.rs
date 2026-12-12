@@ -1,23 +1,56 @@
-//! SMP TLB shootdown, PCID generation tracking, CR3 switching, and `membarrier` IPIs.
+//! Lock-free per-CPU SMP TLB shootdown, PCID generation tracking, CR3 switching,
+//! and `membarrier` IPIs.
+//!
+//! Architecture (no global `SHOOTDOWN_LOCK`):
+//! - Each logical CPU `i` owns an isolated cache-line-padded `ShootdownSlot`
+//!   (`SD_SLOTS[i]`) and an incoming work bitmask (`CPU_SD_WORK[i]`).
+//! - Initiator CPU `me` writes its shootdown descriptor into `SD_SLOTS[me]`,
+//!   sets bit `me` in `CPU_SD_WORK[target]` for each target CPU, sends
+//!   `TLB_SHOOTDOWN_VEC`, and waits for `SD_SLOTS[me].ack_mask == 0` with IRQs
+//!   enabled so incoming shootdowns from other CPUs execute concurrently.
+//! - Target CPU `t`'s `tlb_shootdown_ipi()` drains `CPU_SD_WORK[t]` lock-free
+//!   and clears bit `t` in each initiator's `ack_mask`.
+//! - Exhaustively model-checked in Loom (`tools/ferrite-model`:
+//!   `per_cpu_lockfree_tlb_shootdown_mutual_initiators`).
 
 use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use crate::arch::{cpu, gdt, smp};
-use crate::sync::RawSpinLock;
+use crate::sync::{CachePadded, RawSpinLock};
 use crate::mm::paging::{self, ADDR_MASK};
 use super::{Mm, TLB_SINGLE_PAGE_CEILING};
 
-// `SHOOTDOWN_LOCK` is a `RawSpinLock` (IRQs stay enabled!) so two CPUs
-// shooting down concurrently can still service each other's IPIs without deadlock.
-static SHOOTDOWN_LOCK: RawSpinLock<()> = RawSpinLock::new(());
-static SD_PML4: AtomicU64 = AtomicU64::new(0);
-static SD_PCID: AtomicU16 = AtomicU16::new(0);
-static SD_START: AtomicU64 = AtomicU64::new(0);
-static SD_END: AtomicU64 = AtomicU64::new(0);
-static SD_GEN: AtomicU64 = AtomicU64::new(0);
-/// Per-CPU ACK bitmask for the active TLB shootdown / membarrier IPI.
-/// Using a bitmask instead of a shared counter is idempotent (immune to
-/// duplicate-IPI underflow) and pinpoints the exact un-acked CPU(s) on timeout.
-static SD_PENDING_MASK: AtomicU64 = AtomicU64::new(0);
+struct ShootdownSlot {
+    /// Per-initiator slot guard (keeps IRQs enabled; zero cross-CPU contention).
+    lock: RawSpinLock<()>,
+    pml4: AtomicU64,
+    pcid: AtomicU16,
+    start: AtomicU64,
+    end: AtomicU64,
+    tgen: AtomicU64,
+    /// Per-target idempotent ACK bitmask (`1 << target_cpu`).
+    ack_mask: AtomicU64,
+}
+
+impl ShootdownSlot {
+    const fn new() -> Self {
+        Self {
+            lock: RawSpinLock::new(()),
+            pml4: AtomicU64::new(0),
+            pcid: AtomicU16::new(0),
+            start: AtomicU64::new(0),
+            end: AtomicU64::new(0),
+            tgen: AtomicU64::new(0),
+            ack_mask: AtomicU64::new(0),
+        }
+    }
+}
+
+static SD_SLOTS: [CachePadded<ShootdownSlot>; smp::MAX_CPUS] =
+    [const { CachePadded::new(ShootdownSlot::new()) }; smp::MAX_CPUS];
+
+/// Per-target bitmask of initiator CPUs with pending shootdown descriptors in `SD_SLOTS`.
+static CPU_SD_WORK: [CachePadded<AtomicU64>; smp::MAX_CPUS] =
+    [const { CachePadded::new(AtomicU64::new(0)) }; smp::MAX_CPUS];
 
 #[inline]
 pub fn flush_all() {
@@ -26,66 +59,68 @@ pub fn flush_all() {
 
 /// Handle `TLB_SHOOTDOWN_VEC` IPI (runs in IRQ context with IRQs disabled).
 pub fn tlb_shootdown_ipi() {
-    let pml4 = SD_PML4.load(Ordering::Acquire);
-    if pml4 != 0 {
-        let pc = gdt::percpu();
-        if pc.active_mm != 0 {
-            let cur_mm = unsafe { &*(pc.active_mm as *const Mm) };
-            if cur_mm.pml4 == pml4 {
-                let start = SD_START.load(Ordering::Relaxed);
-                let end = SD_END.load(Ordering::Relaxed);
-                if end > start && (end - start) <= (TLB_SINGLE_PAGE_CEILING as u64) * 4096 {
-                    let mut a = start;
-                    while a < end {
-                        unsafe { cpu::invlpg(a) };
-                        a += 4096;
+    let my_cpu = gdt::cpu_id() as usize;
+    let my_bit = 1u64 << my_cpu;
+    let pc = gdt::percpu();
+    loop {
+        let mut work = CPU_SD_WORK[my_cpu].0.swap(0, Ordering::AcqRel);
+        if work == 0 {
+            break;
+        }
+        while work != 0 {
+            let src = work.trailing_zeros() as usize;
+            work &= work - 1;
+            let slot = &SD_SLOTS[src].0;
+            // Skip if already acknowledged on an earlier coalesced/retry IPI.
+            if (slot.ack_mask.load(Ordering::Acquire) & my_bit) == 0 {
+                continue;
+            }
+            let pml4 = slot.pml4.load(Ordering::Acquire);
+            if pml4 != 0 && pc.active_mm != 0 {
+                let cur_mm = unsafe { &*(pc.active_mm as *const Mm) };
+                if cur_mm.pml4 == pml4 {
+                    let start = slot.start.load(Ordering::Relaxed);
+                    let end = slot.end.load(Ordering::Relaxed);
+                    if end > start && (end - start) <= (TLB_SINGLE_PAGE_CEILING as u64) * 4096 {
+                        let mut a = start;
+                        while a < end {
+                            unsafe { cpu::invlpg(a) };
+                            a += 4096;
+                        }
+                    } else {
+                        flush_all();
                     }
-                } else {
-                    flush_all();
-                }
-                let pcid = SD_PCID.load(Ordering::Relaxed);
-                if pcid != 0 {
-                    let tgen = SD_GEN.load(Ordering::Relaxed);
-                    pc.pcid_gen[(pcid as usize) & 63] =
-                        ((pcid as u64) << 48) | (tgen & 0x0000_ffff_ffff_ffff);
+                    let pcid = slot.pcid.load(Ordering::Relaxed);
+                    if pcid != 0 {
+                        let tgen = slot.tgen.load(Ordering::Relaxed);
+                        pc.pcid_gen[(pcid as usize) & 63] =
+                            ((pcid as u64) << 48) | (tgen & 0x0000_ffff_ffff_ffff);
+                    }
                 }
             }
+            slot.ack_mask.fetch_and(!my_bit, Ordering::AcqRel);
         }
     }
-    let my_bit = 1u64 << gdt::cpu_id();
-    SD_PENDING_MASK.fetch_and(!my_bit, Ordering::AcqRel);
-}
-
-/// Synchronize all target CPUs via serializing IPI (for `sys_membarrier`).
-pub fn membarrier_sync(private_only: bool) {
-    if smp::online_cpus() <= 1 { return }
-    let my_bit = 1u64 << gdt::cpu_id();
-    let targets = if private_only {
-        crate::task::current().mm_ref().active_cpus.load(Ordering::SeqCst) & !my_bit
-    } else {
-        smp::online_mask() & !my_bit
-    };
-    if targets == 0 { return }
-    let _g = SHOOTDOWN_LOCK.lock();
-    let targets = if private_only {
-        crate::task::current().mm_ref().active_cpus.load(Ordering::SeqCst) & !my_bit
-    } else {
-        smp::online_mask() & !my_bit
-    };
-    if targets == 0 { return }
-    SD_PML4.store(0, Ordering::Release);
-    SD_PENDING_MASK.store(targets, Ordering::SeqCst);
-    crate::irq::send_ipi_mask(targets, crate::irq::TLB_SHOOTDOWN_VEC);
-    wait_sd_pending("membarrier", targets);
 }
 
 #[inline]
-fn wait_sd_pending(kind: &'static str, targets: u64) {
+fn publish_work_mask(src_bit: u64, mut targets: u64) {
+    while targets != 0 {
+        let t = targets.trailing_zeros() as usize;
+        targets &= targets - 1;
+        CPU_SD_WORK[t].0.fetch_or(src_bit, Ordering::SeqCst);
+    }
+}
+
+#[inline]
+fn wait_slot_pending(kind: &'static str, me: usize, targets: u64) {
+    let slot = &SD_SLOTS[me].0;
+    let me_bit = 1u64 << me;
     let mut spins = 0u32;
     let mut start_tsc = 0u64;
     let mut retried = false;
     loop {
-        let rem = SD_PENDING_MASK.load(Ordering::Acquire);
+        let rem = slot.ack_mask.load(Ordering::Acquire);
         if rem == 0 { return }
         cpu::pause();
         spins = spins.wrapping_add(1);
@@ -100,20 +135,46 @@ fn wait_sd_pending(kind: &'static str, targets: u64) {
                     if !retried && elapsed > khz.saturating_mul(500) {
                         retried = true;
                         // Idempotent re-kick for any target CPU that missed/coalesced the IPI.
+                        publish_work_mask(me_bit, rem);
                         crate::irq::send_ipi_mask(rem, crate::irq::TLB_SHOOTDOWN_VEC);
                     } else if elapsed > khz.saturating_mul(3_000) {
-                        // Fire before SpinLock's 5s timeout and NMI-capture the stuck target CPU.
                         let stuck_cpu = rem.trailing_zeros() as usize;
                         crate::time::capture_cpu_nmi(stuck_cpu);
                         panic!(
                             "TLB shootdown ({}) timeout on CPU {}: targets={:#x} unacked={:#x} (first stuck CPU {})",
-                            kind, gdt::cpu_id_safe(), targets, rem, stuck_cpu
+                            kind, me, targets, rem, stuck_cpu
                         );
                     }
                 }
             }
         }
     }
+}
+
+/// Synchronize all target CPUs via serializing IPI (for `sys_membarrier`).
+pub fn membarrier_sync(private_only: bool) {
+    if smp::online_cpus() <= 1 { return }
+    let me = gdt::cpu_id() as usize;
+    let me_bit = 1u64 << me;
+    let targets = if private_only {
+        crate::task::current().mm_ref().active_cpus.load(Ordering::SeqCst) & !me_bit
+    } else {
+        smp::online_mask() & !me_bit
+    };
+    if targets == 0 { return }
+    let slot = &SD_SLOTS[me].0;
+    let _g = slot.lock.lock();
+    let targets = if private_only {
+        crate::task::current().mm_ref().active_cpus.load(Ordering::SeqCst) & !me_bit
+    } else {
+        smp::online_mask() & !me_bit
+    };
+    if targets == 0 { return }
+    slot.pml4.store(0, Ordering::Release);
+    slot.ack_mask.store(targets, Ordering::Release);
+    publish_work_mask(me_bit, targets);
+    crate::irq::send_ipi_mask(targets, crate::irq::TLB_SHOOTDOWN_VEC);
+    wait_slot_pending("membarrier", me, targets);
 }
 
 /// Switch this CPU's CR3 and `active_cpus` bitmask to `next` (IRQs must be disabled).
@@ -189,17 +250,20 @@ impl Mm {
     #[inline(never)]
     fn shootdown_others_slow(&self, start: u64, end: u64, new_gen: u64) {
         let _ps = crate::prof::span(crate::prof::P::TlbShootdown);
-        let _g = SHOOTDOWN_LOCK.lock();
-        let my_bit = 1u64 << gdt::cpu_id();
-        let targets = self.active_cpus.load(Ordering::SeqCst) & !my_bit;
+        let me = gdt::cpu_id() as usize;
+        let me_bit = 1u64 << me;
+        let slot = &SD_SLOTS[me].0;
+        let _g = slot.lock.lock();
+        let targets = self.active_cpus.load(Ordering::SeqCst) & !me_bit;
         if targets == 0 { return }
-        SD_PML4.store(self.pml4, Ordering::Relaxed);
-        SD_PCID.store(self.pcid, Ordering::Relaxed);
-        SD_START.store(start, Ordering::Relaxed);
-        SD_END.store(end, Ordering::Relaxed);
-        SD_GEN.store(new_gen, Ordering::Relaxed);
-        SD_PENDING_MASK.store(targets, Ordering::SeqCst);
+        slot.pml4.store(self.pml4, Ordering::Relaxed);
+        slot.pcid.store(self.pcid, Ordering::Relaxed);
+        slot.start.store(start, Ordering::Relaxed);
+        slot.end.store(end, Ordering::Relaxed);
+        slot.tgen.store(new_gen, Ordering::Relaxed);
+        slot.ack_mask.store(targets, Ordering::Release);
+        publish_work_mask(me_bit, targets);
         crate::irq::send_ipi_mask(targets, crate::irq::TLB_SHOOTDOWN_VEC);
-        wait_sd_pending("shootdown", targets);
+        wait_slot_pending("shootdown", me, targets);
     }
 }

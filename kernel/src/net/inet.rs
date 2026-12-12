@@ -329,7 +329,8 @@ struct Net {
     tcp_pool: Vec<tcp::Socket<'static>>,
     lis_pool: Vec<tcp::Socket<'static>>,
 }
-static NET: SpinLock<Option<Net>> = SpinLock::new(None);
+static NET: crate::sync::lock_order::OrderedSpinLock<crate::sync::lock_order::NetLevel, Option<Net>> =
+    crate::sync::lock_order::OrderedSpinLock::new(None);
 static PENDING: AtomicBool = AtomicBool::new(false);
 static RESOLV_DIRTY: AtomicBool = AtomicBool::new(false);
 
@@ -462,7 +463,8 @@ fn flush_resolv_sync() {
 /// Snapshot of active network interface state for `NETLINK_ROUTE` (`RTM_GETLINK`,
 /// `RTM_GETADDR`, `RTM_GETROUTE`): `(eth0_mac, eth0_ipv4_cidr, default_ipv4_gw)`.
 pub fn interface_snapshot() -> (Option<[u8; 6]>, Option<([u8; 4], u8)>, Option<[u8; 4]>) {
-    let g = NET.lock();
+    let mut tok = crate::sync::lock_order::LockToken::unlocked();
+    let (g, _net_tok) = NET.lock(&mut tok);
     let Some(n) = g.as_ref() else { return (None, None, None) };
     let mac = n.dev.0.map(|d| d.mac());
     let mut ipv4 = None;
@@ -513,16 +515,17 @@ fn poll() {
     let _s = crate::prof::span(crate::prof::P::Poll);
     PENDING.store(false, Ordering::Release);
     {
-        let mut g = NET.lock();
+        let mut tok = crate::sync::lock_order::LockToken::unlocked();
+        let (mut g, mut net_tok) = NET.lock(&mut tok);
         let Some(n) = g.as_mut() else { return };
-        poll_locked(n);
+        poll_locked(n, &mut net_tok);
     }
     flush_resolv_sync();
 }
 
 /// Sockets whose state changes are woken by smoltcp itself, through the
 /// wait-queue wakers registered in `Sock::register`.
-fn poll_locked(n: &mut Net) {
+fn poll_locked(n: &mut Net, net_tok: &mut crate::sync::lock_order::LockToken<crate::sync::lock_order::NetLevel>) {
     let t = now();
     let reset_dhcp_if_link_up = |n: &mut Net| -> bool {
         if !LINK_UP_PENDING.swap(false, Ordering::AcqRel) { return false }
@@ -613,7 +616,7 @@ fn poll_locked(n: &mut Net) {
         None => u64::MAX,
     };
     let d = if send_logs { d.min(crate::time::now() + netconsole::INTERVAL_NS) } else { d };
-    if d != n.deadline { n.deadline = d; crate::time::set_net_deadline(d); }
+    if d != n.deadline { n.deadline = d; crate::time::set_net_deadline_with(net_tok, d); }
 }
 
 fn netconsole_ready(n: &Net) -> bool {
@@ -638,7 +641,8 @@ fn drain_netconsole(n: &mut Net) {
 /// A panic may have occurred with the stack locked; never wait for that lock.
 /// Poll ingress as well as egress to allow an outstanding ARP lookup to finish.
 pub fn panic_netconsole() {
-    let Some(mut g) = NET.try_lock() else { return };
+    let mut tok = crate::sync::lock_order::LockToken::unlocked();
+    let Some((mut g, _net_tok)) = NET.try_lock(&mut tok) else { return };
     let Some(n) = g.as_mut() else { return };
     if !netconsole_ready(n) { return }
     let deadline = crate::time::now() + 200_000_000;
@@ -710,9 +714,11 @@ pub fn init(cmdline: &str) {
     }
     if (use_dhcp && net.dhcp.is_some()) || net.netconsole.is_some() {
         // Kick off initial DHCPDISCOVER right away so lease is ready by userspace init
-        poll_locked(&mut net);
+        let mut init_tok = crate::sync::lock_order::LockToken::<crate::sync::lock_order::NetLevel>::at_level();
+        poll_locked(&mut net, &mut init_tok);
     }
-    *NET.lock() = Some(net);
+    let mut tok = crate::sync::lock_order::LockToken::unlocked();
+    *NET.lock(&mut tok).0 = Some(net);
 }
 
 fn parse_dns(cmdline: &str) -> Vec<Ipv4Address> {
@@ -850,7 +856,8 @@ pub struct Sock {
 }
 
 fn with<R>(f: impl FnOnce(&mut Net) -> R) -> KResult<R> {
-    let mut g = NET.lock();
+    let mut tok = crate::sync::lock_order::LockToken::unlocked();
+    let (mut g, _net_tok) = NET.lock(&mut tok);
     let n = g.as_mut().ok_or(ENETUNREACH)?;
     Ok(f(n))
 }
@@ -1004,7 +1011,8 @@ impl Sock {
             m
         };
         if self.netns.is_init {
-            let g = NET.lock();
+            let mut tok = crate::sync::lock_order::LockToken::unlocked();
+            let (g, _net_tok) = NET.lock(&mut tok);
             match g.as_ref() { Some(n) => poll_smol(n, &mut st), None => POLLOUT }
         } else if let Some(inet) = self.netns.inet.as_ref() {
             let g = inet.net.lock();
@@ -1082,7 +1090,8 @@ impl Drop for Sock {
             }
         };
         if self.netns.is_init {
-            let mut g = NET.lock();
+            let mut tok = crate::sync::lock_order::LockToken::unlocked();
+            let (mut g, _net_tok) = NET.lock(&mut tok);
             if let Some(n) = g.as_mut() { cleanup(n); }
             drop(g);
             PENDING.store(true, Ordering::Release);
@@ -2166,7 +2175,8 @@ impl Sock {
         Ok(match (level, opt) {
             (1, 3) => i(self.ty as i32),                                       // SO_TYPE
             (1, 4) => {                                                        // SO_ERROR
-                if let Some(n) = NET.lock().as_ref() { Self::settle(&mut st, n); }
+                let mut tok = crate::sync::lock_order::LockToken::unlocked();
+                if let Some(n) = NET.lock(&mut tok).0.as_ref() { Self::settle(&mut st, n); }
                 let e = st.err; st.err = 0; i(e)
             }
             // Until a program sets them, report Linux's starting values
@@ -2200,7 +2210,8 @@ pub fn socket(domain: u16, ty: u32, proto: u64) -> KResult<Arc<Sock>> {
         (3, _) => return Err(EPROTONOSUPPORT), // SOCK_RAW: not supported
         _ => return Err(Errno(94)), // ESOCKTNOSUPPORT
     }
-    if NET.lock().is_none() && domain == AF_INET6 { return Err(EAFNOSUPPORT) }
+    let mut tok = crate::sync::lock_order::LockToken::unlocked();
+    if NET.lock(&mut tok).0.is_none() && domain == AF_INET6 { return Err(EAFNOSUPPORT) }
     Ok(Sock::new(domain == AF_INET6, t))
 }
 
