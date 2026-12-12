@@ -217,9 +217,93 @@ impl Ext4Inode {
         }
     }
 
+    /// Recursive B-tree insert into an external extent block (`blk` at `depth`).
+    /// Returns `(min_lblock_of_subtree, Option<new_right_sibling_index>)`.
+    fn insert_into_extent_block_locked(
+        &self,
+        blk: u64,
+        depth: u16,
+        new_ext: Extent,
+        meta: &mut InodeMeta,
+    ) -> KResult<(u32, Option<ExtentIdx>)> {
+        let max_entries = (self.fs.block_size - 12) / 12;
+        if depth == 0 {
+            let raw_leaf = self.fs.read_block(blk)?;
+            let mut exts = parse_leaf_extents(&raw_leaf)?;
+            merge_or_insert_extent(&mut exts, new_ext);
+            if exts.len() <= max_entries {
+                let mut leaf_buf = vec![0u8; self.fs.block_size];
+                write_leaf_extents(&mut leaf_buf, &exts, max_entries as u16);
+                self.fs.write_block(blk, &leaf_buf)?;
+                return Ok((exts[0].ee_block, None));
+            }
+            let mid = exts.len() / 2;
+            let right = exts.split_off(mid);
+            let (new_leaf_blk, _) = self.fs.alloc_blocks(1)?;
+            let mut left_buf = vec![0u8; self.fs.block_size];
+            let mut right_buf = vec![0u8; self.fs.block_size];
+            write_leaf_extents(&mut left_buf, &exts, max_entries as u16);
+            write_leaf_extents(&mut right_buf, &right, max_entries as u16);
+            if let Err(e) = self.fs.write_block(new_leaf_blk, &right_buf) {
+                let _ = self.fs.free_blocks(new_leaf_blk, 1);
+                return Err(e);
+            }
+            self.fs.write_block(blk, &left_buf)?;
+            meta.blocks += self.fs.sectors_per_block();
+            return Ok((
+                exts[0].ee_block,
+                Some(ExtentIdx { ei_block: right[0].ee_block, ei_leaf: new_leaf_blk }),
+            ));
+        }
+
+        let raw_idx = self.fs.read_block(blk)?;
+        let mut idxs = parse_index_entries(&raw_idx)?;
+        if idxs.is_empty() { return Err(EIO); }
+        let mut ci = 0usize;
+        for (i, e) in idxs.iter().enumerate() {
+            if e.ei_block <= new_ext.ee_block { ci = i; } else { break; }
+        }
+        let (child_min, split) =
+            self.insert_into_extent_block_locked(idxs[ci].ei_leaf, depth - 1, new_ext, meta)?;
+        let mut dirty = false;
+        if idxs[ci].ei_block != child_min {
+            idxs[ci].ei_block = child_min;
+            dirty = true;
+        }
+        if let Some(right_idx) = split {
+            idxs.insert(ci + 1, right_idx);
+            dirty = true;
+        }
+        if !dirty {
+            return Ok((idxs[0].ei_block, None));
+        }
+        if idxs.len() <= max_entries {
+            let mut idx_buf = vec![0u8; self.fs.block_size];
+            write_index_entries(&mut idx_buf, &idxs, max_entries as u16, depth);
+            self.fs.write_block(blk, &idx_buf)?;
+            return Ok((idxs[0].ei_block, None));
+        }
+        let mid = idxs.len() / 2;
+        let right = idxs.split_off(mid);
+        let (new_idx_blk, _) = self.fs.alloc_blocks(1)?;
+        let mut left_buf = vec![0u8; self.fs.block_size];
+        let mut right_buf = vec![0u8; self.fs.block_size];
+        write_index_entries(&mut left_buf, &idxs, max_entries as u16, depth);
+        write_index_entries(&mut right_buf, &right, max_entries as u16, depth);
+        if let Err(e) = self.fs.write_block(new_idx_blk, &right_buf) {
+            let _ = self.fs.free_blocks(new_idx_blk, 1);
+            return Err(e);
+        }
+        self.fs.write_block(blk, &left_buf)?;
+        meta.blocks += self.fs.sectors_per_block();
+        Ok((
+            idxs[0].ei_block,
+            Some(ExtentIdx { ei_block: right[0].ei_block, ei_leaf: new_idx_blk }),
+        ))
+    }
+
     /// Insert `(lblock, pblock, count)` into `meta`'s extent tree (caller holds `fs.meta_lock`).
-    /// Supports `eh_depth == 0` (up to 4 extents), clean promotion to `eh_depth == 1` when >4
-    /// extents are needed, and depth-1 leaf splits (up to 4 external leaf blocks).
+    /// Supports full multi-depth ext4 extent B-tree insertion, splits, and root promotion (`eh_depth` 0..=5).
     fn insert_extent_locked(&self, meta: &mut InodeMeta, lblock: u32, pblock: u64, count: u16) -> KResult<()> {
         if (meta.flags & EXT4_EXTENTS_FL) == 0 {
             if meta.blocks == 0 {
@@ -233,7 +317,7 @@ impl Ext4Inode {
         if magic != EXT4_EH_MAGIC { return Err(EIO); }
         let depth = u16_le(&meta.i_block, 6);
         let new_ext = Extent { ee_block: lblock, ee_len_raw: count, ee_start: pblock };
-        let leaf_max = (self.fs.block_size - 12) / 12;
+        let max_entries = (self.fs.block_size - 12) / 12;
 
         if depth == 0 {
             let mut exts = parse_leaf_extents(&meta.i_block)?;
@@ -245,7 +329,7 @@ impl Ext4Inode {
             // Promote depth 0 -> depth 1: move all 5 extents into a newly allocated leaf block
             let (leaf_blk, _) = self.fs.alloc_blocks(1)?;
             let mut leaf_buf = vec![0u8; self.fs.block_size];
-            write_leaf_extents(&mut leaf_buf, &exts, leaf_max as u16);
+            write_leaf_extents(&mut leaf_buf, &exts, max_entries as u16);
             if let Err(e) = self.fs.write_block(leaf_blk, &leaf_buf) {
                 let _ = self.fs.free_blocks(leaf_blk, 1);
                 return Err(e);
@@ -256,51 +340,43 @@ impl Ext4Inode {
             return Ok(());
         }
 
-        if depth == 1 {
-            let mut idxs = parse_index_entries(&meta.i_block)?;
-            if idxs.is_empty() { return Err(EIO); }
-            let mut ci = 0usize;
-            for (i, e) in idxs.iter().enumerate() {
-                if e.ei_block <= lblock { ci = i; } else { break; }
-            }
-            let leaf_blk = idxs[ci].ei_leaf;
-            let raw_leaf = self.fs.read_block(leaf_blk)?;
-            let mut exts = parse_leaf_extents(&raw_leaf)?;
-            merge_or_insert_extent(&mut exts, new_ext);
-
-            if exts.len() <= leaf_max {
-                let mut leaf_buf = vec![0u8; self.fs.block_size];
-                write_leaf_extents(&mut leaf_buf, &exts, leaf_max as u16);
-                self.fs.write_block(leaf_blk, &leaf_buf)?;
-                if idxs[ci].ei_block != exts[0].ee_block {
-                    idxs[ci].ei_block = exts[0].ee_block;
-                    write_index_entries(&mut meta.i_block, &idxs, 4, 1);
-                }
-                return Ok(());
-            }
-
-            // Leaf full: split into two leaves if root index has space (< 4)
-            if idxs.len() >= 4 { return Err(EFBIG); }
-            let mid = exts.len() / 2;
-            let right = exts.split_off(mid);
-            let (new_leaf_blk, _) = self.fs.alloc_blocks(1)?;
-            let mut left_buf = vec![0u8; self.fs.block_size];
-            let mut right_buf = vec![0u8; self.fs.block_size];
-            write_leaf_extents(&mut left_buf, &exts, leaf_max as u16);
-            write_leaf_extents(&mut right_buf, &right, leaf_max as u16);
-            if let Err(e) = self.fs.write_block(new_leaf_blk, &right_buf) {
-                let _ = self.fs.free_blocks(new_leaf_blk, 1);
-                return Err(e);
-            }
-            self.fs.write_block(leaf_blk, &left_buf)?;
-            meta.blocks += self.fs.sectors_per_block();
-            idxs[ci].ei_block = exts[0].ee_block;
-            idxs.insert(ci + 1, ExtentIdx { ei_block: right[0].ee_block, ei_leaf: new_leaf_blk });
-            write_index_entries(&mut meta.i_block, &idxs, 4, 1);
+        let mut idxs = parse_index_entries(&meta.i_block)?;
+        if idxs.is_empty() { return Err(EIO); }
+        let mut ci = 0usize;
+        for (i, e) in idxs.iter().enumerate() {
+            if e.ei_block <= lblock { ci = i; } else { break; }
+        }
+        let (child_min, split) =
+            self.insert_into_extent_block_locked(idxs[ci].ei_leaf, depth - 1, new_ext, meta)?;
+        let mut dirty = false;
+        if idxs[ci].ei_block != child_min {
+            idxs[ci].ei_block = child_min;
+            dirty = true;
+        }
+        if let Some(right_idx) = split {
+            idxs.insert(ci + 1, right_idx);
+            dirty = true;
+        }
+        if !dirty {
             return Ok(());
         }
-
-        Err(EOPNOTSUPP)
+        if idxs.len() <= 4 {
+            write_index_entries(&mut meta.i_block, &idxs, 4, depth);
+            return Ok(());
+        }
+        // Root index full (>4 entries): promote tree depth -> depth + 1 (ext4 max depth 5)
+        if depth >= 5 { return Err(EFBIG); }
+        let (child_blk, _) = self.fs.alloc_blocks(1)?;
+        let mut child_buf = vec![0u8; self.fs.block_size];
+        write_index_entries(&mut child_buf, &idxs, max_entries as u16, depth);
+        if let Err(e) = self.fs.write_block(child_blk, &child_buf) {
+            let _ = self.fs.free_blocks(child_blk, 1);
+            return Err(e);
+        }
+        meta.blocks += self.fs.sectors_per_block();
+        let root_idx = [ExtentIdx { ei_block: idxs[0].ei_block, ei_leaf: child_blk }];
+        write_index_entries(&mut meta.i_block, &root_idx, 4, depth + 1);
+        Ok(())
     }
 
     fn free_all_extents_locked(&self, meta: &mut InodeMeta) -> KResult<()> {
@@ -1470,9 +1546,12 @@ impl Inode for Ext4Inode {
             0 => S_IFREG,
             S_IFREG => S_IFREG,
             S_IFDIR => S_IFDIR,
+            crate::fs::S_IFSOCK => crate::fs::S_IFSOCK,
+            crate::fs::S_IFIFO => crate::fs::S_IFIFO,
             _ => return Err(EOPNOTSUPP),
         };
         let is_dir = kind == S_IFDIR;
+        let uses_extents = is_dir || kind == S_IFREG;
         let full_mode = kind | (mode & 0o7777);
         let pref_group = (self.ino - 1) / self.fs.inodes_per_group;
 
@@ -1501,13 +1580,15 @@ impl Inode for Ext4Inode {
                 nlink: if is_dir { 2 } else { 1 },
                 size: 0,
                 blocks: 0,
-                flags: EXT4_EXTENTS_FL,
+                flags: if uses_extents { EXT4_EXTENTS_FL } else { 0 },
                 atime: now,
                 mtime: now,
                 ctime: now,
                 i_block: [0u8; 60],
             };
-            init_empty_extent_root(&mut child_meta.i_block);
+            if uses_extents {
+                init_empty_extent_root(&mut child_meta.i_block);
+            }
 
             let mut alloc_dir_blk = None;
             if is_dir {
@@ -1553,7 +1634,7 @@ impl Inode for Ext4Inode {
 
             let mut parent_meta = self.meta_copy();
             let prev_parent = (parent_meta.size, parent_meta.nlink, parent_meta.flags, parent_meta.mtime, parent_meta.ctime);
-            let ftype = if is_dir { EXT4_FT_DIR } else { EXT4_FT_REG_FILE };
+            let ftype = mode_to_ft(kind);
             if let Err(e) = self.dir_add_entry_locked(&mut parent_meta, child_ino, name, ftype) {
                 if let Some(b) = alloc_dir_blk { let _ = self.fs.free_blocks(b, 1); }
                 let _ = self.fs.free_inode(child_ino, is_dir);

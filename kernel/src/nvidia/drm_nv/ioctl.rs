@@ -424,12 +424,27 @@ impl NvDrmFile {
             NVKMS_LAYER_FLAGS.set(lc, NVKMS_LAYER_FLAG_SURFACE_CHANGED);
         }
 
-        // Wait for any explicit/implicit GPU rendering fence before scanout flip
+        // Wait for any explicit/implicit GPU rendering fence before scanout flip.
+        // Cap the synchronous compositor wait to 150 ms so a stalled/dying client
+        // cannot freeze labwc/Wayland for seconds, and log timeouts for visibility.
         if !test_only {
             let eff_fence = in_fence.or_else(|| fb.and_then(|f| f.gem.resv_fence.lock().clone()));
             if let Some(f) = eff_fence {
                 if !f.is_signaled() {
-                    let _ = f.wait(Some(crate::time::now() + 2_000_000_000));
+                    const FENCE_WAIT_NS: u64 = 150_000_000;
+                    if let Ok(false) = f.wait(Some(crate::time::now().saturating_add(FENCE_WAIT_NS))) {
+                        static LAST_FENCE_WARN_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+                        let now = crate::time::now();
+                        let prev = LAST_FENCE_WARN_NS.load(Ordering::Relaxed);
+                        if now.saturating_sub(prev) >= 1_000_000_000
+                            && LAST_FENCE_WARN_NS.compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+                        {
+                            crate::println!(
+                                "nvidia-drm: fence wait timeout on crtc {} (>{} ms), proceeding with flip",
+                                crtc_id, FENCE_WAIT_NS / 1_000_000
+                            );
+                        }
+                    }
                 }
             }
             unsafe { core::arch::asm!("sfence") };

@@ -23,7 +23,7 @@ use crate::arch::{gdt, smp};
 use crate::blk::{self, BlockDevice};
 use crate::errno::*;
 use crate::mm::{frame, p2v};
-use crate::sync::{CachePadded, RawSpinLock, SpinLock};
+use crate::sync::{CachePadded, RawSpinLock, SleepMutex, SpinLock};
 use crate::task::wait::{wait_until, WaitQueue};
 use policy::*;
 
@@ -211,6 +211,31 @@ impl QueueRing {
             core::hint::spin_loop();
         }
     }
+
+    /// Like `poll_complete`, but yields the CPU after 1 ms of spinning when
+    /// called in sleepable process context (e.g. sysfs SMART reads).
+    fn poll_complete_yielding(&mut self, cid: u16, timeout_ms: u64) -> KResult<Cqe> {
+        let start = crate::time::now();
+        let deadline = start.saturating_add(timeout_ms * 1_000_000);
+        let spin_until = start.saturating_add(1_000_000);
+        loop {
+            if let Some(cqe) = self.pop_cqe() {
+                if cqe.cid == cid {
+                    let sc = (cqe.status >> 1) & 0x7fff;
+                    return if sc == 0 { Ok(cqe) } else { Err(EIO) };
+                }
+            }
+            let now = crate::time::now();
+            if now >= deadline {
+                return Err(ETIMEDOUT);
+            }
+            if now >= spin_until && crate::arch::cpu::irqs_enabled() && crate::task::kthread::ready() {
+                crate::task::sched::schedule();
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+    }
 }
 
 struct IoQueue {
@@ -338,7 +363,7 @@ struct NvmeCtrl {
     name: String,
     pci_name: String,
     bar_va: u64,
-    admin: SpinLock<AdminState>,
+    admin: SleepMutex<AdminState>,
     wctemp_mc: i32,
     cctemp_mc: i32,
     io_queues: Vec<CachePadded<RawSpinLock<IoQueue>>>,
@@ -948,7 +973,7 @@ fn init_one(ctrl_idx: usize, pci: &crate::pci::Dev) {
     let nq = io_queues.len();
     let shutdown_ms = (rtd3e_us / 1000).clamp(1000, 30_000);
     let name = format!("nvme{}", ctrl_idx);
-    let admin_state = SpinLock::new(AdminState {
+    let admin_state = SleepMutex::new(AdminState {
         ring: admin,
         dma_pfn: id_pfn,
         last_ns: 0,
@@ -1034,7 +1059,12 @@ impl NvmeCtrl {
     /// Read read-only NVMe SMART / Health Information Log (LID 0x02, 512 bytes),
     /// cached for 1 s so bursts of sysfs sensor reads issue a single Admin command.
     fn read_smart_temps(&self) -> SmartTemps {
-        let mut adm = self.admin.lock();
+        let mut adm = if crate::arch::cpu::irqs_enabled() {
+            self.admin.lock()
+        } else {
+            let Some(g) = self.admin.try_lock() else { return SmartTemps::default() };
+            g
+        };
         let now = crate::time::now();
         if adm.cached.valid && now.saturating_sub(adm.last_ns) < 1_000_000_000 {
             return adm.cached;
@@ -1050,7 +1080,7 @@ impl NvmeCtrl {
             cdw10: (127u32 << 16) | 0x02,
             ..Default::default()
         };
-        if admin_cmd(&mut adm.ring, sqe).is_ok() {
+        if adm.ring.submit(sqe).and_then(|cid| adm.ring.poll_complete_yielding(cid, 500)).is_ok() {
             let log = unsafe { core::slice::from_raw_parts(dma_va as *const u8, 512) };
             let comp_k = u16::from_le_bytes([log[1], log[2]]);
             if comp_k >= 200 {

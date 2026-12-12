@@ -72,7 +72,7 @@ pub fn open_chr(rdev: u64) -> KResult<Arc<dyn Inode>> {
         (5, 0) => crate::tty::open_ctty(),
         (5, 1) | (4, 64) => Ok(crate::tty::console()),
         (5, 2) => crate::tty::open_ptmx(),
-        (136, min) => crate::tty::open_pts(min as u32),
+        (136..=143, min) => crate::tty::open_pts((((maj - 136) << 8) | min) as u32),
         _ => {
             let open = CHRDEVS.lock().iter().find(|c| c.0 == maj).map(|c| c.2);
             match open { Some(f) => f(rdev), None => Err(ENXIO) }
@@ -102,6 +102,19 @@ pub fn mknod(name: &[u8], mode: u32, rdev: u64) -> KResult<()> {
             };
         } else {
             return dir.create(comp, mode, rdev).map(|_| ());
+        }
+    }
+    Err(EINVAL)
+}
+/// Remove a node from devtmpfs (supporting subdirectories like `b"snd/pcmC2D0c"`).
+pub fn unlink(name: &[u8]) -> KResult<()> {
+    let mut dir: Arc<dyn Inode> = DEVDIR.get().clone();
+    let mut parts = name.split(|&b| b == b'/').filter(|c| !c.is_empty()).peekable();
+    while let Some(comp) = parts.next() {
+        if parts.peek().is_some() {
+            dir = dir.lookup(comp)?;
+        } else {
+            return dir.unlink(comp, false);
         }
     }
     Err(EINVAL)

@@ -310,7 +310,17 @@ const _UNUSED: (u32, u32) = (TOSTOP, ECHOK);
 
 // ---- UNIX98 pseudo-terminals (/dev/ptmx + /dev/pts/N) ----
 use alloc::collections::BTreeMap;
-use core::sync::atomic::{AtomicBool, AtomicU32};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+
+/// Linux UNIX98 PTY slave majors 136..=143 (8 * 256 = 2048 simultaneous PTYs).
+const MAX_PTYS: u32 = 2048;
+
+#[inline]
+fn pts_rdev(num: u32) -> u64 {
+    let maj = 136u64 + ((num >> 8) as u64);
+    let min = (num & 0xff) as u64;
+    (maj << 8) | min
+}
 
 struct PtyInner {
     ld: Ldisc,
@@ -329,12 +339,11 @@ struct Pty {
     slave_opens: AtomicU32,
     slave_seen: AtomicBool,
     master_ino: u64,
-    slave_dev: u64,
-    slave_ino: u64,
+    slave_dev: AtomicU64,
+    slave_ino: AtomicU64,
 }
 
 static PTS_DIR: crate::sync::Once<Arc<dyn Inode>> = crate::sync::Once::new();
-static NEXT_PTY: AtomicU32 = AtomicU32::new(0);
 static PTYS: SpinLock<BTreeMap<u32, Arc<Pty>>> = SpinLock::new(BTreeMap::new());
 
 pub fn set_pts_dir(d: Arc<dyn Inode>) { PTS_DIR.set(d); }
@@ -455,9 +464,9 @@ impl Drop for PtyMaster {
         self.0.slave_wq.wake_all();
         let fg = self.0.fg_pgrp.load(Ordering::Relaxed);
         if fg > 0 { let _ = signal::kill(-fg, signal::SIGHUP); }
-        PTYS.lock().remove(&self.0.num);
         let name = alloc::format!("{}", self.0.num);
         let _ = PTS_DIR.get().unlink(name.as_bytes(), false);
+        PTYS.lock().remove(&self.0.num);
     }
 }
 impl Inode for PtyMaster {
@@ -574,7 +583,15 @@ impl Drop for PtySlave {
 }
 impl Inode for PtySlave {
     fn stat(&self) -> Stat {
-        Stat { dev: self.0.slave_dev, ino: self.0.slave_ino, mode: S_IFCHR | 0o620, nlink: 1, rdev: (136 << 8) | self.0.num as u64, blksize: 4096, ..Default::default() }
+        Stat {
+            dev: self.0.slave_dev.load(Ordering::Acquire),
+            ino: self.0.slave_ino.load(Ordering::Acquire),
+            mode: S_IFCHR | 0o620,
+            nlink: 1,
+            rdev: pts_rdev(self.0.num),
+            blksize: 4096,
+            ..Default::default()
+        }
     }
     fn kind(&self) -> u32 { S_IFCHR }
     fn seekable(&self) -> bool { false }
@@ -634,31 +651,36 @@ impl Inode for PtySlave {
 }
 
 pub fn open_ptmx() -> KResult<Arc<dyn Inode>> {
-    let num = NEXT_PTY.fetch_add(1, Ordering::Relaxed);
-    let name = alloc::format!("{}", num);
-    let (slave_dev, slave_ino) = match PTS_DIR.get().create(name.as_bytes(), S_IFCHR | 0o620, (136 << 8) | num as u64) {
-        Ok(node) => { let st = node.stat(); (st.dev, st.ino) }
-        Err(_) => (5, alloc_ino()),
+    let pty = {
+        let mut map = PTYS.lock();
+        let num = (0..MAX_PTYS).find(|n| !map.contains_key(n)).ok_or(ENOSPC)?;
+        let pty = Arc::new(Pty {
+            num,
+            inner: SpinLock::new(PtyInner {
+                ld: Ldisc { t: Termios::default(), line: alloc::vec::Vec::new(), ready: VecDeque::new(), eof_pending: 0, winsize: [24, 80, 0, 0] },
+                to_master: VecDeque::new(),
+                locked: true,
+            }),
+            master_wq: WaitQueue::new(),
+            slave_wq: WaitQueue::new(),
+            fg_pgrp: AtomicI32::new(0),
+            sid: AtomicI32::new(0),
+            master_closed: AtomicBool::new(false),
+            slave_opens: AtomicU32::new(0),
+            slave_seen: AtomicBool::new(false),
+            master_ino: alloc_ino(),
+            slave_dev: AtomicU64::new(5),
+            slave_ino: AtomicU64::new(alloc_ino()),
+        });
+        map.insert(num, pty.clone());
+        pty
     };
-    let pty = Arc::new(Pty {
-        num,
-        inner: SpinLock::new(PtyInner {
-            ld: Ldisc { t: Termios::default(), line: alloc::vec::Vec::new(), ready: VecDeque::new(), eof_pending: 0, winsize: [24, 80, 0, 0] },
-            to_master: VecDeque::new(),
-            locked: true,
-        }),
-        master_wq: WaitQueue::new(),
-        slave_wq: WaitQueue::new(),
-        fg_pgrp: AtomicI32::new(0),
-        sid: AtomicI32::new(0),
-        master_closed: AtomicBool::new(false),
-        slave_opens: AtomicU32::new(0),
-        slave_seen: AtomicBool::new(false),
-        master_ino: alloc_ino(),
-        slave_dev,
-        slave_ino,
-    });
-    PTYS.lock().insert(num, pty.clone());
+    let name = alloc::format!("{}", pty.num);
+    if let Ok(node) = PTS_DIR.get().create(name.as_bytes(), S_IFCHR | 0o620, pts_rdev(pty.num)) {
+        let st = node.stat();
+        pty.slave_dev.store(st.dev, Ordering::Release);
+        pty.slave_ino.store(st.ino, Ordering::Release);
+    }
     Ok(Arc::new(PtyMaster(pty)))
 }
 

@@ -5,9 +5,16 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
 use crate::arch::cpu::{inb, outb};
 use crate::sync::SpinLock;
+use crate::task::wait::WaitQueue;
 
 const COM1: u16 = 0x3F8;
+/// 32 KiB async serial TX ring: absorbs kernel log bursts (e.g. NVRM teardown)
+/// without stalling callers or holding IRQs off at 115200 baud on bare metal.
+const TX_RING_LEN: usize = 32768;
 static COM1_PRESENT: AtomicBool = AtomicBool::new(true);
+static TX_ASYNC: AtomicBool = AtomicBool::new(false);
+static TX_PENDING: AtomicBool = AtomicBool::new(false);
+static TX_WQ: WaitQueue = WaitQueue::new();
 
 /// Write a POST checkpoint byte to I/O port 0x80 (useful on bare-metal motherboards).
 #[inline]
@@ -173,11 +180,90 @@ pub fn kmsg_line(cursor: u64, out: &mut [u8]) -> Option<(u64, usize)> {
 
 /// Raw bytes, no newline translation (the tty layer does OPOST).
 pub fn write_raw(buf: &[u8]) {
+    let need_wake = {
+        let mut g = LOCK.lock();
+        for &b in buf { g.tx_byte(b); }
+        g.finish_tx()
+    };
+    if need_wake { wake_tx(); }
+    if crate::fb::fbcon_active() { crate::fb::fbcon_write(buf); }
+}
+
+/// Start the background COM1 TX drainer once `task::kthread::init()` has run.
+/// Before this (early boot) and during `PANIC_MODE`, serial writes stay synchronous.
+pub fn start_tx_kthread() {
+    if !COM1_PRESENT.load(Ordering::Relaxed) { return }
+    TX_ASYNC.store(true, Ordering::Release);
+    crate::task::kthread::spawn("serial_tx", serial_tx_loop);
+}
+
+/// Synchronously drain any buffered async COM1 bytes (bounded to 250 ms) before
+/// poweroff, reboot, or kexec so trailing log lines are never lost.
+pub fn flush_serial() {
     {
         let _g = LOCK.lock();
-        for &b in buf { putb(b) }
+        TX_ASYNC.store(false, Ordering::Release);
     }
-    if crate::fb::fbcon_active() { crate::fb::fbcon_write(buf); }
+    if !COM1_PRESENT.load(Ordering::Relaxed) || PANIC_MODE.load(Ordering::Relaxed) {
+        return;
+    }
+    let deadline = crate::time::now().saturating_add(250_000_000);
+    loop {
+        let b = {
+            let mut g = LOCK.lock();
+            g.tx_pop()
+        };
+        let Some(b) = b else { break };
+        putb(b);
+        if crate::time::now() >= deadline { break }
+    }
+}
+
+#[inline]
+fn wake_tx() {
+    if !PANIC_MODE.load(Ordering::Relaxed) && !crate::arch::smp::is_panicking() {
+        TX_WQ.wake_one();
+    }
+}
+
+fn serial_tx_loop() {
+    loop {
+        crate::task::wait::wait_uninterruptible(&[&TX_WQ], || {
+            if TX_PENDING.load(Ordering::Acquire)
+                || PANIC_MODE.load(Ordering::Relaxed)
+                || !TX_ASYNC.load(Ordering::Acquire)
+            {
+                Some(())
+            } else {
+                None
+            }
+        });
+        loop {
+            if PANIC_MODE.load(Ordering::Relaxed) || !TX_ASYNC.load(Ordering::Acquire) {
+                return;
+            }
+            let more = {
+                let mut g = LOCK.lock();
+                if !TX_ASYNC.load(Ordering::Acquire) { return }
+                let rem = g.drain_tx_nonblocking(8);
+                if !rem {
+                    TX_PENDING.store(false, Ordering::Release);
+                }
+                rem
+            };
+            if !more { break }
+            // 16 bytes at 115200 baud (8N1) takes ~1.39 ms to clock out.
+            // Sleep 1 ms with IRQs enabled instead of busy-polling the UART.
+            let dl = crate::time::now().saturating_add(1_000_000);
+            let _ = crate::task::wait::wait_uninterruptible_until(&[&TX_WQ], dl, || {
+                if PANIC_MODE.load(Ordering::Relaxed) || !TX_ASYNC.load(Ordering::Acquire) {
+                    Some(())
+                } else {
+                    None
+                }
+            });
+        }
+    }
 }
 
 pub fn rx_ready() -> bool {
@@ -196,6 +282,63 @@ struct EarlyBuf {
     active: bool,
     fb_line: [u8; 512],
     fb_line_len: usize,
+    tx_buf: [u8; TX_RING_LEN],
+    tx_head: usize,
+    tx_len: usize,
+}
+impl EarlyBuf {
+    #[inline]
+    fn tx_byte(&mut self, b: u8) {
+        if !COM1_PRESENT.load(Ordering::Relaxed) { return }
+        if !TX_ASYNC.load(Ordering::Acquire) || PANIC_MODE.load(Ordering::Relaxed) {
+            putb(b);
+            return;
+        }
+        if self.tx_len < TX_RING_LEN {
+            let tail = (self.tx_head + self.tx_len) % TX_RING_LEN;
+            self.tx_buf[tail] = b;
+            self.tx_len += 1;
+        }
+    }
+    #[inline]
+    fn tx_pop(&mut self) -> Option<u8> {
+        if self.tx_len == 0 { return None }
+        let b = self.tx_buf[self.tx_head];
+        self.tx_head = (self.tx_head + 1) % TX_RING_LEN;
+        self.tx_len -= 1;
+        Some(b)
+    }
+    /// Non-blocking 16550A FIFO burst: writes up to `max_bursts * 16` bytes while
+    /// LSR.THRE is already set and returns immediately without spinning if busy.
+    /// In QEMU (instant THRE=1) normal lines drain completely inline; on bare
+    /// metal (115200 baud) one 16-byte FIFO fill runs in ~16 us and the rest
+    /// drains asynchronously in `serial_tx`.
+    fn drain_tx_nonblocking(&mut self, max_bursts: usize) -> bool {
+        if !COM1_PRESENT.load(Ordering::Relaxed) || self.tx_len == 0 {
+            return false;
+        }
+        for _ in 0..max_bursts {
+            if self.tx_len == 0 { break }
+            if unsafe { inb(COM1 + 5) & 0x20 } == 0 { break }
+            for _ in 0..16 {
+                let Some(b) = self.tx_pop() else { break };
+                unsafe { outb(COM1, b) };
+            }
+        }
+        self.tx_len > 0
+    }
+    /// Drain what fits without blocking and report whether `serial_tx` must be woken.
+    #[inline]
+    fn finish_tx(&mut self) -> bool {
+        if !TX_ASYNC.load(Ordering::Acquire) || PANIC_MODE.load(Ordering::Relaxed) {
+            return false;
+        }
+        if self.drain_tx_nonblocking(32) {
+            !TX_PENDING.swap(true, Ordering::AcqRel)
+        } else {
+            false
+        }
+    }
 }
 static LOCK: SpinLock<EarlyBuf> = SpinLock::new(EarlyBuf {
     buf: [0; 8192],
@@ -203,34 +346,41 @@ static LOCK: SpinLock<EarlyBuf> = SpinLock::new(EarlyBuf {
     active: true,
     fb_line: [0; 512],
     fb_line_len: 0,
+    tx_buf: [0; TX_RING_LEN],
+    tx_head: 0,
+    tx_len: 0,
 });
 static PANIC_MODE: AtomicBool = AtomicBool::new(false);
 
 /// Emit plain text to COM1 serial + RAM log ring, and pre-styled ANSI directly to `fbcon`.
 pub fn write_plain_and_styled(plain: &str, styled_fbcon: &str) {
-    let mut g = LOCK.lock();
-    let bytes = plain.as_bytes();
-    for &b in bytes {
-        if b == b'\n' { putb(b'\r'); }
-        putb(b);
-    }
-    ring_append(bytes);
-    if g.active {
-        let len = g.len;
-        let rem = g.buf.len() - len;
-        let n = bytes.len().min(rem);
-        g.buf[len..len + n].copy_from_slice(&bytes[..n]);
-        g.len = len + n;
-    } else if crate::fb::fbcon_active() && (!crate::klog::is_quiet() || PANIC_MODE.load(Ordering::Relaxed)) {
-        // Flush any partial buffered line before emitting a section header
-        if g.fb_line_len > 0 {
-            let n = g.fb_line_len;
-            g.fb_line_len = 0;
-            crate::fb::fbcon_write(&g.fb_line[..n]);
-            crate::fb::fbcon_write(b"\r\n");
+    let need_wake = {
+        let mut g = LOCK.lock();
+        let bytes = plain.as_bytes();
+        for &b in bytes {
+            if b == b'\n' { g.tx_byte(b'\r'); }
+            g.tx_byte(b);
         }
-        crate::fb::fbcon_write(styled_fbcon.as_bytes());
-    }
+        ring_append(bytes);
+        if g.active {
+            let len = g.len;
+            let rem = g.buf.len() - len;
+            let n = bytes.len().min(rem);
+            g.buf[len..len + n].copy_from_slice(&bytes[..n]);
+            g.len = len + n;
+        } else if crate::fb::fbcon_active() && (!crate::klog::is_quiet() || PANIC_MODE.load(Ordering::Relaxed)) {
+            // Flush any partial buffered line before emitting a section header
+            if g.fb_line_len > 0 {
+                let n = g.fb_line_len;
+                g.fb_line_len = 0;
+                crate::fb::fbcon_write(&g.fb_line[..n]);
+                crate::fb::fbcon_write(b"\r\n");
+            }
+            crate::fb::fbcon_write(styled_fbcon.as_bytes());
+        }
+        g.finish_tx()
+    };
+    if need_wake { wake_tx(); }
 }
 
 struct Con<'a>(&'a mut EarlyBuf);
@@ -266,8 +416,8 @@ impl Write for Con<'_> {
         let bytes = s.as_bytes();
         for (i, &b) in bytes.iter().enumerate() {
             if b == b'\n' {
-                putb(b'\r');
-                putb(b'\n');
+                self.0.tx_byte(b'\r');
+                self.0.tx_byte(b'\n');
                 let chunk = &bytes[start..i];
                 if self.0.active {
                     let rem = self.0.buf.len() - self.0.len;
@@ -286,7 +436,7 @@ impl Write for Con<'_> {
                 }
                 start = i + 1;
             } else {
-                putb(b);
+                self.0.tx_byte(b);
             }
         }
         if start < bytes.len() {
@@ -311,11 +461,16 @@ impl Write for Con<'_> {
 }
 
 pub fn _print(args: fmt::Arguments) {
-    let mut g = LOCK.lock();
-    let _ = Con(&mut g).write_fmt(args);
+    let need_wake = {
+        let mut g = LOCK.lock();
+        let _ = Con(&mut g).write_fmt(args);
+        g.finish_tx()
+    };
+    if need_wake { wake_tx(); }
 }
 pub unsafe fn force_unlock() {
     PANIC_MODE.store(true, Ordering::Release);
+    TX_ASYNC.store(false, Ordering::Release);
     unsafe { LOCK.force_unlock() }
 }
 

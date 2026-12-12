@@ -15,6 +15,7 @@ fn shutdown_devices() {
     let panicking = PANICKING.load(core::sync::atomic::Ordering::Relaxed);
     if !panicking { crate::fs::ext4::sync_all(true); }
     crate::nvme::shutdown(panicking);
+    crate::console::flush_serial();
 }
 
 pub fn init(rsdp: u64) {

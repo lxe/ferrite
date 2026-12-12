@@ -385,6 +385,13 @@ impl TmpDir {
         e.insert(name.to_vec(), i);
         self.len.store(e.by_name.len(), Ordering::Relaxed);
     }
+    /// Remove any entry (file, symlink, or populated subtree) from a kernel-managed tmpfs dir.
+    pub fn remove_entry(&self, name: &[u8]) {
+        let _vfs = super::VFS_BRLOCK.write();
+        let e = unsafe { self.entries_mut() };
+        e.remove(name);
+        self.len.store(e.by_name.len(), Ordering::Relaxed);
+    }
     fn touch(&self) { let t = now_ts(); let mut m = self.meta.write(); m.mtime = t; m.ctime = t; }
     /// Walk a clean relative sub-path of `TmpDir`s under ONE per-CPU `VFS_BRLOCK.read()`
     /// guard — zero intermediate `Arc` refcount bumps, zero `MOUNTS` locks, and zero

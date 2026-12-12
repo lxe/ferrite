@@ -527,6 +527,7 @@ pub fn execute() -> KResult<i64> {
     crate::fs::ext4::sync_all(true);
     crate::nvme::shutdown(false);
     crate::pci::quiesce_all();
+    crate::console::flush_serial();
     crate::arch::cpu::irq_disable();
     crate::arch::smp::stop_other_cpus();
     crate::irq::quiesce_all();
