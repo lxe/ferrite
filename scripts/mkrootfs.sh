@@ -59,8 +59,10 @@ sudo install -D -m 644 user/rootfs/theme/index.theme "$D/usr/share/themes/Ferrit
 sudo install -D -m 644 user/rootfs/theme/gtk-3.0/gtk.css "$D/usr/share/themes/Ferrite-Dark/gtk-3.0/gtk.css"
 sudo install -D -m 644 user/rootfs/labwc/themerc "$D/usr/share/themes/Ferrite-Dark/openbox-3/themerc"
 sudo install -D -m 644 user/rootfs/icons/Ferrite-Icons/index.theme "$D/usr/share/icons/Ferrite-Icons/index.theme"
-sudo install -d -m 755 "$D/usr/share/icons/Ferrite-Icons/symbolic/actions"
+sudo install -d -m 755 "$D/usr/share/icons/Ferrite-Icons/symbolic/actions" "$D/usr/share/icons/Ferrite-Icons/scalable/apps"
 sudo install -m 644 user/rootfs/icons/Ferrite-Icons/symbolic/actions/*.svg "$D/usr/share/icons/Ferrite-Icons/symbolic/actions/"
+sudo install -m 644 user/rootfs/icons/Ferrite-Icons/scalable/apps/*.svg "$D/usr/share/icons/Ferrite-Icons/scalable/apps/"
+[ -r user/rootfs/wallpaper.png ] && sudo install -D -m 644 user/rootfs/wallpaper.png "$D/usr/share/ferrite/wallpaper.png"
 sudo install -D -m 644 user/rootfs/theme/gtk-3.0/settings.ini "$D/etc/gtk-3.0/settings.ini"
 if command -v wayland-scanner >/dev/null 2>&1 && pkg-config --exists wayland-client pangocairo cairo 2>/dev/null; then
   BAR_TMP=$(mktemp -d)

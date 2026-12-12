@@ -20,7 +20,9 @@ FUZZEL_CFG="$TARGET_HOME/.config/fuzzel"
 FOOT_CFG="$TARGET_HOME/.config/foot"
 
 mkdir -p "$BIN_DIR" "$APP_DIR" "$THEME_DIR/gtk-3.0" "$THEME_DIR/openbox-3" \
-         "$ICON_DIR/symbolic/actions" "$GTK3_CFG" "$LABWC_CFG" "$FUZZEL_CFG" "$FOOT_CFG"
+         "$ICON_DIR/symbolic/actions" "$ICON_DIR/scalable/apps" \
+         "$TARGET_HOME/.local/share/ferrite" \
+         "$GTK3_CFG" "$LABWC_CFG" "$FUZZEL_CFG" "$FOOT_CFG"
 
 # 1. Build & install native Rust apps into ~/.local/bin
 if [ -r "$REPO_ROOT/user/settings/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
@@ -64,6 +66,8 @@ install -m 644 "$REPO_ROOT/user/rootfs/theme/gtk-3.0/gtk.css" "$THEME_DIR/gtk-3.
 install -m 644 "$REPO_ROOT/user/rootfs/labwc/themerc" "$THEME_DIR/openbox-3/themerc"
 install -m 644 "$REPO_ROOT/user/rootfs/icons/Ferrite-Icons/index.theme" "$ICON_DIR/index.theme"
 install -m 644 "$REPO_ROOT/user/rootfs/icons/Ferrite-Icons/symbolic/actions/"*.svg "$ICON_DIR/symbolic/actions/"
+install -m 644 "$REPO_ROOT/user/rootfs/icons/Ferrite-Icons/scalable/apps/"*.svg "$ICON_DIR/scalable/apps/"
+[ -r "$REPO_ROOT/user/rootfs/wallpaper.png" ] && install -m 644 "$REPO_ROOT/user/rootfs/wallpaper.png" "$TARGET_HOME/.local/share/ferrite/wallpaper.png"
 install -m 644 "$REPO_ROOT/user/rootfs/theme/gtk-3.0/settings.ini" "$GTK3_CFG/settings.ini"
 
 # 5. XDG desktop entries (~/.local/share/applications)

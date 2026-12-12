@@ -18,7 +18,18 @@ if command -v wlr-randr >/dev/null 2>&1; then
   fi
 fi
 
-swaybg -c '#0e1015' >/dev/null 2>&1 &
+WALL=""
+for cand in "$HOME/.local/share/ferrite/wallpaper.png" "/usr/share/ferrite/wallpaper.png"; do
+  if [ -r "$cand" ]; then
+    WALL="$cand"
+    break
+  fi
+done
+if [ -n "$WALL" ]; then
+  swaybg -i "$WALL" -m fill >/dev/null 2>&1 &
+else
+  swaybg -c '#0e1015' >/dev/null 2>&1 &
+fi
 /etc/xdg/labwc/ferrite-bar >/dev/null 2>&1 &
 command -v ferrite-yapyap >/dev/null 2>&1 && ferrite-yapyap autostart >/dev/null 2>&1 &
 foot >/dev/null 2>&1 &

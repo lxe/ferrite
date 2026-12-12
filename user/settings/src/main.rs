@@ -1865,7 +1865,7 @@ fn main() {
         add_class(window, "ferrite-settings");
         let title_c = cstr("Settings");
         gtk_window_set_title(window, title_c.as_ptr());
-        let icon_c = cstr("preferences-system-symbolic");
+        let icon_c = cstr("ferrite-os");
         gtk_window_set_icon_name(window, icon_c.as_ptr());
         gtk_window_set_default_size(window, 900, 640);
         gtk_window_set_resizable(window, 1);
