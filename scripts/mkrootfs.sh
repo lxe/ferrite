@@ -97,6 +97,12 @@ if [ -r user/settings/Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
   sudo install -D -m 755 user/settings/target/x86_64-unknown-linux-gnu/release/ferrite-settings "$D/usr/local/bin/ferrite-settings"
 fi
 sudo install -D -m 755 user/rootfs/bin/ferrite-shot "$D/usr/local/bin/ferrite-shot"
+if [ -r user/rootfs/bin/ferrite-bwrap.c ] && command -v gcc >/dev/null 2>&1; then
+  BWRAP_BIN=$(mktemp)
+  gcc -O2 -Wall -Wextra user/rootfs/bin/ferrite-bwrap.c -o "$BWRAP_BIN"
+  sudo install -D -m 755 "$BWRAP_BIN" "$D/usr/local/bin/bwrap"
+  rm -f "$BWRAP_BIN"
+fi
 sudo install -D -m 644 user/rootfs/applications/ferrite-settings.desktop "$D/usr/share/applications/ferrite-settings.desktop"
 sudo install -D -m 644 user/rootfs/applications/ferrite-shot.desktop "$D/usr/share/applications/ferrite-shot.desktop"
 sudo install -D -m 644 user/rootfs/fonts-local.conf "$D/etc/fonts/local.conf"

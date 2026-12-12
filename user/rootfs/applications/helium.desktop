@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Helium
+GenericName=Web Browser
+Comment=Hardware-accelerated web browser
+Exec=helium-ferrite %U
+Icon=ferrite-browser
+Terminal=false
+Categories=Network;WebBrowser;
+Keywords=web;browser;chromium;helium;internet;

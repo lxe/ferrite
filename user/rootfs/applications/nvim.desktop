@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Neovim
+GenericName=Text Editor
+Comment=Edit code and text files
+Exec=foot nvim %F
+Icon=ferrite-editor
+Terminal=false
+Categories=Development;TextEditor;
+Keywords=vim;nvim;editor;code;

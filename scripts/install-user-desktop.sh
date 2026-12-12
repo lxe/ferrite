@@ -38,8 +38,12 @@ if [ -r "$REPO_ROOT/user/yapyap/Cargo.toml" ] && command -v cargo >/dev/null 2>&
   ln -sf ferrite-yapyap "$BIN_DIR/yapyap"
 fi
 
-# 2. Screenshot helper script
+# 2. Screenshot helper script & bwrap passthrough shim (for gdk-pixbuf/glycin on Ferrite OS)
 install -m 755 "$REPO_ROOT/user/rootfs/bin/ferrite-shot" "$BIN_DIR/ferrite-shot"
+if [ -r "$REPO_ROOT/user/rootfs/bin/ferrite-bwrap.c" ] && command -v gcc >/dev/null 2>&1; then
+  gcc -O2 -Wall -Wextra "$REPO_ROOT/user/rootfs/bin/ferrite-bwrap.c" -o "$BIN_DIR/bwrap"
+  chmod 755 "$BIN_DIR/bwrap"
+fi
 
 # 3. Native fractional-scale Wayland shortcut bar (if wayland-scanner + pangocairo available)
 if command -v wayland-scanner >/dev/null 2>&1 && pkg-config --exists wayland-client pangocairo cairo 2>/dev/null; then
@@ -71,8 +75,7 @@ install -m 644 "$REPO_ROOT/user/rootfs/icons/Ferrite-Icons/scalable/apps/"*.svg 
 install -m 644 "$REPO_ROOT/user/rootfs/theme/gtk-3.0/settings.ini" "$GTK3_CFG/settings.ini"
 
 # 5. XDG desktop entries (~/.local/share/applications)
-install -m 644 "$REPO_ROOT/user/rootfs/applications/ferrite-settings.desktop" "$APP_DIR/ferrite-settings.desktop"
-install -m 644 "$REPO_ROOT/user/rootfs/applications/ferrite-shot.desktop" "$APP_DIR/ferrite-shot.desktop"
+install -m 644 "$REPO_ROOT/user/rootfs/applications/"*.desktop "$APP_DIR/"
 
 # 6. User-local labwc, fuzzel, and foot configs
 install -m 644 "$REPO_ROOT/user/rootfs/labwc/rc.xml" "$LABWC_CFG/rc.xml"

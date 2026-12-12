@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal
+GenericName=Foot Terminal
+Comment=Fast Wayland terminal emulator
+Exec=foot
+Icon=ferrite-terminal
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;zsh;foot;

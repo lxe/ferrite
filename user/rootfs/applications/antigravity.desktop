@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Antigravity
+GenericName=AI Coding Agent
+Comment=Launch Antigravity
+Exec=antigravity %F
+Icon=ferrite-antigravity
+Terminal=false
+Categories=Development;IDE;
+Keywords=ai;agent;code;agy;antigravity;

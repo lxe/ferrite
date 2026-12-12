@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=System Monitor
+GenericName=Resource Monitor
+Comment=Monitor CPU, temperatures, memory, disk, and network
+Exec=foot btop
+Icon=ferrite-monitor
+Terminal=false
+Categories=System;Monitor;
+Keywords=btop;top;cpu;temp;memory;processes;

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+GenericName=File Manager
+Comment=Browse files and folders
+Exec=thunar %F
+Icon=ferrite-files
+Terminal=false
+Categories=System;FileManager;
+Keywords=files;folders;directory;thunar;
