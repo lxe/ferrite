@@ -245,6 +245,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         141 => sys_setpriority(i(f.rdi), i(f.rsi), i(f.rdx)),
         142..=148 => sys_sched_misc(nr, args(f)),
         149 | 150 | 151 | 152 => Ok(0), // mlock family
+        155 => sys_pivot_root(f.rdi, f.rsi),
         157 => sys_prctl(f.rdi as u32, f.rsi, f.rdx, f.r10, f.r8),
         158 => sys_arch_prctl(f.rdi as u32, f.rsi),
         160 => sys_prlimit(0, f.rdi as u32, f.rsi, 0),
@@ -336,8 +337,10 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         434 => sys_pidfd_open(i(f.rdi), f.rsi as u32),
         435 => sys_clone3(f, f.rdi, f.rsi as usize),
         436 => sys_close_range(f.rdi as u32, f.rsi as u32, f.rdx as u32),
+        437 => sys_openat2(i(f.rdi), f.rsi, f.rdx, f.r10 as usize),
         439 => sys_faccessat(i(f.rdi), f.rsi, f.rdx as u32, f.r10 as u32),
         441 => sys_epoll_pwait2(i(f.rdi), f.rsi, i(f.rdx), f.r10, f.r8),
+        442 => sys_mount_setattr(i(f.rdi), f.rsi, f.rdx as u32, f.r10, f.r8 as usize),
         452 => sys_fchmodat2(i(f.rdi), f.rsi, f.rdx as u32, f.r10 as u32),
         _ => {
             if STRACE.load(core::sync::atomic::Ordering::Relaxed) { crate::println!("[ferrite] unimplemented syscall {} from pid {}", nr, task::current().pid()); }

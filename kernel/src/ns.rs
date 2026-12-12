@@ -110,6 +110,9 @@ impl UserNs {
         if parent.level >= MAX_NS_DEPTH {
             return Err(Errno(87)); // EUSERS
         }
+        // Linux `kernel/user_namespace.c` (`create_user_ns`): child inherits parent's
+        // `USERNS_SETGROUPS_ALLOWED` flag (once denied, descendants stay denied).
+        let parent_denied = !parent.setgroups_allowed();
         Ok(Arc::new(Self {
             id: alloc_ns_id(),
             level: parent.level + 1,
@@ -127,7 +130,7 @@ impl UserNs {
             gid_fast_cnt: AtomicU32::new(0),
             uid_map: SpinLock::new(None),
             gid_map: SpinLock::new(None),
-            setgroups_denied: AtomicBool::new(false),
+            setgroups_denied: AtomicBool::new(parent_denied),
         }))
     }
 

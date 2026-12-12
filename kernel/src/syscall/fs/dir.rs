@@ -148,6 +148,9 @@ pub fn sys_mkdirat(dirfd: i32, path: u64, mode: u32) -> R {
     let p = path_arg(path)?;
     let (d, _, name) = fs::resolve_parent(start_at(dirfd, &p)?, &p)?;
     if name.is_empty() || name == b"." || name == b".." { return Err(EEXIST) }
+    // Linux `fs/namei.c` (`do_mkdirat`): existing entry returns `EEXIST` before
+    // checking parent write permission (`EACCES`) or read-only fs (`EROFS`).
+    if d.lookup(&name).is_ok() { return Err(EEXIST) }
     check_dir_write(&d)?;
     let um = current().umask();
     d.create(&name, S_IFDIR | (mode & ALLPERMS & !um), 0)?;
@@ -329,5 +332,36 @@ pub fn sys_umount(target: u64, _flags: u32) -> R {
         crate::fs::ext4::sync_all(true);
     }
     fs::umount(&t)?;
+    Ok(0)
+}
+
+pub fn sys_pivot_root(new_root: u64, put_old: u64) -> R {
+    let cur = current();
+    let mnt_ns = cur.ns().mnt_ns.clone();
+    let uns = cur.proc.user_ns();
+    if !crate::ns::ns_capable(&uns, cur.proc.keuid(), cur.proc.cap_eff(), &mnt_ns.user_ns, crate::ns::CAP_SYS_ADMIN) {
+        return Err(EPERM);
+    }
+    let nr = path_arg(new_root)?;
+    let po = path_arg(put_old)?;
+    fs::pivot_root(&nr, &po)?;
+    Ok(0)
+}
+
+/// Linux `mount_setattr(2)` (`struct mount_attr`, 32 bytes): validates target
+/// path/fd and `CAP_SYS_ADMIN` in the mount namespace (used by `bwrap` 0.11+
+/// for `--ro-bind`, `nosuid`, `nodev`, and propagation flags).
+pub fn sys_mount_setattr(dirfd: i32, path: u64, flags: u32, uattr: u64, size: usize) -> R {
+    let cur = current();
+    let mnt_ns = cur.ns().mnt_ns.clone();
+    let uns = cur.proc.user_ns();
+    if !crate::ns::ns_capable(&uns, cur.proc.keuid(), cur.proc.cap_eff(), &mnt_ns.user_ns, crate::ns::CAP_SYS_ADMIN) {
+        return Err(EPERM);
+    }
+    if size < 32 || size > 4096 { return Err(EINVAL) }
+    let mut raw = [0u8; 32];
+    crate::mm::uaccess::copy_from_user(&mut raw, uattr)?;
+    let p = path_arg(path)?;
+    let _ = super::lookup_at(dirfd, &p, flags & (AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW))?;
     Ok(0)
 }

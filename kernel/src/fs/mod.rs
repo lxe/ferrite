@@ -438,12 +438,17 @@ pub fn mount(path: &[u8], root: Arc<dyn Inode>, fstype: &'static str, source: &[
     Ok(())
 }
 pub fn umount(path: &[u8]) -> KResult<()> {
-    let (_, canon) = resolve(None, path, true)?;
+    let (target, canon) = resolve(None, path, true)?;
+    let find_idx = |m: &[Mount]| -> Option<usize> {
+        m.iter()
+            .rposition(|x| x.path == canon)
+            .or_else(|| m.iter().rposition(|x| same(&x.root, &target)))
+    };
     if crate::arch::gdt::current_ptr() != 0 {
         let mnt_ns = crate::task::current().ns().mnt_ns.clone();
         if !mnt_ns.is_init {
             let mut m = mnt_ns.mounts.lock();
-            let i = m.iter().rposition(|x| x.path == canon).ok_or(EINVAL)?;
+            let i = find_idx(&m).ok_or(EINVAL)?;
             m.remove(i);
             return Ok(());
         }
@@ -451,12 +456,78 @@ pub fn umount(path: &[u8]) -> KResult<()> {
     let removed = {
         let _g = VFS_BRLOCK.write();
         let m = unsafe { &mut *MOUNTS.0.get() };
-        let i = m.iter().rposition(|x| x.path == canon).ok_or(EINVAL)?;
+        let i = find_idx(m).ok_or(EINVAL)?;
         let r = m.remove(i);
         publish_mountpoints(m);
         r
     };
     drop(removed);
+    Ok(())
+}
+
+/// Linux `pivot_root(new_root, put_old)`: swap the calling mount namespace's root
+/// to `new_root` and move the old root onto `put_old` (supporting both distinct
+/// paths like `pivot_root("/tmp", "oldroot")` and Linux 3.19+ `pivot_root(".", ".")`).
+pub fn pivot_root(new_root: &[u8], put_old: &[u8]) -> KResult<()> {
+    let cur = crate::task::current();
+    let mnt_ns = cur.ns().mnt_ns.clone();
+    let (new_inode, new_canon) = resolve(None, new_root, true)?;
+    let (old_mp, old_canon) = resolve(None, put_old, true)?;
+    if !new_inode.is_dir() || !old_mp.is_dir() {
+        return Err(ENOTDIR);
+    }
+    let cur_root = cur.root().0;
+    let rebase = |p: &[u8]| -> Option<Vec<u8>> {
+        if new_canon == b"/" {
+            return Some(p.to_vec());
+        }
+        if p == new_canon.as_slice() {
+            return Some(b"/".to_vec());
+        }
+        if p.starts_with(&new_canon) && p.get(new_canon.len()) == Some(&b'/') {
+            return Some(p[new_canon.len()..].to_vec());
+        }
+        None
+    };
+    let old_rebased = if same(&new_inode, &old_mp) {
+        b"/".to_vec()
+    } else {
+        rebase(&old_canon).unwrap_or(old_canon)
+    };
+    if !mnt_ns.is_init {
+        let mut m = mnt_ns.mounts.lock();
+        for ent in m.iter_mut() {
+            if let Some(np) = rebase(&ent.path) {
+                ent.path = np;
+            }
+        }
+        // Only stack old_root onto old_mp when they differ from cur_root
+        if !same(&cur_root, &old_mp) {
+            m.push(Mount {
+                root: cur_root.clone(),
+                mountpoint: old_mp,
+                path: old_rebased,
+                fstype: "oldroot",
+                source: b"oldroot".to_vec(),
+            });
+        }
+    }
+    let fsc = cur.fs.lock().clone();
+    {
+        let mut g = fsc.lock();
+        if same(&g.cwd, &cur_root) || same(&g.cwd, &new_inode) {
+            g.cwd = new_inode.clone();
+            g.cwd_path = b"/".to_vec();
+        }
+        g.root = new_inode;
+        g.root_path = b"/".to_vec();
+        // Linux `current_chrooted()` is false after `pivot_root` because `new_root`
+        // IS the mount namespace root; `bwrap` relies on this before calling a
+        // second `unshare(CLONE_NEWUSER)`. Keep `cur.custom_vfs = true` so VFS walks
+        // honor `g.root` and `mnt_ns`.
+        g.chrooted.store(false, core::sync::atomic::Ordering::Release);
+    }
+    cur.custom_vfs.store(true, core::sync::atomic::Ordering::Release);
     Ok(())
 }
 pub fn mounts_text() -> Vec<u8> {
@@ -558,6 +629,18 @@ fn mounted_on_ns(mnt_ns: Option<&Arc<crate::ns::MountNs>>, i: &Arc<dyn Inode>) -
     }
 }
 
+/// Follow stacked mounts (e.g. a private tmpfs mounted over an existing /tmp mount)
+/// up to a bounded depth to avoid cycles.
+fn follow_mounts_ns(mnt_ns: Option<&Arc<crate::ns::MountNs>>, mut i: Arc<dyn Inode>) -> Arc<dyn Inode> {
+    for _ in 0..16 {
+        match mounted_on_ns(mnt_ns, &i) {
+            Some(r) if !same(&r, &i) => i = r,
+            _ => break,
+        }
+    }
+    i
+}
+
 fn mountpoint_of_ns(mnt_ns: Option<&Arc<crate::ns::MountNs>>, i: &Arc<dyn Inode>) -> Option<Arc<dyn Inode>> {
     match mnt_ns {
         Some(ns) if !ns.is_init => {
@@ -566,6 +649,26 @@ fn mountpoint_of_ns(mnt_ns: Option<&Arc<crate::ns::MountNs>>, i: &Arc<dyn Inode>
         }
         _ => mountpoint_of(i),
     }
+}
+
+/// Resolve flags for `openat2(2)` (`RESOLVE_*` from `<linux/openat2.h>`).
+pub const RESOLVE_NO_XDEV: u64 = 0x01;
+pub const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+pub const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+pub const RESOLVE_BENEATH: u64 = 0x08;
+pub const RESOLVE_IN_ROOT: u64 = 0x10;
+pub const RESOLVE_CACHED: u64 = 0x20;
+
+/// Resolve `path` with optional `openat2` resolve flags and scoped root directory.
+pub fn resolve_at_ex(
+    start: Option<Start>,
+    path: &[u8],
+    follow: bool,
+    root_override: Option<Arc<dyn Inode>>,
+    resolve_flags: u64,
+) -> KResult<(Arc<dyn Inode>, Vec<u8>)> {
+    let _p = crate::prof::span(crate::prof::P::VfsResolve);
+    resolve_depth_ex(start, path, follow, true, root_override, resolve_flags)
 }
 
 /// Resolve `path`. Returns the inode and its canonical absolute path.
@@ -657,7 +760,12 @@ pub fn resolve_small(start: Option<Start>, path: &[u8], follow: bool) -> KResult
             if comp.len() > 255 { return Err(ENAMETOOLONG) }
             if !cur.is_dir() { return Err(ENOTDIR) }
             let mut next = cur.lookup(comp)?;
-            if let Some(r) = mounted_on(&next) { next = r; }
+            for _ in 0..16 {
+                match mounted_on(&next) {
+                    Some(r) if !same(&r, &next) => next = r,
+                    _ => break,
+                }
+            }
             let at_end = end == rest.len();
             if next.kind() == S_IFLNK && (!at_end || follow) { clean = false; break }
             cur = next;
@@ -675,16 +783,42 @@ pub fn resolve_small(start: Option<Start>, path: &[u8], follow: bool) -> KResult
 /// kernel stack regardless of symlink nesting depth (up to 40 hops), preventing
 /// symlink-loop kernel stack overflow.
 fn resolve_depth(start: Option<Start>, path: &[u8], follow: bool, _depth: u32, want_path: bool) -> KResult<(Arc<dyn Inode>, Vec<u8>)> {
+    resolve_depth_ex(start, path, follow, want_path, None, 0)
+}
+
+fn resolve_depth_ex(
+    start: Option<Start>,
+    path: &[u8],
+    follow: bool,
+    want_path: bool,
+    root_override: Option<Arc<dyn Inode>>,
+    resolve_flags: u64,
+) -> KResult<(Arc<dyn Inode>, Vec<u8>)> {
     if path.is_empty() { return Err(ENOENT) }
+    let in_root = (resolve_flags & RESOLVE_IN_ROOT) != 0;
+    let beneath = (resolve_flags & RESOLVE_BENEATH) != 0;
+    let no_symlinks = (resolve_flags & RESOLVE_NO_SYMLINKS) != 0;
+    let no_magiclinks = (resolve_flags & RESOLVE_NO_MAGICLINKS) != 0;
+    if beneath && path[0] == b'/' { return Err(EXDEV) }
     let custom = cur_has_custom_vfs();
-    let (root, mnt_ns) = if custom {
+    let (proc_root, mnt_ns) = if custom {
         let cur_t = crate::task::current();
         (cur_t.root().0, Some(cur_t.ns().mnt_ns.clone()))
     } else {
         (ROOT.get().clone(), None)
     };
-    let (mut cur, mut cpath) = if path[0] == b'/' {
-        (root.clone(), if want_path { let mut v = Vec::with_capacity(path.len() + 1); v.push(b'/'); v } else { Vec::new() })
+    let root = root_override.unwrap_or(proc_root);
+    let (mut cur, mut cpath) = if in_root {
+        let base_path = match &start {
+            Some(s) if want_path => s.path.clone(),
+            _ if want_path => b"/".to_vec(),
+            _ => Vec::new(),
+        };
+        let start_root = follow_mounts_ns(mnt_ns.as_ref(), root.clone());
+        (start_root, base_path)
+    } else if path[0] == b'/' {
+        let start_root = follow_mounts_ns(mnt_ns.as_ref(), root.clone());
+        (start_root, if want_path { let mut v = Vec::with_capacity(path.len() + 1); v.push(b'/'); v } else { Vec::new() })
     } else {
         match start {
             Some(s) => (s.inode, if want_path { s.path } else { Vec::new() }),
@@ -745,31 +879,37 @@ fn resolve_depth(start: Option<Start>, path: &[u8], follow: bool, _depth: u32, w
         if !cur.is_dir() { return Err(ENOTDIR) }
         if comp == b"." { continue }
         if comp == b".." {
-            if same(&cur, &root) { continue }
+            if same(&cur, &root) {
+                if beneath { return Err(EXDEV) }
+                continue;
+            }
             let mut c = cur.clone();
             while let Some(mp) = mountpoint_of_ns(mnt_ns.as_ref(), &c) {
                 if same(&mp, &c) { break }
                 c = mp;
             }
-            cur = c.parent().unwrap_or_else(|| ROOT.get().clone());
+            cur = c.parent().unwrap_or_else(|| root.clone());
             if want_path { if let Some(p) = cpath.iter().rposition(|&b| b == b'/') { cpath.truncate(p.max(1)); } }
             continue;
         }
         if comp.len() > 255 { return Err(ENAMETOOLONG) }
-        let mut next = cur.lookup(comp)?;
-        if let Some(r) = mounted_on_ns(mnt_ns.as_ref(), &next) { next = r; }
+        let next = cur.lookup(comp)?;
+        let next = follow_mounts_ns(mnt_ns.as_ref(), next);
         let must_follow = has_more_in_cur || has_more_outer || has_more_slashes || follow;
         if next.kind() == S_IFLNK && must_follow {
+            if no_symlinks { return Err(ELOOP) }
             // Magic procfs links (/proc/pid/fd/N and /proc/pid/ns/*) jump directly to
             // their target inode rather than re-walking their display readlink string.
             if let Some(fdl) = next.as_any().downcast_ref::<proc::FdLink>() {
-                cur = fdl.file.inode.clone();
+                if no_magiclinks { return Err(ELOOP) }
+                cur = follow_mounts_ns(mnt_ns.as_ref(), fdl.file.inode.clone());
                 if want_path {
                     cpath = fdl.file.path.to_vec();
                 }
                 continue;
             }
             if let Some(nsl) = next.as_any().downcast_ref::<proc::NsLink>() {
+                if no_magiclinks { return Err(ELOOP) }
                 cur = nsl.target_inode();
                 if want_path {
                     if cpath.len() > 1 { cpath.push(b'/'); }
@@ -786,7 +926,8 @@ fn resolve_depth(start: Option<Start>, path: &[u8], follow: bool, _depth: u32, w
                 if prev.1 < prev.0.len() { owned_stack.push(prev); }
             }
             if target[0] == b'/' {
-                cur = root.clone();
+                if beneath { return Err(EXDEV) }
+                cur = follow_mounts_ns(mnt_ns.as_ref(), root.clone());
                 if want_path { cpath.clear(); cpath.push(b'/'); }
             }
             if !has_more_in_cur && !has_more_outer && target.ends_with(b"/") {

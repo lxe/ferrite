@@ -17,7 +17,7 @@ use crate::uapi::fs::{
     R_OK, W_OK,
 };
 use crate::uapi::ioctl::TIOCSCTTY;
-use super::{check_dir_write, start_at};
+use super::{check_dir_write, file, start_at};
 use crate::syscall::R;
 
 pub fn sys_openat(dirfd: i32, path: u64, flags: u32, mode: u32) -> R {
@@ -26,6 +26,89 @@ pub fn sys_openat(dirfd: i32, path: u64, flags: u32, mode: u32) -> R {
     let f = open_path(dirfd, &p, flags, mode)?;
     let fd = current().fdt().lock().alloc(f, flags & O_CLOEXEC != 0)?;
     Ok(fd as i64)
+}
+
+/// Linux `openat2(2)` (`struct open_how { u64 flags, mode, resolve }`, 24 bytes).
+pub fn sys_openat2(dirfd: i32, path: u64, how_ptr: u64, size: usize) -> R {
+    if size < 24 || size > 4096 { return Err(EINVAL) }
+    let mut raw = [0u8; 24];
+    uaccess::copy_from_user(&mut raw, how_ptr)?;
+    let flags_u64 = u64::from_le_bytes([raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]]);
+    let mode_u64 = u64::from_le_bytes([raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]]);
+    let resolve = u64::from_le_bytes([raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23]]);
+    // Extra trailing bytes (if size > 24) must be zeroed per Linux copy_struct_from_user.
+    if size > 24 {
+        let mut extra = alloc::vec![0u8; size - 24];
+        uaccess::copy_from_user(&mut extra, how_ptr + 24)?;
+        if extra.iter().any(|&b| b != 0) { return Err(E2BIG) }
+    }
+    let valid_resolve = fs::RESOLVE_NO_XDEV
+        | fs::RESOLVE_NO_MAGICLINKS
+        | fs::RESOLVE_NO_SYMLINKS
+        | fs::RESOLVE_BENEATH
+        | fs::RESOLVE_IN_ROOT
+        | fs::RESOLVE_CACHED;
+    if resolve & !valid_resolve != 0 { return Err(EINVAL) }
+    let flags = flags_u64 as u32;
+    if flags & (O_CREAT | O_TMPFILE_BIT) == 0 && mode_u64 != 0 { return Err(EINVAL) }
+    if mode_u64 & !0o7777 != 0 { return Err(EINVAL) }
+    let mut storage = core::mem::MaybeUninit::<[u8; 256]>::uninit();
+    let p = uaccess::read_cstr_into(path, PATH_MAX, &mut storage)?;
+    let f = if resolve & (fs::RESOLVE_IN_ROOT | fs::RESOLVE_BENEATH | fs::RESOLVE_NO_SYMLINKS | fs::RESOLVE_NO_MAGICLINKS) != 0
+        && flags & O_CREAT == 0
+    {
+        open_path_resolve(dirfd, &p, flags, resolve)?
+    } else {
+        open_path(dirfd, &p, flags, mode_u64 as u32)?
+    };
+    let fd = current().fdt().lock().alloc(f, flags & O_CLOEXEC != 0)?;
+    Ok(fd as i64)
+}
+
+fn open_path_resolve(dirfd: i32, p: &[u8], flags: u32, resolve: u64) -> KResult<Arc<File>> {
+    if p.is_empty() { return Err(ENOENT) }
+    let follow = flags & O_NOFOLLOW == 0;
+    let scoped = (resolve & (fs::RESOLVE_IN_ROOT | fs::RESOLVE_BENEATH)) != 0;
+    let (start, root_override) = if scoped {
+        let (base_inode, base_path) = if dirfd == AT_FDCWD {
+            current().cwd()
+        } else {
+            let f = file(dirfd)?;
+            if !f.inode.is_dir() { return Err(ENOTDIR) }
+            (f.inode.clone(), f.path.to_vec())
+        };
+        (Some(Start { inode: base_inode.clone(), path: base_path }), Some(base_inode))
+    } else {
+        (start_at(dirfd, p)?, None)
+    };
+    let (inode, canon_vec) = fs::resolve_at_ex(start, p, follow, root_override, resolve)?;
+    let canon: SmallPath = canon_vec.into();
+    let m = inode.kind();
+    if m == S_IFLNK && flags & O_PATH == 0 { return Err(ELOOP) }
+    if flags & O_DIRECTORY != 0 && m != S_IFDIR { return Err(ENOTDIR) }
+    let acc = flags & O_ACCMODE;
+    if m == S_IFDIR && (acc != O_RDONLY || flags & O_CREAT != 0) && flags & O_PATH == 0 {
+        return Err(EISDIR);
+    }
+    if flags & O_PATH != 0 { return File::new(inode, flags, canon) }
+    if current().proc.keuid() != 0 {
+        let st = inode.stat();
+        let bits = current().proc.perm_bits(st.uid, st.gid, st.mode, false);
+        if (acc != O_WRONLY && bits & R_OK == 0) || (acc != O_RDONLY && bits & W_OK == 0) {
+            return Err(EACCES);
+        }
+    }
+    if m == S_IFREG {
+        let f = File::new_reg(inode, flags, canon)?;
+        if flags & O_TRUNC != 0 && acc != O_RDONLY { f.inode.truncate(0)?; }
+        return Ok(f);
+    }
+    if let Some(l) = inode.as_any().downcast_ref::<fs::proc::FdLink>() {
+        if resolve & fs::RESOLVE_NO_MAGICLINKS != 0 { return Err(ELOOP) }
+        return File::new(l.file.inode.clone(), flags, l.file.path.clone());
+    }
+    let target = match inode.clone().open_target() { Some(r) => r?, None => inode };
+    File::new(target, flags, canon)
 }
 
 pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<File>> {

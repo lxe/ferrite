@@ -22,8 +22,8 @@ pub use crate::uapi::fs::{AT_EMPTY_PATH, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW};
 
 pub use dir::{
     set_devtmpfs, sys_chdir, sys_chroot, sys_fchdir, sys_getcwd, sys_getdents, sys_linkat,
-    sys_mkdirat, sys_mknodat, sys_mount, sys_readlinkat, sys_renameat2, sys_symlinkat,
-    sys_umount, sys_unlinkat,
+    sys_mkdirat, sys_mknodat, sys_mount, sys_mount_setattr, sys_pivot_root, sys_readlinkat,
+    sys_renameat2, sys_symlinkat, sys_umount, sys_unlinkat,
 };
 pub use fd::{sys_fcntl, sys_flock, sys_ioctl};
 pub use io::{
@@ -31,7 +31,8 @@ pub use io::{
     sys_write, sys_writev,
 };
 pub use open::{
-    sys_close, sys_close_range, sys_dup, sys_dup3, sys_memfd_create, sys_openat, sys_pipe2,
+    sys_close, sys_close_range, sys_dup, sys_dup3, sys_memfd_create, sys_openat, sys_openat2,
+    sys_pipe2,
 };
 pub use stat::{
     sys_faccessat, sys_fallocate, sys_fchmod, sys_fchmodat, sys_fchmodat2, sys_fchown,
