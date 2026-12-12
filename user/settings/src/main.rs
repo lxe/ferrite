@@ -33,7 +33,7 @@ window.ferrite-settings.background {
 }
 
 .sh-right-pane {
-  background-color: #15171d;
+  background-color: transparent;
 }
 
 .sh-shortcut-key {
@@ -63,8 +63,7 @@ window.ferrite-settings.background {
 }
 
 .sh-rail {
-  background-color: #101218;
-  border-right: 1px solid rgba(255, 255, 255, 0.055);
+  background-color: transparent;
 }
 
 .sh-search-wrap {
@@ -180,8 +179,7 @@ list.sh-nav-list > row.sh-nav-row:selected:focus {
 .sh-rail-footer {
   min-height: 56px;
   padding: 0 18px;
-  background-color: #101218;
-  border-top: 1px solid rgba(255, 255, 255, 0.055);
+  background-color: transparent;
 }
 
 .sh-brand-title {
@@ -197,7 +195,7 @@ list.sh-nav-list > row.sh-nav-row:selected:focus {
 
 .sh-pane-header {
   padding: 18px 26px 12px 32px;
-  background-color: #15171d;
+  background-color: transparent;
 }
 
 .sh-pane-title {
@@ -335,8 +333,7 @@ list.sh-nav-list > row.sh-nav-row:selected:focus {
 .sh-status-bar {
   min-height: 56px;
   padding: 0 28px 0 32px;
-  background-color: #101218;
-  border-top: 1px solid rgba(255, 255, 255, 0.055);
+  background-color: transparent;
 }
 
 .sh-seg-track {
@@ -871,6 +868,7 @@ fn update_footer_cta(app: &mut App, page_id: &'static str) {
     app.active_page = page_id;
     unsafe {
         gtk_widget_set_visible(app.footer_bar, if page_has_save_cta(page_id) { 1 } else { 0 });
+        gtk_widget_queue_draw(app.window);
     }
 }
 
@@ -1683,6 +1681,9 @@ extern "C" fn on_yy_daemon_toggled(sw: *mut c_void, _pspec: *mut c_void, data: *
         return;
     }
     let want_on = unsafe { gtk_switch_get_active(sw) } != 0;
+    if yapyap::daemon_pid().is_some() == want_on {
+        return;
+    }
     if want_on {
         collect_yapyap_from_ui(app);
         let _ = yapyap::save_config(&app.yy_cfg);
@@ -1971,7 +1972,6 @@ fn main() {
 
         // Borderless clean split-pane squircle layout with soft drop shadow
         let root_h = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-        attach_window_squircle(window, root_h);
         gtk_container_add(window, root_h);
 
         // ---- Left 240px Navigation Rail ----
@@ -2782,6 +2782,7 @@ fn main() {
         gtk_widget_set_no_show_all(footer_bar, 1);
         gtk_widget_set_visible(footer_bar, 0);
         gtk_box_pack_end(right_v, footer_bar, 0, 0, 0);
+        attach_window_squircle(window, root_h, rail, footer_bar);
 
         // Allocate state
         let app_ptr = Box::into_raw(Box::new(App {
@@ -2940,12 +2941,12 @@ fn main() {
         refresh_sound(app_ref);
         refresh_yapyap_state(app_ref);
         refresh_sensors(app_ref);
-        select_page(app_ref, &initial_page);
 
         g_timeout_add(1100, on_slow_poll, app_void);
         g_timeout_add(60, on_mic_meter_tick, app_void);
 
         gtk_widget_show_all(window);
+        select_page(app_ref, &initial_page);
         gtk_main();
 
         drop(Box::from_raw(app_ptr));
