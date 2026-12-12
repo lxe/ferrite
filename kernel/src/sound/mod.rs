@@ -56,7 +56,10 @@ pub struct Card {
 static CARDS: SpinLock<Vec<Arc<Card>>> = SpinLock::new(Vec::new());
 pub fn card(n: u32) -> Option<Arc<Card>> { CARDS.lock().iter().find(|c| c.number == n).cloned() }
 pub fn cards_snapshot() -> Vec<Arc<Card>> { CARDS.lock().clone() }
-pub fn next_card_number() -> u32 { CARDS.lock().len() as u32 }
+pub fn next_card_number() -> u32 {
+    let cs = CARDS.lock();
+    (0..32u32).find(|&n| !cs.iter().any(|c| c.number == n)).unwrap_or(cs.len() as u32)
+}
 
 /// snd_card_set_id from the short name: its last word, letters and digits only.
 pub fn card_id_from_name(name: &str) -> String {
@@ -117,7 +120,10 @@ pub fn register_card(card: Card) {
     };
     if first { crate::fs::dev::register_chrdev(MAJOR, "alsa", open); }
     let n = card.number as u64;
-    let mk = |name: String, minor: u64| { let _ = crate::fs::dev::mknod(name.as_bytes(), S_IFCHR | 0o666, crate::fs::dev::mkdev(MAJOR, minor)); };
+    let mk = |name: String, minor: u64| {
+        let _ = crate::fs::dev::unlink(name.as_bytes());
+        let _ = crate::fs::dev::mknod(name.as_bytes(), S_IFCHR | 0o666, crate::fs::dev::mkdev(MAJOR, minor));
+    };
     mk(format!("snd/controlC{}", n), n * 32 + MINOR_CONTROL);
     for p in &card.pcms {
         // static minors give each direction 8 devices; more would collide
@@ -126,6 +132,33 @@ pub fn register_card(card: Card) {
         if !p.streams[CAPTURE].is_empty() { mk(format!("snd/pcmC{}D{}c", n, p.device), n * 32 + MINOR_PCM_CAPTURE + p.device as u64); }
     }
     procfs(&card, first);
+}
+
+/// Remove a hot-unplugged card: wake/disconnect all substreams, unlink `/dev/snd/*` and `/proc/asound/card<n>`.
+pub fn unregister_card(card_no: u32) {
+    let removed = {
+        let mut cs = CARDS.lock();
+        cs.iter().position(|c| c.number == card_no).map(|i| cs.remove(i))
+    };
+    let Some(card) = removed else { return };
+    let n = card.number;
+    let _ = crate::fs::dev::unlink(format!("snd/controlC{}", n).as_bytes());
+    for p in &card.pcms {
+        for sub in &p.streams[PLAYBACK] { sub.disconnect(); }
+        for sub in &p.streams[CAPTURE] { sub.disconnect(); }
+        if p.device < 8 {
+            if !p.streams[PLAYBACK].is_empty() {
+                let _ = crate::fs::dev::unlink(format!("snd/pcmC{}D{}p", n, p.device).as_bytes());
+            }
+            if !p.streams[CAPTURE].is_empty() {
+                let _ = crate::fs::dev::unlink(format!("snd/pcmC{}D{}c", n, p.device).as_bytes());
+            }
+        }
+    }
+    if let Some(root) = ASOUND.try_get() {
+        root.remove_entry(format!("card{}", n).as_bytes());
+        root.remove_entry(card.id.as_bytes());
+    }
 }
 
 // ---------------- /proc/asound ----------------

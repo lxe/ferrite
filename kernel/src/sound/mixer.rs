@@ -80,6 +80,41 @@ static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
 static TARGET_OVERRIDE: SpinLock<Option<(u32, u32)>> = SpinLock::new(None);
 /// Generation bumped whenever `/proc/asound/mix_target` changes so the worker re-targets.
 static TARGET_GEN: AtomicUsize = AtomicUsize::new(0);
+/// Master playback volume (`0..=100` percent) and mute flag for `FerriteMix`.
+static MASTER_VOL: AtomicUsize = AtomicUsize::new(100);
+static MASTER_MUTED: AtomicBool = AtomicBool::new(false);
+
+pub fn master_volume() -> u32 {
+    MASTER_VOL.load(Ordering::Acquire).min(100) as u32
+}
+
+pub fn set_master_volume(pct: u32) {
+    MASTER_VOL.store(pct.min(100) as usize, Ordering::Release);
+}
+
+pub fn master_muted() -> bool {
+    MASTER_MUTED.load(Ordering::Acquire)
+}
+
+pub fn set_master_muted(muted: bool) {
+    MASTER_MUTED.store(muted, Ordering::Release);
+}
+
+/// Convert master percentage (`0..=100`) and mute flag to Q16 linear gain (`0..=65536`)
+/// using a natural perceptual quadratic taper (`(pct/100)^2`).
+fn master_gain_q16() -> u32 {
+    if MASTER_MUTED.load(Ordering::Acquire) {
+        return 0;
+    }
+    let pct = MASTER_VOL.load(Ordering::Acquire).min(100) as u64;
+    if pct == 0 {
+        0
+    } else if pct >= 100 {
+        65_536
+    } else {
+        ((pct * pct * 65_536 + 5_000) / 10_000) as u32
+    }
+}
 
 fn rate_48k_mask() -> u32 {
     let idx = KNOWN_RATES.iter().position(|&r| r == MIX_RATE).unwrap_or(7);
@@ -318,16 +353,31 @@ fn mix_chunk_into(accum: &mut [i32], frames: usize) {
 
 fn encode_mixed(accum: &[i32], frames: usize, hw_fmt: u32, out: &mut [u8]) -> usize {
     let samples = frames * MIX_CH as usize;
+    let gain = master_gain_q16() as i64;
     if hw_fmt == FORMAT_S32_LE {
         for i in 0..samples {
-            let clamped = accum[i].clamp(i16::MIN as i32, i16::MAX as i32);
+            let scaled = if gain == 0 {
+                0
+            } else if gain == 65_536 {
+                accum[i]
+            } else {
+                ((accum[i] as i64 * gain) >> 16) as i32
+            };
+            let clamped = scaled.clamp(i16::MIN as i32, i16::MAX as i32);
             let s32 = clamped << 16;
             out[i * 4..i * 4 + 4].copy_from_slice(&s32.to_le_bytes());
         }
         samples * 4
     } else {
         for i in 0..samples {
-            let clamped = accum[i].clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let scaled = if gain == 0 {
+                0
+            } else if gain == 65_536 {
+                accum[i]
+            } else {
+                ((accum[i] as i64 * gain) >> 16) as i32
+            };
+            let clamped = scaled.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
             out[i * 2..i * 2 + 2].copy_from_slice(&clamped.to_le_bytes());
         }
         samples * 2
@@ -440,7 +490,7 @@ struct MixTargetFile {
 
 impl Inode for MixTargetFile {
     fn stat(&self) -> Stat {
-        Stat { dev: 4, ino: self.ino, mode: S_IFREG | 0o644, nlink: 1, blksize: 4096, ..Default::default() }
+        Stat { dev: 4, ino: self.ino, mode: S_IFREG | 0o666, nlink: 1, blksize: 4096, ..Default::default() }
     }
     fn kind(&self) -> u32 { S_IFREG }
     fn read_at(&self, off: u64, buf: &mut IoBuf, _f: Option<&File>) -> KResult<usize> {
@@ -476,6 +526,82 @@ impl Inode for MixTargetFile {
         *TARGET_OVERRIDE.lock() = Some((c, d));
         TARGET_GEN.fetch_add(1, Ordering::AcqRel);
         MIX_WQ.wake_all();
+        Ok(n)
+    }
+    fn truncate(&self, _size: u64) -> KResult<()> { Ok(()) }
+    fn as_any(&self) -> &dyn Any { self }
+}
+
+/// Writable `/proc/asound/mix_volume` (`"<0..100> [muted]"`, `"mute"`, `"unmute"`, `"toggle"`, `"+N"`, `"-N"`).
+struct MixVolumeFile {
+    ino: u64,
+}
+
+impl Inode for MixVolumeFile {
+    fn stat(&self) -> Stat {
+        Stat { dev: 4, ino: self.ino, mode: S_IFREG | 0o666, nlink: 1, blksize: 4096, ..Default::default() }
+    }
+    fn kind(&self) -> u32 { S_IFREG }
+    fn read_at(&self, off: u64, buf: &mut IoBuf, _f: Option<&File>) -> KResult<usize> {
+        let vol = master_volume();
+        let muted = master_muted();
+        let s = if muted {
+            format!("{} muted\n", vol)
+        } else {
+            format!("{}\n", vol)
+        };
+        let b = s.as_bytes();
+        if off as usize >= b.len() { return Ok(0) }
+        let slice = &b[off as usize..];
+        let n = slice.len().min(buf.len());
+        buf.put(0, &slice[..n])?;
+        Ok(n)
+    }
+    fn write_at(&self, _off: u64, src: &IoSrc, _f: Option<&File>) -> KResult<usize> {
+        let mut raw = [0u8; 64];
+        let n = src.len().min(raw.len());
+        src.get(0, &mut raw[..n])?;
+        let text = core::str::from_utf8(&raw[..n]).map_err(|_| EINVAL)?.trim();
+        if text.is_empty() {
+            return Ok(n);
+        }
+        let mut parts = text.split_whitespace();
+        let first = parts.next().ok_or(EINVAL)?;
+        if first.eq_ignore_ascii_case("mute") || first.eq_ignore_ascii_case("off") {
+            set_master_muted(true);
+            return Ok(n);
+        }
+        if first.eq_ignore_ascii_case("unmute") || first.eq_ignore_ascii_case("on") {
+            set_master_muted(false);
+            return Ok(n);
+        }
+        if first.eq_ignore_ascii_case("toggle") {
+            set_master_muted(!master_muted());
+            return Ok(n);
+        }
+        let next_vol = if let Some(rest) = first.strip_prefix('+') {
+            let delta: u32 = rest.trim_end_matches('%').parse().map_err(|_| EINVAL)?;
+            master_volume().saturating_add(delta).min(100)
+        } else if let Some(rest) = first.strip_prefix('-') {
+            let delta: u32 = rest.trim_end_matches('%').parse().map_err(|_| EINVAL)?;
+            master_volume().saturating_sub(delta)
+        } else {
+            let v: u32 = first.trim_end_matches('%').parse().map_err(|_| EINVAL)?;
+            v.min(100)
+        };
+        set_master_volume(next_vol);
+        if let Some(flag) = parts.next() {
+            if flag.eq_ignore_ascii_case("mute")
+                || flag.eq_ignore_ascii_case("muted")
+                || flag.eq_ignore_ascii_case("off")
+            {
+                set_master_muted(true);
+            } else if flag.eq_ignore_ascii_case("unmute") || flag.eq_ignore_ascii_case("on") {
+                set_master_muted(false);
+            }
+        } else {
+            set_master_muted(false);
+        }
         Ok(n)
     }
     fn truncate(&self, _size: u64) -> KResult<()> { Ok(()) }
@@ -523,9 +649,10 @@ pub fn init() {
         driver: "FerriteMix".into(),
         shortname: "Ferrite Software Mixer".into(),
         longname: "Ferrite Kernel Software PCM Mixer (8 channels)".into(),
-        mixername: String::new(),
+        mixername: "FerriteMix Software Master".into(),
         components: String::new(),
         pcms: alloc::vec![pcm],
     });
     super::register_asound_entry(b"mix_target", Arc::new(MixTargetFile { ino: alloc_ino() }));
+    super::register_asound_entry(b"mix_volume", Arc::new(MixVolumeFile { ino: alloc_ino() }));
 }

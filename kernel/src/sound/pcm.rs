@@ -496,6 +496,17 @@ impl Substream {
         running
     }
 
+    /// Mark the substream permanently disconnected (e.g. USB hot-unplug) and wake all waiters.
+    pub fn disconnect(&self) {
+        {
+            let mut rt = self.lock();
+            rt.stop_pending = false;
+            rt.state = DISCONNECTED;
+            rt.wake = true;
+        }
+        self.open_wq.wake_all();
+    }
+
     // ---------------- actions ----------------
 
     /// snd_pcm_start (pre/do/post): `rt` is consumed because the driver is

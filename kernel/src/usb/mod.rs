@@ -304,7 +304,9 @@ fn enumerate_device(
                     let pwr = [0x23, 0x03, 8, 0, hp, 0, 0, 0]; // SET_FEATURE(PORT_POWER)
                     let _ = ctrl.control_xfer(slot, pwr, false, &mut []);
                 }
-                ctrl.sleep_ms(pwr_ms);
+                // Wait power-on-to-power-good plus USB 2.0 connect-debounce (150 ms)
+                // so slow-booting USB DACs/peripherals behind hubs finish pulling up D+.
+                ctrl.sleep_ms(pwr_ms + 150);
                 for hp in 1..=nports {
                     let mut st = [0u8; 4];
                     let get_st = [0xA3, 0x00, 0, 0, hp, 0, 4, 0]; // GET_PORT_STATUS
@@ -442,12 +444,18 @@ pub fn handle_port_change(port: u8) {
         (st.ctrl.clone(), st.sysfs_dirs.clone())
     };
     let status = ctrl.port_status(port);
+    let csc = (status & (1 << 17)) != 0;
+    let ped = (status & 2) != 0;
     ctrl.clear_port_change_bits(port);
     let connected = (status & 1) != 0;
 
-    if !connected {
+    let already = USB_HOST.lock().as_ref().map(|st| st.root_slots.contains_key(&port)).unwrap_or(false);
+    // Tear down any existing slot on disconnect OR on a rapid unplug+replug where CSC fired
+    // (or PED dropped) before usb_worker ran.
+    if !connected || (already && (csc || !ped)) {
         let removed = USB_HOST.lock().as_mut().and_then(|st| st.root_slots.remove(&port));
         if let Some((slot, sys_name)) = removed {
+            USB_DEVS.lock().retain(|d| d.slot != slot);
             crate::sound::usb_audio::disconnect(slot);
             uvc::disconnect(slot);
             ctrl.disable_slot(slot);
@@ -457,13 +465,25 @@ pub fn handle_port_change(port: u8) {
             }
             crate::println!("usb: hotplug disconnect port {} (slot {}, {})", port, slot, sys_name);
         }
+        if !connected {
+            return;
+        }
+    } else if already {
         return;
     }
 
-    let already = USB_HOST.lock().as_ref().map(|st| st.root_slots.contains_key(&port)).unwrap_or(false);
-    if already { return; }
+    // USB 2.0 T_ATTDB connect-debounce: physical plug-in fires Port Status Change on
+    // first electrical contact before the device stabilizes and pulls up D+/D-.
+    ctrl.sleep_ms(150);
+    ctrl.clear_port_change_bits(port);
+    if (ctrl.port_status(port) & 1) == 0 { return; }
 
-    if let Some(speed) = ctrl.probe_and_reset_port(port) {
+    let speed = ctrl.probe_and_reset_port(port).or_else(|| {
+        ctrl.sleep_ms(150);
+        ctrl.clear_port_change_bits(port);
+        ctrl.probe_and_reset_port(port)
+    });
+    if let Some(speed) = speed {
         let sys_name = format!("1-{}", port);
         let mut devnum = {
             let mut g = USB_HOST.lock();
