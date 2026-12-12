@@ -1,5 +1,6 @@
 //! DRM core shared by Ferrite's two DRM drivers, `simpledrm` (the firmware
 //! framebuffer, `simpledrm.rs`) and `nvidia-drm` (`nvidia/drm_nv/`):
+#![deny(unsafe_code)]
 //!
 //! - the char-major-226 minor registry and the sysfs nodes libdrm and libudev
 //!   look for (`register_minor`);
@@ -12,6 +13,7 @@
 //!
 //! The ioctl structs are Linux's stable DRM UAPI (`<drm/drm.h>`,
 //! `<drm/drm_mode.h>`), so their offsets are written here directly.
+#[allow(unsafe_code)]
 mod simpledrm;
 pub use simpledrm::init;
 
@@ -495,7 +497,7 @@ impl Inode for DmaBuf {
         match cmd {
             DMA_BUF_IOCTL_SYNC => {
                 // x86-64 PCIe is cache-coherent; flush WC store buffer.
-                unsafe { core::arch::asm!("sfence") };
+                crate::arch::cpu::sfence();
                 Ok(0)
             }
             DMA_BUF_SET_NAME_A | DMA_BUF_SET_NAME_B => Ok(0),

@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Errno(pub i32);
 pub type KResult<T> = core::result::Result<T, Errno>;

@@ -1,4 +1,5 @@
 //! Linux input subsystem (`evdev` -> `/dev/input/eventN`, char major 13, minor 64+N).
+#![deny(unsafe_code)]
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
@@ -173,8 +174,15 @@ impl Inode for EvdevOpen {
             if nonblock { return Some(Err(EAGAIN)) }
             None
         })??;
-        let bytes = unsafe { core::slice::from_raw_parts(batch.as_ptr() as *const u8, batch.len() * ev_sz) };
-        buf.put(0, bytes)?;
+        let mut bytes = Vec::with_capacity(batch.len() * ev_sz);
+        for ev in &batch {
+            bytes.extend_from_slice(&ev.tv_sec.to_ne_bytes());
+            bytes.extend_from_slice(&ev.tv_usec.to_ne_bytes());
+            bytes.extend_from_slice(&ev.typ.to_ne_bytes());
+            bytes.extend_from_slice(&ev.code.to_ne_bytes());
+            bytes.extend_from_slice(&ev.value.to_ne_bytes());
+        }
+        buf.put(0, &bytes)?;
         Ok(bytes.len())
     }
     fn write_at(&self, _off: u64, src: &IoSrc, _f: Option<&File>) -> KResult<usize> { Ok(src.len()) }

@@ -49,10 +49,7 @@ pub fn file(fd: i32) -> KResult<Arc<File>> {
 pub(super) fn with_file<T>(fd: i32, f: impl FnOnce(&File) -> KResult<T>) -> KResult<T> {
     let cur = current();
     if !cur.files_shared.load(core::sync::atomic::Ordering::Acquire) {
-        // SAFETY: `files_shared == false` means no sibling thread shares this `FdTable`,
-        // so the current task has exclusive access without acquiring the lock.
-        let tbl = unsafe { &*cur.fdt().data_ptr() };
-        return f(tbl.get_ref(fd)?);
+        return cur.with_fdt_fast(|tbl| f(tbl.get_ref(fd)?));
     }
     let arc = cur.fdt().read().get(fd)?;
     f(&arc)

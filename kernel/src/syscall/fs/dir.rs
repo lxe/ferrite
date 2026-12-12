@@ -27,10 +27,8 @@ pub fn sys_getdents(fd: i32, buf: u64, len: usize, is64: bool) -> R {
         // Never hold `f.pos` across `readdir` (may sleep on disk I/O) or
         // `copy_to_user` (may take a blocking page fault).
         let batch_cap = len.min(4096);
-        let mut stack_uninit = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
-        // SAFETY: `batch_cap <= 4096`; `readdir_batch` writes `0..written` before
-        // `copy_to_user` reads `&stack_buf[..written]`.
-        let stack_buf = unsafe { &mut (&mut *stack_uninit.as_mut_ptr())[..batch_cap] };
+        let mut stack_storage = [0u8; 4096];
+        let stack_buf = &mut stack_storage[..batch_cap];
         if let Some(res) = f.inode.readdir_batch(cur_pos, is64, stack_buf) {
             let (written, next_pos) = res?;
             if written > 0 { uaccess::copy_to_user(buf, &stack_buf[..written])?; }

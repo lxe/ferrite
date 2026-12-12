@@ -1,4 +1,5 @@
 //! procfs: generated on read.
+#![deny(unsafe_code)]
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;

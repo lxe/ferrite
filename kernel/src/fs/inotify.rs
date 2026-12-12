@@ -1,6 +1,7 @@
 //! Linux `inotify` implementation (`inotify_init`, `inotify_init1`,
 //! `inotify_add_watch`, `inotify_rm_watch`) with zero-overhead fast path when
 //! no watches exist (`ACTIVE_WATCHES == 0`).
+#![deny(unsafe_code)]
 use alloc::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Weak},

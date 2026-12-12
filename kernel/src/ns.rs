@@ -1,5 +1,6 @@
 //! Linux-compatible namespaces (`UserNs`, `PidNs`, `MountNs`, `NetNs`) and
 //! POSIX capabilities.
+#![deny(unsafe_code)]
 //!
 //! Fast-path guarantee: every namespace carries `is_init: bool` (`level == 0`).
 //! Unsandboxed processes live in the static `INIT_*` singletons and bypass all

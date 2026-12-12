@@ -1,5 +1,6 @@
 //! sysfs: device topology, attributes, and writable `uevent` files backing
 //! Linux's `kobject_uevent` ABI (used by `udevd`/`eudev`/`libudev`/`libinput`/tools).
+#![deny(unsafe_code)]
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;

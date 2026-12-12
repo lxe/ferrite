@@ -1,4 +1,5 @@
 //! newc cpio unpacker for the initramfs (plain, zstd, and gzip).
+#![deny(unsafe_code)]
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use crate::errno::*;

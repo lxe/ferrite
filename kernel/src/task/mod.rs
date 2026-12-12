@@ -417,6 +417,19 @@ impl Task {
     pub fn files(&self) -> Arc<LazyBrRwLock<FdTable>> { self.files.lock().clone() }
     /// Owner fast path to the fd table (see `mm_ref`).
     #[inline] pub fn fdt(&self) -> &LazyBrRwLock<FdTable> { unsafe { &*self.files_ptr.load(Ordering::Acquire) } }
+    /// Borrow `&FdTable` lock-free when unshared (`!files_shared`, Linux `__fget_light`),
+    /// falling back to a per-CPU read lock when shared via `CLONE_FILES`.
+    #[inline(always)]
+    pub fn with_fdt_fast<R>(&self, f: impl FnOnce(&FdTable) -> R) -> R {
+        if !self.files_shared.load(Ordering::Acquire) {
+            // SAFETY: `!files_shared` guarantees no other task holds a reference
+            // to this `FdTable`, so the running task has exclusive access.
+            let tbl = unsafe { &*self.fdt().data_ptr() };
+            return f(tbl);
+        }
+        let g = self.fdt().read();
+        f(&g)
+    }
     pub fn set_files(&self, f: Arc<LazyBrRwLock<FdTable>>) -> Arc<LazyBrRwLock<FdTable>> {
         let mut g = self.files.lock();
         self.files_ptr.store(Arc::as_ptr(&f) as *mut _, Ordering::Release);

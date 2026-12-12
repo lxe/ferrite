@@ -1,11 +1,14 @@
 //! Sockets: AF_UNIX stream, datagram and seqpacket (with SCM_RIGHTS and
 //! SCM_CREDENTIALS), AF_NETLINK (`netlink`), TCP/UDP/ICMP/DHCP/DNS (`inet`),
 //! and NIC drivers (`nic`, `igc`, `virtio_net`).
+#![deny(unsafe_code)]
+#[allow(unsafe_code)]
 pub mod igc;
 pub mod inet;
 pub mod netlink;
 mod netconsole;
 pub mod nic;
+#[allow(unsafe_code)]
 pub mod virtio_net;
 
 use netlink::{AF_NETLINK, NetlinkRoute, Uevent};

@@ -1,4 +1,5 @@
 //! Linux x86_64 syscall dispatch.
+#![deny(unsafe_code)]
 pub mod fs;
 pub mod mm;
 pub mod proc;
@@ -43,11 +44,7 @@ fn syscall_handler_traced(f: &mut TrapFrame, sw: u8) {
     if run_syscall {
         let cur = task::current();
         if cur.seccomp_mode.load(core::sync::atomic::Ordering::Relaxed) != 0 {
-            let ptr = cur.seccomp_head.load(core::sync::atomic::Ordering::Acquire);
-            let allowed = !ptr.is_null() && nr < 512 && unsafe {
-                ((*ptr).allow_bitmap[(nr >> 6) as usize] >> (nr & 63)) & 1 != 0
-            };
-            if !allowed {
+            if !crate::seccomp::fast_allow(cur, nr) {
                 crate::arch::cpu::irq_disable();
                 if !crate::seccomp::check_syscall_slow(f) {
                     return;
@@ -68,6 +65,7 @@ fn syscall_handler_traced(f: &mut TrapFrame, sw: u8) {
     task::exit_to_user(f);
 }
 
+#[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 extern "C" fn syscall_handler(f: &mut TrapFrame) {
     let cur = task::current();
@@ -79,11 +77,7 @@ extern "C" fn syscall_handler(f: &mut TrapFrame) {
         }
         // Seccomp-only fast path (no ptrace / kstrace): O(1) lock-free allow bitmap.
         let nr = f.rax;
-        let ptr = cur.seccomp_head.load(core::sync::atomic::Ordering::Acquire);
-        let allowed = !ptr.is_null() && nr < 512 && unsafe {
-            ((*ptr).allow_bitmap[(nr >> 6) as usize] >> (nr & 63)) & 1 != 0
-        };
-        if allowed {
+        if crate::seccomp::fast_allow(cur, nr) {
             crate::prof::add(crate::prof::P::SeccompFast, 1);
         } else if !crate::seccomp::check_syscall_slow(f) {
             return;

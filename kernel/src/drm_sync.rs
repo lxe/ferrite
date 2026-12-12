@@ -1,6 +1,7 @@
 //! Linux DRM Syncobj + Timeline Syncobj (`DRM_IOCTL_SYNCOBJ_*`, `0xC0..=0xCA`)
 //! and `sync_file` FD (`poll`, `SYNC_IOC_MERGE`, `SYNC_IOC_FILE_INFO`) for modern
 //! explicit synchronization (`wlroots` / Wayland `linux-drm-syncobj-v1`, Vulkan,
+#![deny(unsafe_code)]
 //! `libEGL_nvidia`, and `nvidia-drm`).
 use alloc::{
     collections::BTreeMap,

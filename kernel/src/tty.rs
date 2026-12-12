@@ -1,5 +1,6 @@
 //! Serial console TTY with a Linux-compatible line discipline (termios,
 //! canonical mode, echo, ISIG, job-control foreground process group).
+#![deny(unsafe_code)]
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::any::Any;

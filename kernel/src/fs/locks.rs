@@ -1,4 +1,5 @@
 //! Advisory file locks: POSIX (fcntl F_SETLK/F_GETLK), OFD (F_OFD_*), and BSD flock().
+#![deny(unsafe_code)]
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};

@@ -102,10 +102,8 @@ pub fn sys_writev(fd: i32, iov: u64, cnt: usize, off: Option<i64>, rwf: u32) -> 
     if off.is_none() && rwf == 0 && vecs.len() > 1 {
         let sum: usize = vecs.iter().map(|&(_, l)| l).fold(0usize, usize::saturating_add);
         if sum > 0 && sum <= crate::fs::pipe::PIPE_BUF {
-            let mut storage = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
-            // SAFETY: `sum <= PIPE_BUF == 4096`; every byte in `0..sum` is written by
-            // `copy_from_user` before `buf` is read by `f.write`.
-            let buf = unsafe { core::slice::from_raw_parts_mut(storage.as_mut_ptr() as *mut u8, sum) };
+            let mut storage = [0u8; 4096];
+            let buf = &mut storage[..sum];
             let mut pos = 0;
             for &(b, l) in &vecs {
                 if l == 0 { continue }

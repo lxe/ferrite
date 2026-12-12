@@ -1650,10 +1650,10 @@ impl Sock {
             let max_len = if gso > 0 { 65535 } else { 65507 };
             if len > max_len { return Err(EMSGSIZE) }
             // small datagrams go through the stack, not the heap
-            let mut small = core::mem::MaybeUninit::<[u8; 2048]>::uninit();
+            let mut small = [0u8; 2048];
             let mut big = Vec::new();
             let data: &mut [u8] = if len <= 2048 {
-                unsafe { core::slice::from_raw_parts_mut(small.as_mut_ptr() as *mut u8, len) }
+                &mut small[..len]
             } else { big.resize(len, 0); &mut big };
             src.get(0, data)?;
             let data = &*data;
@@ -1703,7 +1703,6 @@ impl Sock {
                 (le, (t > 0).then(|| crate::time::now() + t))
             };
             let mut done = 0usize;
-            let mut bounce = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
             while done < len {
                 let mut copied = 0usize;
                 let mut err: Option<Errno> = None;
@@ -1744,7 +1743,8 @@ impl Sock {
                 if need_fault > 0 && err.is_none() {
                     // Cold/unfaulted user page: copy outside SpinLock with IRQs enabled so #PF can service TLB shootdowns.
                     let n = need_fault.min(4096);
-                    let kb = unsafe { core::slice::from_raw_parts_mut(bounce.as_mut_ptr() as *mut u8, n) };
+                    let mut bounce = [0u8; 4096];
+                    let kb = &mut bounce[..n];
                     if let Err(e) = src.get(done, kb) {
                         err = Some(e);
                     } else {
@@ -1825,7 +1825,6 @@ impl Sock {
             };
             // copy from user straight into the socket's ring with NOFAULT under NET.lock()
             let mut want = room.min(len - done);
-            let mut bounce = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
             while want > 0 {
                 let _c = crate::prof::span(crate::prof::P::TcpSendCopy);
                 let r = self.with_net(|nn| nn.set.get_mut::<tcp::Socket>(h).send(|buf| {
@@ -1837,7 +1836,8 @@ impl Sock {
                     Ok(Err(_)) => {
                         // Cold user page: copy outside NET.lock() with IRQs enabled so #PF never deadlocks TLB shootdowns.
                         let n = want.min(4096);
-                        let kb = unsafe { core::slice::from_raw_parts_mut(bounce.as_mut_ptr() as *mut u8, n) };
+                        let mut bounce = [0u8; 4096];
+                        let kb = &mut bounce[..n];
                         if let Err(e) = src.get(done, kb) {
                             if done > 0 { 0 } else { return Err(e) }
                         } else {
@@ -1873,7 +1873,7 @@ impl Sock {
             if shut_rd || len == 0 { return Ok((0, 0, Vec::new())) }
             let waitall = flags & MSG_WAITALL != 0 && !peek;
             let mut done = 0usize;
-            let mut bounce = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
+            let mut bounce = [0u8; 4096];
             loop {
                 let mut copied = 0usize;
                 let mut bounced = 0usize;
@@ -1889,7 +1889,7 @@ impl Sock {
                         let n1 = want.min(cap - head);
                         if !dst.put_nofault(done, &rx.buf[head..head + n1]) {
                             let n = want.min(4096);
-                            let kb = unsafe { core::slice::from_raw_parts_mut(bounce.as_mut_ptr() as *mut u8, n) };
+                            let kb = &mut bounce[..n];
                             let c1 = n.min(cap - head);
                             kb[..c1].copy_from_slice(&rx.buf[head..head + c1]);
                             let c2 = n - c1;
@@ -1916,7 +1916,7 @@ impl Sock {
                 }
                 if bounced > 0 {
                     if !peek { le.rx.wr_wq.wake_all(); }
-                    let kb = unsafe { core::slice::from_raw_parts(bounce.as_ptr() as *const u8, bounced) };
+                    let kb = &bounce[..bounced];
                     match dst.put(done, kb) {
                         Ok(()) => done += bounced,
                         Err(e) => err = Some(e),
@@ -1998,7 +1998,6 @@ impl Sock {
         let h = match self.st.lock().h { Some(h) => h, None => return Err(ENOTCONN) };
         let waitall = flags & MSG_WAITALL != 0 && !peek;
         let mut done = 0;
-        let mut chunk = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
         loop {
             let r = wait_until(&[&*self.wq], deadline, || {
                 if self.st.lock().shut_rd { return Some(Ok(0usize)) }
@@ -2025,9 +2024,10 @@ impl Sock {
             while want > 0 {
                 let got = if peek {
                     let n = want.min(4096);
-                    let chunk = unsafe { core::slice::from_raw_parts_mut(chunk.as_mut_ptr() as *mut u8, n) };
-                    let g = self.with_net(|nn| nn.set.get_mut::<tcp::Socket>(h).peek_slice(chunk).unwrap_or(0))?;
-                    dst.put(done, &chunk[..g])?;
+                    let mut chunk = [0u8; 4096];
+                    let ch = &mut chunk[..n];
+                    let g = self.with_net(|nn| nn.set.get_mut::<tcp::Socket>(h).peek_slice(ch).unwrap_or(0))?;
+                    dst.put(done, &ch[..g])?;
                     g
                 } else {
                     // copy from the socket's ring straight to user memory with NOFAULT under NET.lock()
@@ -2041,7 +2041,8 @@ impl Sock {
                         Ok(Err(_)) => {
                             // Cold user page: copy outside NET.lock() with IRQs enabled so #PF never deadlocks TLB shootdowns.
                             let n = want.min(4096);
-                            let ch = unsafe { core::slice::from_raw_parts_mut(chunk.as_mut_ptr() as *mut u8, n) };
+                            let mut chunk = [0u8; 4096];
+                            let ch = &mut chunk[..n];
                             let g = self.with_net(|nn| nn.set.get_mut::<tcp::Socket>(h).recv_slice(ch).unwrap_or(0))?;
                             if g > 0 {
                                 if let Err(e) = dst.put(done, &ch[..g]) {

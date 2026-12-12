@@ -96,6 +96,8 @@ pub fn read_cr0() -> u64 { let v; unsafe { asm!("mov {}, cr0", out(reg) v, optio
 pub unsafe fn write_cr0(v: u64) { unsafe { asm!("mov cr0, {}", in(reg) v, options(nostack, preserves_flags)) } }
 #[inline(always)]
 pub unsafe fn invlpg(addr: u64) { unsafe { asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags)) } }
+#[inline(always)]
+pub fn sfence() { unsafe { asm!("sfence", options(nostack, preserves_flags)) } }
 
 #[inline(always)]
 pub fn irq_save() -> bool {

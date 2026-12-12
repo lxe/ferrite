@@ -55,26 +55,28 @@ fn do_poll(fds: u64, n: u32, deadline: Option<u64>) -> R {
     // single copy_from_user, lock-free `&File` poll, single copy_to_user when ready or non-blocking.
     let cur = current();
     if nu > 0 && nu <= 128 && !cur.files_shared.load(Ordering::Acquire) {
-        let mut raw_uninit = core::mem::MaybeUninit::<[u8; 1024]>::uninit();
-        let raw = unsafe { &mut (&mut *raw_uninit.as_mut_ptr())[..nu * 8] };
+        let mut raw_storage = [0u8; 1024];
+        let raw = &mut raw_storage[..nu * 8];
         uaccess::copy_from_user(raw, fds)?;
-        let tbl = unsafe { &*cur.fdt().data_ptr() };
-        let mut cnt = 0i64;
-        for i in 0..nu {
-            let off = i * 8;
-            let fd = i32::from_ne_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
-            let ev = u16::from_ne_bytes([raw[off + 4], raw[off + 5]]) as u32;
-            let rev: u16 = if fd < 0 {
-                0
-            } else {
-                match tbl.get_ref(fd) {
-                    Ok(f) => (f.inode.poll(f) & (ev | POLLERR | POLLHUP | POLLNVAL)) as u16,
-                    Err(_) => POLLNVAL as u16,
-                }
-            };
-            if rev != 0 { cnt += 1; }
-            raw[off + 6..off + 8].copy_from_slice(&rev.to_ne_bytes());
-        }
+        let cnt = cur.with_fdt_fast(|tbl| {
+            let mut cnt = 0i64;
+            for i in 0..nu {
+                let off = i * 8;
+                let fd = i32::from_ne_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+                let ev = u16::from_ne_bytes([raw[off + 4], raw[off + 5]]) as u32;
+                let rev: u16 = if fd < 0 {
+                    0
+                } else {
+                    match tbl.get_ref(fd) {
+                        Ok(f) => (f.inode.poll(f) & (ev | POLLERR | POLLHUP | POLLNVAL)) as u16,
+                        Err(_) => POLLNVAL as u16,
+                    }
+                };
+                if rev != 0 { cnt += 1; }
+                raw[off + 6..off + 8].copy_from_slice(&rev.to_ne_bytes());
+            }
+            cnt
+        });
         if cnt > 0 || deadline.map(|d| d <= crate::time::now()).unwrap_or(false) {
             uaccess::copy_to_user(fds, raw)?;
             return Ok(cnt);
@@ -512,12 +514,12 @@ fn epoll_wait_deadline(epfd: i32, evs: u64, max: i32, deadline: Option<u64>, mas
     if mask == 0 && maxu <= 64 {
         let fast = with_file(epfd, |ef| {
             let ep = ef.inode.as_any().downcast_ref::<Epoll>().ok_or(EINVAL)?;
-            let mut out_uninit = core::mem::MaybeUninit::<[(u32, u64); 64]>::uninit();
-            let out = unsafe { &mut (&mut *out_uninit.as_mut_ptr())[..maxu] };
+            let mut out_storage = [(0u32, 0u64); 64];
+            let out = &mut out_storage[..maxu];
             let n = epoll_collect_into(ep, maxu, out);
             if n > 0 {
-                let mut raw_uninit = core::mem::MaybeUninit::<[u8; 64 * 12]>::uninit();
-                let raw = unsafe { &mut (&mut *raw_uninit.as_mut_ptr())[..n * 12] };
+                let mut raw_storage = [0u8; 64 * 12];
+                let raw = &mut raw_storage[..n * 12];
                 for i in 0..n {
                     let off = i * 12;
                     raw[off..off + 4].copy_from_slice(&out[i].0.to_ne_bytes());

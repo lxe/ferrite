@@ -1,4 +1,5 @@
 //! Pure `no_std` USB HID Report Descriptor parser & bit-field extractor.
+#![deny(unsafe_code)]
 //!
 //! Kept free of kernel/hardware dependencies so it can be compiled and
 //! exhaustively unit-tested / fuzzed directly on the host via

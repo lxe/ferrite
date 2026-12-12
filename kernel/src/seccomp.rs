@@ -472,6 +472,19 @@ fn action_rank(ret: u32) -> i32 {
     (ret & SECCOMP_RET_ACTION_FULL) as i32
 }
 
+/// O(1) lock-free syscall allow-bitmap fast path for the current task.
+/// Returns `true` if the active seccomp filter chain unconditionally allows `nr`.
+#[inline(always)]
+pub fn fast_allow(cur: &crate::task::Task, nr: u64) -> bool {
+    let ptr = cur.seccomp_head.load(Ordering::Acquire);
+    // SAFETY: `attach_filter` / `do_clone` serialize under `proc.inner` and only
+    // prepend to `Task::seccomp` (preserving every ancestor via `prev`), so any
+    // non-null `seccomp_head` remains live for the task's entire lifetime.
+    !ptr.is_null() && nr < 512 && unsafe {
+        ((*ptr).allow_bitmap[(nr >> 6) as usize] >> (nr & 63)) & 1 != 0
+    }
+}
+
 /// Slow path for seccomp when the O(1) nr-only allow bitmap did not match
 /// (either `SECCOMP_MODE_STRICT`, syscall >= 512, or arg-inspected / denied syscall).
 /// Called with IRQs disabled; keeps IRQs disabled on ALLOW/ERRNO so the caller

@@ -1,4 +1,5 @@
 //! Structured kernel boot logger and `fbcon` truecolor presentation layer.
+#![deny(unsafe_code)]
 //!
 //! Design invariant:
 //! - COM1 serial, `/proc/kmsg` (RAM log ring), `/var/log/ferrite-*.log`, and all

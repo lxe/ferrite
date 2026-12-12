@@ -1,6 +1,7 @@
 //! Pure `no_std` IEEE 802.3 CRC32 (polynomial 0xEDB88320) & RFC 1952 gzip
 //! header parser, shared between the kernel initramfs decompressor and the
 //! host verification harness (`scripts/verify-parsers.sh`).
+#![deny(unsafe_code)]
 
 pub const CRC32_TABLE: [u32; 256] = {
     let mut t = [0u32; 256];

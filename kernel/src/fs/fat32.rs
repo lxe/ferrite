@@ -1,4 +1,5 @@
 //! Minimal read-write `FAT32` (`vfat`) filesystem driver.
+#![deny(unsafe_code)]
 //!
 //! Supports standard BPB parsing, FAT32 cluster chains, Long File Name (LFN)
 //! + 8.3 directory entries, file reads/writes, `O_CREAT`, `O_TRUNC`, `mkdir`,
@@ -11,7 +12,7 @@ use core::any::Any;
 use crate::blk::BlockDevice;
 use crate::errno::*;
 use crate::fs::{self, DirEntry, File, Inode, IoBuf, IoSrc, Stat, DT_DIR, DT_REG, S_IFDIR, S_IFMT, S_IFREG};
-use crate::mm::{frame, p2v};
+use crate::mm::frame;
 use crate::sync::SpinLock;
 
 const ATTR_DIR: u8 = 0x10;
@@ -477,8 +478,8 @@ impl Inode for Fat32Inode {
 
     fn get_page(&self, idx: u64) -> KResult<usize> {
         let pfn = frame::alloc_zeroed().ok_or(ENOMEM)?;
-        let dst = unsafe { core::slice::from_raw_parts_mut(p2v((pfn as u64) << 12) as *mut u8, 4096) };
-        if let Err(e) = self.read_slice(idx * 4096, dst) {
+        let res = crate::mm::with_page_bytes_mut(pfn, |dst| self.read_slice(idx * 4096, dst));
+        if let Err(e) = res {
             frame::free_pages(pfn, 0);
             return Err(e);
         }

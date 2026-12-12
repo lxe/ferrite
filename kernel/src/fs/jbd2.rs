@@ -1,4 +1,5 @@
 //! Minimalist ext4 JBD2 (Journaling Block Device 2) metadata journal.
+#![deny(unsafe_code)]
 //!
 //! Supports Linux-compatible JBD2 superblock v1/v2 (`s_incompat` up to
 //! `REVOKE | 64BIT`), full 3-pass crash recovery (`PASS_SCAN -> PASS_REVOKE ->

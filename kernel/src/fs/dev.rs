@@ -1,4 +1,5 @@
 //! Character devices and /dev population.
+#![deny(unsafe_code)]
 use alloc::sync::Arc;
 use core::any::Any;
 use crate::errno::*;

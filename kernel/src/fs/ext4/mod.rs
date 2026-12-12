@@ -1,4 +1,5 @@
 //! Minimal modern extent-only `ext4` filesystem driver (read-write + `mmap`/`execve`).
+#![deny(unsafe_code)]
 //!
 //! Designed without legacy `buffer_head` layers, `ext2` indirect-block writes, or
 //! JBD2 journal complexity:
@@ -12,7 +13,9 @@
 //!   `METADATA_CSUM` or dirty `INCOMPAT_RECOVER` mount read-only (`EROFS` on writes)
 //!   so existing checksummed/journaled disks remain safe for read + direct ELF exec.
 //! - Bounded per-mount block cache + coherent `get_page()` page cache for `mmap`/`execve`.
+#[allow(unsafe_code)]
 mod buf;
+#[allow(unsafe_code)]
 mod inode;
 use buf::*;
 pub(crate) use inode::Ext4Inode;
@@ -28,7 +31,7 @@ use crate::fs::{
     self, jbd2, Inode, DT_BLK, DT_CHR, DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK, DT_UNKNOWN,
     S_IFDIR, S_IFLNK, S_IFMT, S_IFREG,
 };
-use crate::mm::{frame, p2v};
+use crate::mm::frame;
 use crate::sync::{RawRwLock, RawSpinLock, SleepMutex, SpinLock};
 
 const EXT4_SUPER_MAGIC: u16 = 0xEF53;
@@ -587,8 +590,9 @@ impl Ext4Fs {
             if dev_bs > 0 && 4096 % dev_bs == 0 {
                 self.dev.write_phys_dma((start_blk * 4096) / dev_bs, (rs.pfn() as u64) << 12, bytes, false)?;
             } else {
-                let slice = unsafe { core::slice::from_raw_parts(p2v((rs.pfn() as u64) << 12) as *const u8, bytes) };
-                self.write_bytes_raw(start_blk * 4096, slice)?;
+                crate::mm::with_frame_bytes(rs.pfn(), bytes, |slice| {
+                    self.write_bytes_raw(start_blk * 4096, slice)
+                })?;
             }
             let mut c = self.cache.write();
             self.cache_insert_run_locked(&mut c, start_blk, rs);

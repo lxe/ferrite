@@ -1,4 +1,5 @@
 //! Pipes and FIFOs.
+#![deny(unsafe_code)]
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
@@ -159,8 +160,8 @@ impl Pipe {
             None
         })??;
         if avail == 0 { return Ok(0) }
-        let mut tmp_uninit = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
-        let tmp = unsafe { &mut *tmp_uninit.as_mut_ptr() };
+        let mut tmp_storage = [0u8; 4096];
+        let tmp = &mut tmp_storage;
         let mut done = 0;
         while done < want {
             let n = {
@@ -250,8 +251,8 @@ impl Pipe {
             }
             if done == total { return Ok(done) }
         }
-        let mut tmp_uninit = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
-        let tmp = unsafe { &mut *tmp_uninit.as_mut_ptr() };
+        let mut tmp_storage = [0u8; 4096];
+        let tmp = &mut tmp_storage;
         while done < total {
             let atomic = total - done <= PIPE_BUF;
             let r: KResult<KResult<usize>> = wait_until(&[&self.wq], None, || {
