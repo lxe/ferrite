@@ -28,6 +28,7 @@ use crate::task::wait::{wait_until, WaitQueue};
 use policy::*;
 
 const ADMIN_DEPTH: usize = 64;
+const ADM_GET_LOG_PAGE: u8 = 0x02;
 const IO_DEPTH: usize = 128;
 const MAX_IO_QUEUES: usize = 16;
 // Maximum zero-copy DMA transfer per command (256 PRP2 entries + PRP1 = 1028 KiB; cap at 1 MiB)
@@ -315,9 +316,31 @@ impl IoQueue {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct SmartTemps {
+    valid: bool,
+    composite_mc: i32,
+    sensors_mc: [Option<i32>; 8],
+}
+
+struct AdminState {
+    ring: QueueRing,
+    dma_pfn: usize,
+    last_ns: u64,
+    cached: SmartTemps,
+}
+
+fn kelvin_to_mc(k: u16) -> i32 {
+    (k as i32) * 1000 - 273_150
+}
+
 struct NvmeCtrl {
     name: String,
+    pci_name: String,
     bar_va: u64,
+    admin: SpinLock<AdminState>,
+    wctemp_mc: i32,
+    cctemp_mc: i32,
     io_queues: Vec<CachePadded<RawSpinLock<IoQueue>>>,
     waiters: Vec<WaitQueue>,
     has_irq: bool,
@@ -854,6 +877,11 @@ fn init_one(ctrl_idx: usize, pci: &crate::pci::Dev) {
     let model_str = if model.is_empty() { format!("NVMe-{}", ctrl_idx) } else { String::from(model) };
     let mdts = id_buf[77];
     let max_transfer = if mdts == 0 { MAX_DMA_BYTES } else { (4096usize << (mdts.min(10) as usize)).min(MAX_DMA_BYTES) };
+    // NVMe Identify Controller bytes 266..268 (WCTEMP) and 268..270 (CCTEMP) in Kelvin
+    let wctemp_k = id_buf.get(266..268).and_then(|s| s.try_into().ok()).map(u16::from_le_bytes).unwrap_or(0);
+    let cctemp_k = id_buf.get(268..270).and_then(|s| s.try_into().ok()).map(u16::from_le_bytes).unwrap_or(0);
+    let wctemp_mc = if wctemp_k >= 200 { kelvin_to_mc(wctemp_k) } else { 80_000 };
+    let cctemp_mc = if cctemp_k >= 200 { kelvin_to_mc(cctemp_k) } else { 85_000 };
 
     // 2. Identify Namespace 1 (CNS=0, NSID=1)
     if admin_cmd(&mut admin, Sqe { cdw0: ADM_IDENTIFY as u32, nsid: 1, prp1: id_pa, cdw10: 0, ..Default::default() }).is_err() {
@@ -867,10 +895,10 @@ fn init_one(ctrl_idx: usize, pci: &crate::pci::Dev) {
     let lbaf = id_buf.get(lbaf_off..lbaf_off + 4).and_then(|s| s.try_into().ok()).map(u32::from_le_bytes).unwrap_or(0);
     let lbads = ((lbaf >> 16) & 0xff) as u32;
     let block_size = 1u32 << lbads.clamp(9, 12);
-    frame::free_pages(id_pfn, 0);
 
     if nsze == 0 {
         crate::println!("nvme{}: namespace 1 empty", ctrl_idx);
+        frame::free_pages(id_pfn, 0);
         return;
     }
 
@@ -913,13 +941,33 @@ fn init_one(ctrl_idx: usize, pci: &crate::pci::Dev) {
     }
     if io_queues.is_empty() {
         crate::println!("nvme{}: failed to create I/O queues", ctrl_idx);
+        frame::free_pages(id_pfn, 0);
         return;
     }
 
     let nq = io_queues.len();
     let shutdown_ms = (rtd3e_us / 1000).clamp(1000, 30_000);
     let name = format!("nvme{}", ctrl_idx);
-    let ctrl = Arc::new(NvmeCtrl { name, bar_va, io_queues, waiters, has_irq, max_transfer, shutdown_ms, fence: SpinLock::new(None) });
+    let admin_state = SpinLock::new(AdminState {
+        ring: admin,
+        dma_pfn: id_pfn,
+        last_ns: 0,
+        cached: SmartTemps::default(),
+    });
+    let ctrl = Arc::new(NvmeCtrl {
+        name,
+        pci_name: pci.name(),
+        bar_va,
+        admin: admin_state,
+        wctemp_mc,
+        cctemp_mc,
+        io_queues,
+        waiters,
+        has_irq,
+        max_transfer,
+        shutdown_ms,
+        fence: SpinLock::new(None),
+    });
     CTRLS.lock().push(ctrl.clone());
 
     crate::println!(
@@ -980,6 +1028,91 @@ pub fn shutdown(panicking: bool) {
     };
     if !panicking { flush_all() }
     for c in ctrls { c.shutdown() }
+}
+
+impl NvmeCtrl {
+    /// Read read-only NVMe SMART / Health Information Log (LID 0x02, 512 bytes),
+    /// cached for 1 s so bursts of sysfs sensor reads issue a single Admin command.
+    fn read_smart_temps(&self) -> SmartTemps {
+        let mut adm = self.admin.lock();
+        let now = crate::time::now();
+        if adm.cached.valid && now.saturating_sub(adm.last_ns) < 1_000_000_000 {
+            return adm.cached;
+        }
+        let dma_pa = (adm.dma_pfn as u64) << 12;
+        let dma_va = p2v(dma_pa) as *mut u8;
+        unsafe { core::ptr::write_bytes(dma_va, 0, 512); }
+        // NVMe Get Log Page: LID=0x02 (SMART/Health), NUMDL=127 (128 dwords = 512 B), NSID=0xFFFFFFFF
+        let sqe = Sqe {
+            cdw0: ADM_GET_LOG_PAGE as u32,
+            nsid: 0xffff_ffff,
+            prp1: dma_pa,
+            cdw10: (127u32 << 16) | 0x02,
+            ..Default::default()
+        };
+        if admin_cmd(&mut adm.ring, sqe).is_ok() {
+            let log = unsafe { core::slice::from_raw_parts(dma_va as *const u8, 512) };
+            let comp_k = u16::from_le_bytes([log[1], log[2]]);
+            if comp_k >= 200 {
+                let mut sensors = [None; 8];
+                for i in 0..8 {
+                    let off = 200 + i * 2;
+                    let sk = u16::from_le_bytes([log[off], log[off + 1]]);
+                    if sk >= 200 {
+                        sensors[i] = Some(kelvin_to_mc(sk));
+                    }
+                }
+                adm.cached = SmartTemps {
+                    valid: true,
+                    composite_mc: kelvin_to_mc(comp_k),
+                    sensors_mc: sensors,
+                };
+                adm.last_ns = now.max(1);
+            }
+        }
+        adm.cached
+    }
+}
+
+/// Expose read-only NVMe SMART temperatures under `/sys/class/hwmon/hwmonN` (`name = nvme`).
+pub fn register_hwmon() {
+    let ctrls: Vec<Arc<NvmeCtrl>> = CTRLS.lock().clone();
+    for ctrl in ctrls {
+        let initial = ctrl.read_smart_temps();
+        if !initial.valid {
+            continue;
+        }
+        let dev_sub = format!("devices/pci/{}/nvme/{}", ctrl.pci_name, ctrl.name);
+        let (hw_idx, hwdir) = crate::hwmon::register_hwmon(&dev_sub, "nvme");
+        let _ = hwdir.symlink(b"device", format!("../../{}", ctrl.name).as_bytes());
+        crate::sysfs::put_file(&hwdir, b"temp1_label", b"Composite\n");
+        crate::sysfs::put_file(&hwdir, b"temp1_min", b"-273150\n");
+        crate::sysfs::put_file(&hwdir, b"temp1_max", format!("{}\n", ctrl.wctemp_mc).as_bytes());
+        crate::sysfs::put_file(&hwdir, b"temp1_crit", format!("{}\n", ctrl.cctemp_mc).as_bytes());
+        let c1 = ctrl.clone();
+        crate::hwmon::put_dynamic(&hwdir, b"temp1_input", move || {
+            format!("{}\n", c1.read_smart_temps().composite_mc).into_bytes()
+        });
+        let c_al = ctrl.clone();
+        crate::hwmon::put_dynamic(&hwdir, b"temp1_alarm", move || {
+            let alarm = if c_al.read_smart_temps().composite_mc >= c_al.wctemp_mc { 1 } else { 0 };
+            format!("{}\n", alarm).into_bytes()
+        });
+        for i in 0..8 {
+            if initial.sensors_mc[i].is_some() {
+                let n = i + 2;
+                crate::sysfs::put_file(&hwdir, format!("temp{}_label", n).as_bytes(), format!("Sensor {}\n", i + 1).as_bytes());
+                let cs = ctrl.clone();
+                crate::hwmon::put_dynamic(&hwdir, format!("temp{}_input", n).as_bytes(), move || {
+                    format!("{}\n", cs.read_smart_temps().sensors_mc[i].unwrap_or(0)).into_bytes()
+                });
+            }
+        }
+        crate::println!(
+            "hwmon: {} ({}) ready (hwmon{}, {} C)",
+            ctrl.name, ctrl.pci_name, hw_idx, initial.composite_mc / 1000
+        );
+    }
 }
 
 pub fn init() {
