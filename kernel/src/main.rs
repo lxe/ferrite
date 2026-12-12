@@ -49,6 +49,7 @@ mod sysfs;
 mod task;
 mod time;
 mod tty;
+mod uapi;
 mod usb;
 mod vdso;
 
