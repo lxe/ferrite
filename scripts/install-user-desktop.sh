@@ -54,11 +54,15 @@ if command -v wayland-scanner >/dev/null 2>&1 && pkg-config --exists wayland-cli
   wayland-scanner private-code  /usr/share/wayland-protocols/staging/fractional-scale/fractional-scale-v1.xml "$BAR_TMP/fractional-scale-v1-protocol.c"
   wayland-scanner client-header /usr/share/wlr-protocols/unstable/wlr-layer-shell-unstable-v1.xml "$BAR_TMP/wlr-layer-shell-unstable-v1-client-protocol.h"
   wayland-scanner private-code  /usr/share/wlr-protocols/unstable/wlr-layer-shell-unstable-v1.xml "$BAR_TMP/wlr-layer-shell-unstable-v1-protocol.c"
+  wayland-scanner client-header /usr/share/wlr-protocols/unstable/wlr-foreign-toplevel-management-unstable-v1.xml "$BAR_TMP/wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
+  wayland-scanner private-code  /usr/share/wlr-protocols/unstable/wlr-foreign-toplevel-management-unstable-v1.xml "$BAR_TMP/wlr-foreign-toplevel-management-unstable-v1-protocol.c"
   wayland-scanner client-header /usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml "$BAR_TMP/xdg-shell-client-protocol.h"
   wayland-scanner private-code  /usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml "$BAR_TMP/xdg-shell-protocol.c"
   gcc -O2 -Wall -Wextra -I"$BAR_TMP" "$REPO_ROOT/user/rootfs/labwc/ferrite-bar.c" \
     "$BAR_TMP/viewporter-protocol.c" "$BAR_TMP/fractional-scale-v1-protocol.c" \
-    "$BAR_TMP/wlr-layer-shell-unstable-v1-protocol.c" "$BAR_TMP/xdg-shell-protocol.c" \
+    "$BAR_TMP/wlr-layer-shell-unstable-v1-protocol.c" \
+    "$BAR_TMP/wlr-foreign-toplevel-management-unstable-v1-protocol.c" \
+    "$BAR_TMP/xdg-shell-protocol.c" \
     $(pkg-config --cflags --libs wayland-client pangocairo cairo) -lm -o "$BAR_TMP/ferrite-bar-bin"
   install -m 755 "$BAR_TMP/ferrite-bar-bin" "$BIN_DIR/ferrite-bar-bin"
   rm -rf "$BAR_TMP"

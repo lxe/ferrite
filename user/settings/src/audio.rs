@@ -363,6 +363,7 @@ pub fn apply_volume(vol: VolumeState, mix_card: Option<u32>, pct: u32, muted: bo
     }
 }
 
+#[allow(dead_code)]
 pub fn read_mixer_stream_summary(mix_card: Option<u32>) -> (bool, String) {
     let Some(mc) = mix_card else {
         return (false, "ALSA default mixer active".into());

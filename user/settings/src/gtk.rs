@@ -43,6 +43,24 @@ pub struct GdkEventScroll {
     pub delta_y: c_double,
 }
 
+#[repr(C)]
+pub struct GdkEventButton {
+    pub typ: c_int,
+    pub window: *mut c_void,
+    pub send_event: i8,
+    pub time: u32,
+    pub x: c_double,
+    pub y: c_double,
+    pub axes: *mut c_double,
+    pub state: u32,
+    pub button: c_uint,
+    pub device: *mut c_void,
+    pub x_root: c_double,
+    pub y_root: c_double,
+}
+
+pub const GDK_BUTTON_PRESS: c_int = 4;
+pub const GDK_BUTTON_PRESS_MASK: c_int = 1 << 8;
 pub const GDK_SCROLL_UP: c_int = 0;
 pub const GDK_SCROLL_DOWN: c_int = 1;
 pub const GDK_SCROLL_SMOOTH: c_int = 4;
@@ -119,6 +137,7 @@ unsafe extern "C" {
     pub fn gtk_main_quit();
 
     pub fn gdk_screen_get_default() -> *mut c_void;
+    pub fn gdk_screen_get_rgba_visual(screen: *mut c_void) -> *mut c_void;
     pub fn gtk_css_provider_new() -> *mut c_void;
     pub fn gtk_css_provider_load_from_data(
         p: *mut c_void,
@@ -139,6 +158,21 @@ unsafe extern "C" {
     pub fn gtk_window_set_decorated(win: *mut c_void, decorated: c_int);
     pub fn gtk_window_set_titlebar(win: *mut c_void, titlebar: *mut c_void);
     pub fn gtk_window_set_icon_name(win: *mut c_void, name: *const c_char);
+    pub fn gtk_window_begin_move_drag(
+        win: *mut c_void,
+        button: c_int,
+        root_x: c_int,
+        root_y: c_int,
+        timestamp: u32,
+    );
+    pub fn gtk_window_begin_resize_drag(
+        win: *mut c_void,
+        edge: c_int,
+        button: c_int,
+        root_x: c_int,
+        root_y: c_int,
+        timestamp: u32,
+    );
 
     pub fn gtk_box_new(orientation: c_int, spacing: c_int) -> *mut c_void;
     pub fn gtk_box_pack_start(
@@ -177,6 +211,8 @@ unsafe extern "C" {
     pub fn gtk_widget_set_margin_start(w: *mut c_void, m: c_int);
     pub fn gtk_widget_set_margin_end(w: *mut c_void, m: c_int);
     pub fn gtk_widget_add_events(w: *mut c_void, events: c_int);
+    pub fn gtk_widget_set_visual(w: *mut c_void, visual: *mut c_void);
+    pub fn gtk_widget_set_app_paintable(w: *mut c_void, paintable: c_int);
     pub fn gtk_widget_grab_focus(w: *mut c_void);
     pub fn gtk_widget_queue_draw(w: *mut c_void);
     pub fn gtk_widget_has_focus(w: *mut c_void) -> c_int;
@@ -191,6 +227,10 @@ unsafe extern "C" {
 
     pub fn cairo_save(cr: *mut c_void);
     pub fn cairo_restore(cr: *mut c_void);
+    pub fn cairo_set_operator(cr: *mut c_void, op: c_int);
+    pub fn cairo_paint(cr: *mut c_void);
+    pub fn cairo_clip(cr: *mut c_void);
+    pub fn cairo_reset_clip(cr: *mut c_void);
     pub fn cairo_new_path(cr: *mut c_void);
     pub fn cairo_move_to(cr: *mut c_void, x: c_double, y: c_double);
     pub fn cairo_line_to(cr: *mut c_void, x: c_double, y: c_double);
@@ -402,6 +442,11 @@ pub fn combo_append(cb: *mut c_void, id: &str, text: &str) {
 pub fn connect(obj: *mut c_void, sig: &str, cb: *const c_void, data: *mut c_void) {
     let s = cstr(sig);
     unsafe { g_signal_connect_data(obj, s.as_ptr(), cb, data, ptr::null(), 0) };
+}
+
+pub fn connect_after(obj: *mut c_void, sig: &str, cb: *const c_void, data: *mut c_void) {
+    let s = cstr(sig);
+    unsafe { g_signal_connect_data(obj, s.as_ptr(), cb, data, ptr::null(), 1) };
 }
 
 pub fn init_ferrite_icon_paths() {
@@ -707,4 +752,63 @@ pub fn attach_squircle(w: *mut c_void, kind: SquircleKind) {
     add_class(w, "sh-sq");
     connect(w, "draw", on_squircle_draw as *const c_void, (kind as usize) as *mut c_void);
     connect(w, "state-flags-changed", on_squircle_state_changed as *const c_void, ptr::null_mut());
+}
+
+const CAIRO_OPERATOR_CLEAR: c_int = 0;
+const CAIRO_OPERATOR_OVER: c_int = 2;
+
+extern "C" fn on_window_squircle_clip(w: *mut c_void, cr: *mut c_void, _data: *mut c_void) -> c_int {
+    unsafe {
+        let aw = gtk_widget_get_allocated_width(w) as f64;
+        let ah = gtk_widget_get_allocated_height(w) as f64;
+        if aw < 8.0 || ah < 8.0 {
+            return 0;
+        }
+        cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+        cairo_paint(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+        squircle_path(cr, 0.5, 0.5, aw - 1.0, ah - 1.0, 16.0);
+        cairo_clip(cr);
+        0
+    }
+}
+
+extern "C" fn on_window_squircle_border(w: *mut c_void, cr: *mut c_void, _data: *mut c_void) -> c_int {
+    unsafe {
+        let aw = gtk_widget_get_allocated_width(w) as f64;
+        let ah = gtk_widget_get_allocated_height(w) as f64;
+        if aw < 8.0 || ah < 8.0 {
+            return 0;
+        }
+        cairo_save(cr);
+        cairo_reset_clip(cr);
+        squircle_path(cr, 0.5, 0.5, aw - 1.0, ah - 1.0, 16.0);
+        let pat = cairo_pattern_create_linear(0.0, 0.5, 0.0, ah - 0.5);
+        cairo_pattern_add_color_stop_rgba(pat, 0.0, 1.0, 1.0, 1.0, 0.16);
+        cairo_pattern_add_color_stop_rgba(pat, 0.28, 1.0, 1.0, 1.0, 0.085);
+        cairo_pattern_add_color_stop_rgba(pat, 1.0, 1.0, 1.0, 1.0, 0.06);
+        cairo_set_source(cr, pat);
+        cairo_set_line_width(cr, 1.0);
+        cairo_stroke(cr);
+        cairo_pattern_destroy(pat);
+        cairo_restore(cr);
+        0
+    }
+}
+
+/// Enable transparent RGBA visual + true G2 superellipse squircle window clipping & rim border.
+pub fn attach_window_squircle(window: *mut c_void) {
+    unsafe {
+        let screen = gdk_screen_get_default();
+        if !screen.is_null() {
+            let vis = gdk_screen_get_rgba_visual(screen);
+            if !vis.is_null() {
+                gtk_widget_set_visual(window, vis);
+            }
+        }
+        gtk_widget_set_app_paintable(window, 1);
+        gtk_window_set_decorated(window, 0);
+    }
+    connect(window, "draw", on_window_squircle_clip as *const c_void, ptr::null_mut());
+    connect_after(window, "draw", on_window_squircle_border as *const c_void, ptr::null_mut());
 }

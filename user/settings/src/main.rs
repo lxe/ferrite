@@ -27,7 +27,48 @@ const THEME_CSS: &str = include_str!("../../rootfs/theme/gtk-3.0/gtk.css");
 
 const APP_CSS: &str = r#"
 window.ferrite-settings {
+  background-color: transparent;
+}
+
+.sh-right-pane {
   background-color: #15171d;
+}
+
+.sh-drag-pill {
+  min-width: 36px;
+  min-height: 4px;
+  border-radius: 9999px;
+  background-color: rgba(255, 255, 255, 0.14);
+}
+
+.sh-drag-pill:hover {
+  background-color: rgba(255, 255, 255, 0.26);
+}
+
+.sh-shortcut-key {
+  padding: 3px 9px 4px 9px;
+  border-radius: 7px;
+  background-color: #101218;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  color: #c6c9d0;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.sh-about-hero {
+  padding: 20px 22px;
+  margin-bottom: 18px;
+}
+
+.sh-about-name {
+  color: #eef0f5;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.sh-about-sub {
+  color: #8e929c;
+  font-size: 13px;
 }
 
 .sh-rail {
@@ -164,7 +205,7 @@ list.sh-nav-list > row.sh-nav-row:selected:focus {
 }
 
 .sh-pane-header {
-  padding: 20px 28px 14px 32px;
+  padding: 18px 26px 12px 32px;
   background-color: #15171d;
 }
 
@@ -549,6 +590,13 @@ const PAGES: &[NavPage] = &[
         keywords: "mouse pointer acceleration flat adaptive speed scroll natural libinput",
     },
     NavPage {
+        id: "shortcuts",
+        title: "Shortcuts",
+        icon: "ferrite-shortcuts-symbolic",
+        section: "Desktop",
+        keywords: "shortcuts keybindings hotkeys keys super alt tab snap close terminal launcher",
+    },
+    NavPage {
         id: "display",
         title: "Display",
         icon: "ferrite-display-symbolic",
@@ -556,11 +604,18 @@ const PAGES: &[NavPage] = &[
         keywords: "display monitor resolution scale hidpi fractional refresh wlr-randr",
     },
     NavPage {
-        id: "system",
-        title: "Sensors & About",
+        id: "sensors",
+        title: "Sensors",
         icon: "ferrite-sensors-symbolic",
         section: "System",
-        keywords: "system sensors temperature cpu fan wattage rapl nvme memory uptime kernel",
+        keywords: "sensors temperature cpu fan wattage rapl nvme memory thermal telemetry",
+    },
+    NavPage {
+        id: "about",
+        title: "About",
+        icon: "ferrite-info-symbolic",
+        section: "System",
+        keywords: "about system os kernel processor cpu uptime ferrite version",
     },
 ];
 
@@ -692,7 +747,6 @@ struct App {
     nav_entries: Vec<NavEntry>,
     stack: *mut c_void,
     pane_title: *mut c_void,
-    header_pill: *mut c_void,
     footer_bar: *mut c_void,
     status_label: *mut c_void,
     active_page: &'static str,
@@ -833,7 +887,7 @@ fn select_page(app: &mut App, page_id: &str) {
     let target = match page_id {
         "input" => "keyboard",
         "yapyap" => "dictation",
-        "sensors" | "about" => "system",
+        "system" => "sensors",
         other => other,
     };
     if let Some(page) = app.nav_entries.iter().find(|e| e.page.id == target).map(|e| (e.page, e.row)) {
@@ -982,15 +1036,6 @@ fn refresh_sound(app: &mut App) {
     };
     set_label(app.vol_val_lbl, &vtxt);
     app.updating_ui = false;
-
-    let (active_audio, _summary) = audio::read_mixer_stream_summary(app.mix_card);
-    if active_audio {
-        set_pill(app.header_pill, "Audio Live", "sh-pill-success");
-    } else if app.mix_card.is_some() {
-        set_pill(app.header_pill, "Ferrite OS", "sh-pill-neutral");
-    } else {
-        set_pill(app.header_pill, "Preview Mode", "sh-pill-info");
-    }
 }
 
 extern "C" fn on_mic_meter_tick(data: *mut c_void) -> c_int {
@@ -1724,6 +1769,63 @@ extern "C" fn on_footer_save_clicked(_btn: *mut c_void, data: *mut c_void) {
 
 // ---------------- Lifecycle & Shortcuts ----------------
 
+extern "C" fn on_window_drag_press(_w: *mut c_void, ev: *mut GdkEventButton, data: *mut c_void) -> c_int {
+    let app = unsafe { &*(data as *const App) };
+    let e = unsafe { &*ev };
+    if e.typ == GDK_BUTTON_PRESS && e.button == 1 {
+        unsafe {
+            gtk_window_begin_move_drag(
+                app.window,
+                e.button as c_int,
+                e.x_root.round() as c_int,
+                e.y_root.round() as c_int,
+                e.time,
+            );
+        }
+        return 1;
+    }
+    0
+}
+
+extern "C" fn on_window_edge_press(w: *mut c_void, ev: *mut GdkEventButton, _data: *mut c_void) -> c_int {
+    let e = unsafe { &*ev };
+    if e.typ != GDK_BUTTON_PRESS || e.button != 1 {
+        return 0;
+    }
+    let aw = unsafe { gtk_widget_get_allocated_width(w) } as f64;
+    let ah = unsafe { gtk_widget_get_allocated_height(w) } as f64;
+    let m = 7.0;
+    let left = e.x < m;
+    let right = e.x > aw - m;
+    let top = e.y < m;
+    let bottom = e.y > ah - m;
+    let edge = match (top, bottom, left, right) {
+        (true, _, true, _) => Some(0),  // NORTH_WEST
+        (true, _, _, true) => Some(2),  // NORTH_EAST
+        (true, _, _, _) => Some(1),     // NORTH
+        (_, true, true, _) => Some(5),  // SOUTH_WEST
+        (_, true, _, true) => Some(7),  // SOUTH_EAST
+        (_, true, _, _) => Some(6),     // SOUTH
+        (_, _, true, _) => Some(3),     // WEST
+        (_, _, _, true) => Some(4),     // EAST
+        _ => None,
+    };
+    if let Some(ed) = edge {
+        unsafe {
+            gtk_window_begin_resize_drag(
+                w,
+                ed,
+                e.button as c_int,
+                e.x_root.round() as c_int,
+                e.y_root.round() as c_int,
+                e.time,
+            );
+        }
+        return 1;
+    }
+    0
+}
+
 extern "C" fn on_close_clicked(_btn: *mut c_void, data: *mut c_void) {
     let app = unsafe { &mut *(data as *mut App) };
     stop_mic(app);
@@ -1863,6 +1965,8 @@ fn main() {
 
         let window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
         add_class(window, "ferrite-settings");
+        attach_window_squircle(window);
+        gtk_widget_add_events(window, GDK_BUTTON_PRESS_MASK);
         let title_c = cstr("Settings");
         gtk_window_set_title(window, title_c.as_ptr());
         let icon_c = cstr("ferrite-os");
@@ -1945,7 +2049,10 @@ fn main() {
         }
         gtk_box_pack_start(rail, nav_list, 1, 1, 0);
 
-        // Rail bottom Ferrite identity footer (exact 56px height matching right action footer)
+        // Rail bottom Ferrite identity footer (exact 56px height matching right action footer, draggable)
+        let rail_foot_ebox = gtk_event_box_new();
+        gtk_event_box_set_visible_window(rail_foot_ebox, 0);
+        gtk_widget_add_events(rail_foot_ebox, GDK_BUTTON_PRESS_MASK);
         let rail_foot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
         add_class(rail_foot, "sh-rail-footer");
         gtk_widget_set_size_request(rail_foot, -1, 56);
@@ -1958,23 +2065,36 @@ fn main() {
         gtk_box_pack_start(foot_col, make_label("System Settings", "sh-brand-sub"), 0, 0, 0);
         gtk_box_pack_start(rail_foot, foot_ico, 0, 0, 0);
         gtk_box_pack_start(rail_foot, foot_col, 1, 1, 0);
-        gtk_box_pack_end(rail, rail_foot, 0, 0, 0);
+        gtk_container_add(rail_foot_ebox, rail_foot);
+        gtk_box_pack_end(rail, rail_foot_ebox, 0, 0, 0);
 
         // ---- Right Content Pane ----
         let right_v = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        add_class(right_v, "sh-right-pane");
         gtk_box_pack_start(root_h, right_v, 1, 1, 0);
 
-        // Top Pane Header
+        // Top Pane Header (draggable move bar + centered subtle drag grip pill + close button)
+        let hdr_ebox = gtk_event_box_new();
+        gtk_event_box_set_visible_window(hdr_ebox, 0);
+        gtk_widget_add_events(hdr_ebox, GDK_BUTTON_PRESS_MASK);
         let hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
         add_class(hdr, "sh-pane-header");
         let pane_title = make_label("Sound", "sh-pane-title");
-        let header_pill = make_pill("Ferrite OS", "sh-pill-neutral");
+        gtk_widget_set_valign(pane_title, GTK_ALIGN_CENTER);
+        let drag_pill = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        add_class(drag_pill, "sh-drag-pill");
+        gtk_widget_set_halign(drag_pill, GTK_ALIGN_CENTER);
+        gtk_widget_set_valign(drag_pill, GTK_ALIGN_CENTER);
+        let drag_tip = cstr("Drag to move window");
+        gtk_widget_set_tooltip_text(hdr_ebox, drag_tip.as_ptr());
         let close_btn = make_icon_button("ferrite-close-symbolic", "", Some("flat"));
         add_class(close_btn, "sh-close-btn");
+        gtk_widget_set_valign(close_btn, GTK_ALIGN_CENTER);
         gtk_box_pack_start(hdr, pane_title, 0, 0, 0);
+        gtk_box_pack_start(hdr, drag_pill, 1, 0, 0);
         gtk_box_pack_end(hdr, close_btn, 0, 0, 0);
-        gtk_box_pack_end(hdr, header_pill, 0, 0, 4);
-        gtk_box_pack_start(right_v, hdr, 0, 0, 0);
+        gtk_container_add(hdr_ebox, hdr);
+        gtk_box_pack_start(right_v, hdr_ebox, 0, 0, 0);
 
         // Stack of pages
         let stack = gtk_stack_new();
@@ -1990,7 +2110,7 @@ fn main() {
         gtk_widget_set_size_request(out_combo, 280, -1);
         gtk_box_pack_start(
             grp_out,
-            make_row("Output device", "Routes all FerriteMix desktop streams live", out_combo),
+            make_row("Output device", "", out_combo),
             0, 0, 0,
         );
 
@@ -2010,7 +2130,7 @@ fn main() {
         gtk_box_pack_start(vol_ctrl, vol_val_lbl, 0, 0, 0);
         gtk_box_pack_start(
             grp_out,
-            make_row("Master volume", "Kernel FerriteMix gain · click speaker to mute", vol_ctrl),
+            make_row("Master volume", "", vol_ctrl),
             0, 0, 0,
         );
 
@@ -2018,7 +2138,7 @@ fn main() {
         attach_squircle(chime_btn, SquircleKind::Button);
         gtk_box_pack_start(
             grp_out,
-            make_row("Channel test", "Play left then right stereo tone through default output", chime_btn),
+            make_row("Channel test", "", chime_btn),
             0, 0, 0,
         );
         gtk_box_pack_start(sound_body, grp_out, 0, 0, 0);
@@ -2028,14 +2148,14 @@ fn main() {
         gtk_widget_set_size_request(in_combo, 280, -1);
         gtk_box_pack_start(
             grp_in,
-            make_row("Input device", "Default ALSA capture device for apps and dictation", in_combo),
+            make_row("Input device", "", in_combo),
             0, 0, 0,
         );
 
         let mic_hear_switch = gtk_switch_new();
         gtk_box_pack_start(
             grp_in,
-            make_row("Hear microphone", "Loop mic audio back to speakers during test", mic_hear_switch),
+            make_row("Hear microphone", "Play mic through speakers during test", mic_hear_switch),
             0, 0, 0,
         );
 
@@ -2043,7 +2163,7 @@ fn main() {
         attach_squircle(mic_test_btn, SquircleKind::Button);
         gtk_box_pack_start(
             grp_in,
-            make_row("Input monitor", "Check microphone capture level", mic_test_btn),
+            make_row("Input monitor", "", mic_test_btn),
             0, 0, 0,
         );
 
@@ -2077,7 +2197,7 @@ fn main() {
         let yy_daemon_sw = gtk_switch_new();
         gtk_box_pack_start(
             grp_yy_svc,
-            make_row("YapYap dictation", "Native push-to-talk Wayland dictation service", yy_daemon_sw),
+            make_row("YapYap dictation", "Push-to-talk voice dictation", yy_daemon_sw),
             0, 0, 0,
         );
 
@@ -2085,7 +2205,7 @@ fn main() {
         gtk_switch_set_active(yy_autostart_sw, if yy_cfg.autostart { 1 } else { 0 });
         gtk_box_pack_start(
             grp_yy_svc,
-            make_row("Start at login", "Launch ferrite-yapyap automatically with labwc", yy_autostart_sw),
+            make_row("Start at login", "", yy_autostart_sw),
             0, 0, 0,
         );
 
@@ -2112,7 +2232,7 @@ fn main() {
         gtk_box_pack_start(seg_track, yy_seg_local, 1, 1, 0);
         gtk_box_pack_start(
             grp_yy_srv,
-            make_row("Mode", "Use a remote transcription server or run local whisperd", seg_track),
+            make_row("Mode", "", seg_track),
             0, 0, 0,
         );
 
@@ -2125,7 +2245,7 @@ fn main() {
         gtk_entry_set_placeholder_text(yy_url_entry, url_ph.as_ptr());
         gtk_box_pack_start(
             yy_remote_box,
-            make_row("Server URL", "OpenAI-compatible / yapyap-server endpoint", yy_url_entry),
+            make_row("Server URL", "", yy_url_entry),
             0, 0, 0,
         );
 
@@ -2142,7 +2262,7 @@ fn main() {
         gtk_entry_set_icon_tooltip_text(yy_token_entry, GTK_ENTRY_ICON_SECONDARY, eye_tip.as_ptr());
         gtk_box_pack_start(
             yy_remote_box,
-            make_row("API token", "Stored in ~/.config/yapyap/config.toml (mode 0600)", yy_token_entry),
+            make_row("API token", "Saved locally (mode 0600)", yy_token_entry),
             0, 0, 0,
         );
 
@@ -2157,7 +2277,7 @@ fn main() {
         gtk_box_pack_start(test_ctrl, yy_test_lbl, 0, 0, 0);
         gtk_box_pack_start(
             yy_remote_box,
-            make_row("Connection check", "Verify server reachability, auth, and latency", test_ctrl),
+            make_row("Connection check", "", test_ctrl),
             0, 0, 0,
         );
         gtk_widget_show_all(yy_remote_box);
@@ -2170,7 +2290,7 @@ fn main() {
         gtk_widget_set_size_request(yy_local_model_combo, 290, -1);
         gtk_box_pack_start(
             yy_local_box,
-            make_row("Whisper model", "GGML model run locally via whisperd on 127.0.0.1", yy_local_model_combo),
+            make_row("Whisper model", "", yy_local_model_combo),
             0, 0, 0,
         );
 
@@ -2195,7 +2315,7 @@ fn main() {
         gtk_box_pack_start(dl_ctrl, yy_local_dl_bar, 0, 0, 0);
         gtk_box_pack_start(
             yy_local_box,
-            make_row("Runtime & model", "Installed under ~/.local/share/ferrite/dictation", dl_ctrl),
+            make_row("Runtime & model", "~/.local/share/ferrite/dictation", dl_ctrl),
             0, 0, 0,
         );
         gtk_widget_show_all(yy_local_box);
@@ -2213,7 +2333,7 @@ fn main() {
         gtk_widget_set_size_request(yy_chord_btn, 290, -1);
         gtk_box_pack_start(
             grp_yy_beh,
-            make_row("Push-to-talk hotkey", "Click, then hold any key combination to record", yy_chord_btn),
+            make_row("Push-to-talk hotkey", "Click, then hold keys to record", yy_chord_btn),
             0, 0, 0,
         );
 
@@ -2221,7 +2341,7 @@ fn main() {
         gtk_widget_set_size_request(yy_mic_combo, 290, -1);
         gtk_box_pack_start(
             grp_yy_beh,
-            make_row("Dictation microphone", "ALSA capture device used when recording", yy_mic_combo),
+            make_row("Dictation microphone", "", yy_mic_combo),
             0, 0, 0,
         );
 
@@ -2232,7 +2352,7 @@ fn main() {
         set_combo_id(yy_mode_combo, &yy_cfg.output_mode);
         gtk_box_pack_start(
             grp_yy_beh,
-            make_row("Output mode", "How transcribed speech is delivered", yy_mode_combo),
+            make_row("Output mode", "", yy_mode_combo),
             0, 0, 0,
         );
 
@@ -2240,7 +2360,7 @@ fn main() {
         gtk_switch_set_active(yy_duck_sw, if yy_cfg.ducking_enabled { 1 } else { 0 });
         gtk_box_pack_start(
             grp_yy_beh,
-            make_row("Audio ducking", "Lower FerriteMix playback volume while dictating", yy_duck_sw),
+            make_row("Audio ducking", "Lower playback volume while speaking", yy_duck_sw),
             0, 0, 0,
         );
 
@@ -2257,7 +2377,7 @@ fn main() {
         gtk_box_pack_start(duck_ctrl, yy_duck_val_lbl, 0, 0, 0);
         gtk_box_pack_start(
             grp_yy_beh,
-            make_row("Ducking level", "Target playback volume while speaking", duck_ctrl),
+            make_row("Ducking level", "", duck_ctrl),
             0, 0, 0,
         );
         gtk_box_pack_start(dict_body, grp_yy_beh, 0, 0, 0);
@@ -2281,7 +2401,7 @@ fn main() {
         set_combo_id(kb_layout_combo, if inp.xkb_layout.is_empty() { "us" } else { &inp.xkb_layout });
         gtk_box_pack_start(
             grp_kb_lay,
-            make_row("Keyboard layout", "Active XKB keymap for labwc", kb_layout_combo),
+            make_row("Keyboard layout", "", kb_layout_combo),
             0, 0, 0,
         );
 
@@ -2296,7 +2416,7 @@ fn main() {
         set_combo_id(kb_variant_combo, &inp.xkb_variant);
         gtk_box_pack_start(
             grp_kb_lay,
-            make_row("Layout variant", "Optional keymap variant (e.g. Colemak, Dvorak, Intl)", kb_variant_combo),
+            make_row("Layout variant", "", kb_variant_combo),
             0, 0, 0,
         );
 
@@ -2308,7 +2428,7 @@ fn main() {
         set_combo_id(kb_caps_combo, &inp.caps_option);
         gtk_box_pack_start(
             grp_kb_lay,
-            make_row("Caps Lock behavior", "Remap Caps Lock for Escape, Control, or push-to-talk", kb_caps_combo),
+            make_row("Caps Lock behavior", "", kb_caps_combo),
             0, 0, 0,
         );
 
@@ -2316,7 +2436,7 @@ fn main() {
         gtk_switch_set_active(kb_swap_win_sw, if inp.swap_lalt_lwin { 1 } else { 0 });
         gtk_box_pack_start(
             grp_kb_lay,
-            make_row("Swap Left Alt and Super", "macOS-style Command / Option placement", kb_swap_win_sw),
+            make_row("Swap Left Alt and Super", "macOS-style modifier layout", kb_swap_win_sw),
             0, 0, 0,
         );
 
@@ -2324,7 +2444,7 @@ fn main() {
         gtk_switch_set_active(kb_swap_ctl_sw, if inp.swap_lalt_lctl { 1 } else { 0 });
         gtk_box_pack_start(
             grp_kb_lay,
-            make_row("Swap Left Alt and Control", "Place Control next to the spacebar", kb_swap_ctl_sw),
+            make_row("Swap Left Alt and Control", "", kb_swap_ctl_sw),
             0, 0, 0,
         );
         gtk_box_pack_start(kb_body, grp_kb_lay, 0, 0, 0);
@@ -2333,14 +2453,14 @@ fn main() {
         let (kb_rate_w, kb_rate_step) = make_stepper(inp.repeat_rate, 10, 100, 5, "/s");
         gtk_box_pack_start(
             grp_kb_rep,
-            make_row("Repeat rate", "Characters per second when holding a key", kb_rate_w),
+            make_row("Repeat rate", "", kb_rate_w),
             0, 0, 0,
         );
 
         let (kb_delay_w, kb_delay_step) = make_stepper(inp.repeat_delay, 100, 1000, 25, "ms");
         gtk_box_pack_start(
             grp_kb_rep,
-            make_row("Repeat delay", "Milliseconds before key repeat starts", kb_delay_w),
+            make_row("Repeat delay", "", kb_delay_w),
             0, 0, 0,
         );
 
@@ -2348,7 +2468,7 @@ fn main() {
         gtk_switch_set_active(kb_numlock_sw, if inp.numlock { 1 } else { 0 });
         gtk_box_pack_start(
             grp_kb_rep,
-            make_row("NumLock on login", "Enable keypad numbers when labwc starts", kb_numlock_sw),
+            make_row("NumLock on login", "", kb_numlock_sw),
             0, 0, 0,
         );
         gtk_box_pack_start(kb_body, grp_kb_rep, 0, 0, 0);
@@ -2366,7 +2486,7 @@ fn main() {
         set_combo_id(ms_accel_combo, &inp.accel_profile);
         gtk_box_pack_start(
             grp_ms_ptr,
-            make_row("Acceleration profile", "Flat disables pointer acceleration for crisp precision", ms_accel_combo),
+            make_row("Acceleration profile", "", ms_accel_combo),
             0, 0, 0,
         );
 
@@ -2382,7 +2502,7 @@ fn main() {
         gtk_box_pack_start(spd_ctrl, ms_speed_lbl, 0, 0, 0);
         gtk_box_pack_start(
             grp_ms_ptr,
-            make_row("Pointer speed", "libinput sensitivity scale (-1.00 to +1.00)", spd_ctrl),
+            make_row("Pointer speed", "", spd_ctrl),
             0, 0, 0,
         );
 
@@ -2398,7 +2518,7 @@ fn main() {
         gtk_box_pack_start(scr_ctrl, ms_scroll_lbl, 0, 0, 0);
         gtk_box_pack_start(
             grp_ms_ptr,
-            make_row("Scroll wheel speed", "Multiplier for mouse wheel scrolling", scr_ctrl),
+            make_row("Scroll wheel speed", "", scr_ctrl),
             0, 0, 0,
         );
         gtk_box_pack_start(ms_body, grp_ms_ptr, 0, 0, 0);
@@ -2408,7 +2528,7 @@ fn main() {
         gtk_switch_set_active(ms_natural_sw, if inp.natural_scroll { 1 } else { 0 });
         gtk_box_pack_start(
             grp_ms_btn,
-            make_row("Natural scrolling", "Scroll content in the direction of finger motion", ms_natural_sw),
+            make_row("Natural scrolling", "", ms_natural_sw),
             0, 0, 0,
         );
 
@@ -2416,7 +2536,7 @@ fn main() {
         gtk_switch_set_active(ms_left_sw, if inp.left_handed { 1 } else { 0 });
         gtk_box_pack_start(
             grp_ms_btn,
-            make_row("Left-handed buttons", "Swap primary and secondary mouse buttons", ms_left_sw),
+            make_row("Left-handed buttons", "", ms_left_sw),
             0, 0, 0,
         );
 
@@ -2424,14 +2544,14 @@ fn main() {
         gtk_switch_set_active(ms_middle_sw, if inp.middle_emulation { 1 } else { 0 });
         gtk_box_pack_start(
             grp_ms_btn,
-            make_row("Middle-click emulation", "Press left and right together for middle click", ms_middle_sw),
+            make_row("Middle-click emulation", "Left + right click together", ms_middle_sw),
             0, 0, 0,
         );
 
         let (ms_dblclick_w, ms_dblclick_step) = make_stepper(inp.double_click_time, 150, 1200, 25, "ms");
         gtk_box_pack_start(
             grp_ms_btn,
-            make_row("Double-click interval", "Maximum milliseconds between clicks", ms_dblclick_w),
+            make_row("Double-click interval", "", ms_dblclick_w),
             0, 0, 0,
         );
         gtk_box_pack_start(ms_body, grp_ms_btn, 0, 0, 0);
@@ -2470,7 +2590,51 @@ fn main() {
         let p_ms = cstr("mouse");
         gtk_stack_add_named(stack, wrap_scroll(ms_body), p_ms.as_ptr());
 
-        // ================= PAGE 5: DISPLAY =================
+        // ================= PAGE 5: SHORTCUTS =================
+        let sc_body = make_page_box();
+        let add_sc_group = |title: &str, items: &[(&str, &str)]| {
+            let g = make_group(title);
+            for &(action, keys) in items {
+                let kcap = make_label(keys, "sh-shortcut-key");
+                gtk_box_pack_start(g, make_row(action, "", kcap), 0, 0, 0);
+            }
+            gtk_box_pack_start(sc_body, g, 0, 0, 0);
+        };
+        add_sc_group(
+            "Applications",
+            &[
+                ("App launcher", "Super + D  /  Alt + Space"),
+                ("Terminal", "Super + Enter"),
+                ("Files", "Super + E"),
+                ("Settings", "Super + ,"),
+                ("Browser (Helium)", "Super + B"),
+                ("Antigravity CLI", "Super + A"),
+                ("Screenshot", "Super + Shift + S"),
+            ],
+        );
+        add_sc_group(
+            "Windows",
+            &[
+                ("Switch windows", "Alt + Tab"),
+                ("Snap left / right", "Super + ← / →"),
+                ("Maximize / restore", "Super + ↑ / ↓"),
+                ("Fullscreen", "Super + F"),
+                ("Close window", "Super + Q"),
+                ("Drag borderless window", "Alt + Left Drag"),
+            ],
+        );
+        add_sc_group(
+            "Desktop",
+            &[
+                ("Toggle taskbar", "Super + /"),
+                ("Reload compositor config", "Super + Shift + C"),
+                ("Exit to shell", "Super + Shift + E"),
+            ],
+        );
+        let p_sc = cstr("shortcuts");
+        gtk_stack_add_named(stack, wrap_scroll(sc_body), p_sc.as_ptr());
+
+        // ================= PAGE 6: DISPLAY =================
         let disp = system::query_display();
         let disp_body = make_page_box();
 
@@ -2483,7 +2647,7 @@ fn main() {
         let disp_out_lbl = make_label(&out_summary, "sh-value-mono");
         gtk_box_pack_start(
             grp_disp,
-            make_row("Active output", "Detected Wayland DRM output", disp_out_lbl),
+            make_row("Active output", "", disp_out_lbl),
             0, 0, 0,
         );
 
@@ -2504,7 +2668,7 @@ fn main() {
         }
         gtk_box_pack_start(
             grp_disp,
-            make_row("Resolution & refresh", "Native panel mode and refresh rate", disp_mode_combo),
+            make_row("Resolution & refresh", "", disp_mode_combo),
             0, 0, 0,
         );
 
@@ -2533,7 +2697,7 @@ fn main() {
         set_combo_id(disp_scale_combo, scale_match);
         gtk_box_pack_start(
             grp_disp,
-            make_row("Display scale", "Exact fractional scale with v40 slight font hinting", disp_scale_combo),
+            make_row("Display scale", "", disp_scale_combo),
             0, 0, 0,
         );
         gtk_box_pack_start(disp_body, grp_disp, 0, 0, 0);
@@ -2541,8 +2705,8 @@ fn main() {
         let p_disp = cstr("display");
         gtk_stack_add_named(stack, wrap_scroll(disp_body), p_disp.as_ptr());
 
-        // ================= PAGE 6: SENSORS & ABOUT =================
-        let sys_body = make_page_box();
+        // ================= PAGE 7: SENSORS =================
+        let sens_body = make_page_box();
 
         let grp_sens = make_group("Hardware Telemetry");
         let bento = gtk_grid_new();
@@ -2580,21 +2744,39 @@ fn main() {
         gtk_grid_attach(bento, bento_board_card, 0, 2, 2, 1);
 
         gtk_box_pack_start(grp_sens, bento, 0, 0, 0);
-        gtk_box_pack_start(sys_body, grp_sens, 0, 0, 0);
+        gtk_box_pack_start(sens_body, grp_sens, 0, 0, 0);
+
+        let p_sens = cstr("sensors");
+        gtk_stack_add_named(stack, wrap_scroll(sens_body), p_sens.as_ptr());
+
+        // ================= PAGE 8: ABOUT =================
+        let about_body = make_page_box();
+
+        let about_hero = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 16);
+        add_class(about_hero, "sh-about-hero");
+        attach_squircle(about_hero, SquircleKind::Card);
+        let hero_ico = make_icon("ferrite-os", 48);
+        let hero_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
+        gtk_widget_set_valign(hero_col, GTK_ALIGN_CENTER);
+        gtk_box_pack_start(hero_col, make_label("Ferrite OS", "sh-about-name"), 0, 0, 0);
+        gtk_box_pack_start(hero_col, make_label("Standalone x86_64 Rust kernel & Wayland desktop", "sh-about-sub"), 0, 0, 0);
+        gtk_box_pack_start(about_hero, hero_ico, 0, 0, 0);
+        gtk_box_pack_start(about_hero, hero_col, 1, 1, 0);
+        gtk_box_pack_start(about_body, about_hero, 0, 0, 0);
 
         let grp_about = make_group("System");
         let sys_os_lbl = make_label("Ferrite OS", "sh-value-mono");
         let sys_kernel_lbl = make_label("—", "sh-value-mono");
         let sys_cpu_lbl = make_label("—", "sh-value-mono");
         let sys_uptime_lbl = make_label("—", "sh-value-mono");
-        gtk_box_pack_start(grp_about, make_row("Operating system", "Ferrite-Dark user-local desktop", sys_os_lbl), 0, 0, 0);
-        gtk_box_pack_start(grp_about, make_row("Kernel", "Active kernel release", sys_kernel_lbl), 0, 0, 0);
-        gtk_box_pack_start(grp_about, make_row("Processor", "Detected CPU topology", sys_cpu_lbl), 0, 0, 0);
-        gtk_box_pack_start(grp_about, make_row("Uptime", "Time since boot", sys_uptime_lbl), 0, 0, 0);
-        gtk_box_pack_start(sys_body, grp_about, 0, 0, 0);
+        gtk_box_pack_start(grp_about, make_row("Operating system", "", sys_os_lbl), 0, 0, 0);
+        gtk_box_pack_start(grp_about, make_row("Kernel", "", sys_kernel_lbl), 0, 0, 0);
+        gtk_box_pack_start(grp_about, make_row("Processor", "", sys_cpu_lbl), 0, 0, 0);
+        gtk_box_pack_start(grp_about, make_row("Uptime", "", sys_uptime_lbl), 0, 0, 0);
+        gtk_box_pack_start(about_body, grp_about, 0, 0, 0);
 
-        let p_sys = cstr("system");
-        gtk_stack_add_named(stack, wrap_scroll(sys_body), p_sys.as_ptr());
+        let p_about = cstr("about");
+        gtk_stack_add_named(stack, wrap_scroll(about_body), p_about.as_ptr());
 
         // Docked full-bleed footer bar: exact 56px height matching sidebar footer, only shown on editable pages
         let footer_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
@@ -2622,7 +2804,6 @@ fn main() {
             nav_entries,
             stack,
             pane_title,
-            header_pill,
             footer_bar,
             status_label,
             active_page: "sound",
@@ -2732,6 +2913,9 @@ fn main() {
 
         // Wire signals
         connect(window, "destroy", on_destroy as *const c_void, app_void);
+        connect(window, "button-press-event", on_window_edge_press as *const c_void, app_void);
+        connect(hdr_ebox, "button-press-event", on_window_drag_press as *const c_void, app_void);
+        connect(rail_foot_ebox, "button-press-event", on_window_drag_press as *const c_void, app_void);
         connect(window, "key-press-event", on_key_press as *const c_void, app_void);
         connect(window, "key-release-event", on_key_release as *const c_void, app_void);
         connect(close_btn, "clicked", on_close_clicked as *const c_void, app_void);

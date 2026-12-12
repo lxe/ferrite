@@ -6,7 +6,7 @@
   </core>
   <theme>
     <name>Ferrite-Dark</name>
-    <cornerRadius>10</cornerRadius>
+    <cornerRadius>12</cornerRadius>
     <dropShadows>yes</dropShadows>
     <dropShadowsOnTiled>no</dropShadowsOnTiled>
     <font place="ActiveWindow">
@@ -172,7 +172,7 @@
       <action name="SetDecorations" decorations="border" forceSSD="yes"/>
     </windowRule>
     <windowRule identifier="ferrite-settings" type="normal">
-      <action name="SetDecorations" decorations="border" forceSSD="yes"/>
+      <action name="SetDecorations" decorations="none"/>
     </windowRule>
   </windowRules>
 </labwc_config>
