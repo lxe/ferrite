@@ -152,11 +152,11 @@ pub fn set_slice_end(ns: u64) {
     let pc = crate::arch::gdt::percpu();
     let armed = pc.timer_armed.load(Ordering::Relaxed);
     if ns == u64::MAX && pc.slice_end.load(Ordering::Relaxed) == u64::MAX {
-        // When exiting idle to run a sole task (`slice_end == u64::MAX`), ensure
-        // the 2s per-CPU watchdog heartbeat timer is armed if currently disarmed.
+        // When running a sole task (`slice_end == u64::MAX`), ensure the 2s
+        // per-CPU watchdog heartbeat timer is armed if currently disarmed.
         if armed == u64::MAX
             && WATCHDOG_ENABLED.load(Ordering::Relaxed)
-            && !crate::task::sched::is_cpu_idle(pc.cpu_id as usize)
+            && (pc.cpu_id <= 1 || pc.watchdog_ns.load(Ordering::Relaxed) != 0)
         {
             reprogram_local();
         }
@@ -184,10 +184,22 @@ static WATCHDOG_RFLAGS: AtomicU64 = AtomicU64::new(0);
 static WATCHDOG_BT: [AtomicU64; WATCHDOG_BT_DEPTH] = [const { AtomicU64::new(0) }; WATCHDOG_BT_DEPTH];
 
 /// Arm the cross-CPU hard-lockup watchdog once SMP APs are running.
+///
+/// Ownership invariant: after `enable_watchdog()`, each logical CPU `c` is the
+/// sole writer of `percpu(c).watchdog_ns`:
+/// - `0` means CPU `c >= 2` is parked in `idle_loop()` (watchdog disarmed).
+/// - `> 0` means CPU `c` is active (or is a permanent watcher `c <= 1`) and
+///   last proved liveness at that monotonic nanosecond timestamp.
+///
+/// Decoupling the watchdog from `sched::IDLE_CPUS` eliminates false hard-lockup
+/// panics when a remote waker eagerly clears `IDLE_CPUS` before a long-idle
+/// core (e.g. an E-core parked in `mwait`) has woken up and refreshed its clock.
 pub fn enable_watchdog() {
-    let t = now();
+    let t = now().max(1);
     let n = crate::arch::smp::online_cpus() as usize;
-    for c in 0..n {
+    // Arm the two permanent mutual watcher CPUs (0 and 1); CPUs 2..n start
+    // parked in `idle_loop()` with `watchdog_ns == 0` and self-arm upon wakeup.
+    for c in 0..n.min(2) {
         let p = crate::arch::smp::percpu_of(c);
         if !p.is_null() {
             unsafe { (*p).watchdog_ns.store(t, Ordering::Release); }
@@ -198,6 +210,52 @@ pub fn enable_watchdog() {
     // Kick CPU 1 once so its 2 s watchdog timer is armed and can detect a CPU 0 hard lockup.
     if n > 1 {
         crate::irq::send_ipi(crate::arch::smp::apic_id_of(1), crate::irq::TIMER_VEC);
+    }
+}
+
+/// Disarm this CPU's watchdog right before parking in `idle_loop()` (IRQs disabled).
+/// Permanent watchers (CPUs 0 and 1) stay armed and keep ticking every 2 s.
+#[inline]
+pub fn watchdog_enter_idle() {
+    let pc = crate::arch::gdt::percpu();
+    if pc.cpu_id >= 2 {
+        pc.watchdog_ns.store(0, Ordering::Release);
+    }
+}
+
+/// Arm this CPU's watchdog with a fresh timestamp and ensure its 2 s LAPIC
+/// heartbeat timer is programmed before leaving `idle_loop()` to run tasks.
+#[inline]
+pub fn watchdog_exit_idle() {
+    let pc = crate::arch::gdt::percpu();
+    if pc.cpu_id >= 2 && WATCHDOG_ENABLED.load(Ordering::Relaxed) {
+        pc.watchdog_ns.store(now().max(1), Ordering::Release);
+        if pc.timer_armed.load(Ordering::Relaxed) == u64::MAX {
+            reprogram_local();
+        }
+    }
+}
+
+/// Temporarily arm the watchdog while servicing an IRQ on an otherwise-idle
+/// CPU (`c >= 2`) so a hard lockup inside an interrupt handler is still caught.
+/// Returns `true` if `watchdog_irq_exit` must disarm it again on return.
+#[inline]
+pub fn watchdog_irq_enter() -> bool {
+    if !WATCHDOG_ENABLED.load(Ordering::Relaxed) { return false }
+    let pc = crate::arch::gdt::percpu();
+    if pc.cpu_id >= 2 && pc.watchdog_ns.load(Ordering::Relaxed) == 0 {
+        pc.watchdog_ns.store(now().max(1), Ordering::Release);
+        return true;
+    }
+    false
+}
+
+/// Restore the disarmed idle watchdog state after an IRQ on an idle CPU finishes.
+#[inline]
+pub fn watchdog_irq_exit(was_idle: bool) {
+    if was_idle {
+        let pc = crate::arch::gdt::percpu();
+        pc.watchdog_ns.store(0, Ordering::Release);
     }
 }
 
@@ -268,15 +326,15 @@ fn watchdog_check(now_ns: u64, my_cpu: usize) {
     if n <= 1 { return }
     for c in 0..n {
         if c == my_cpu { continue }
-        if crate::task::sched::is_cpu_idle(c) { continue }
         let p = crate::arch::smp::percpu_of(c);
         if p.is_null() { continue }
         let last = unsafe { (*p).watchdog_ns.load(Ordering::Acquire) };
         if last == 0 { continue }
         let age = now_ns.saturating_sub(last);
         if age > WATCHDOG_TIMEOUT_NS {
-            // Re-check idle after observing stale timestamp to rule out exit-idle race
-            if crate::task::sched::is_cpu_idle(c) { continue }
+            // Re-read once to rule out a concurrent disarm-to-idle or refresh.
+            let last2 = unsafe { (*p).watchdog_ns.load(Ordering::Acquire) };
+            if last2 == 0 || now_ns.saturating_sub(last2) <= WATCHDOG_TIMEOUT_NS { continue }
             if WATCHDOG_TARGET_CPU.compare_exchange(u32::MAX, c as u32, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
                 WATCHDOG_DONE.store(false, Ordering::Release);
                 crate::irq::send_nmi(crate::arch::smp::apic_id_of(c));
@@ -302,6 +360,10 @@ fn watchdog_check(now_ns: u64, my_cpu: usize) {
 /// resulting early interrupt is harmless and far cheaper than an MSR write (a VM
 /// exit under KVM) on every context switch.
 fn reprogram_local() {
+    reprogram_local_inner(false);
+}
+
+fn reprogram_local_inner(from_idle_irq: bool) {
     let irq = cpu::irq_save();
     let pc = crate::arch::gdt::percpu();
     let mut next = pc.slice_end.load(Ordering::Relaxed);
@@ -312,7 +374,7 @@ fn reprogram_local() {
         let cid = pc.cpu_id as usize;
         let need_wd = cid == 0
             || (cid == 1 && crate::arch::smp::online_cpus() > 1)
-            || !crate::task::sched::is_cpu_idle(cid);
+            || (!from_idle_irq && pc.watchdog_ns.load(Ordering::Relaxed) != 0);
         if need_wd {
             next = next.min(now().saturating_add(WATCHDOG_TICK_NS));
         }
@@ -329,11 +391,13 @@ fn reprogram_local() {
     cpu::irq_restore(irq);
 }
 
-pub fn timer_irq() {
+pub fn timer_irq(from_idle: bool) {
     let now = now();
     let pc = crate::arch::gdt::percpu();
     pc.timer_armed.store(u64::MAX, Ordering::Relaxed);
-    pc.watchdog_ns.store(now, Ordering::Release);
+    if !from_idle {
+        pc.watchdog_ns.store(now.max(1), Ordering::Release);
+    }
     if pc.cpu_id == 0 {
         crate::vdso::tick(now);
         loop {
@@ -364,7 +428,7 @@ pub fn timer_irq() {
         pc.slice_end.store(u64::MAX, Ordering::Relaxed);
         crate::task::sched::set_need_resched();
     }
-    reprogram_local();
+    reprogram_local_inner(from_idle);
 }
 
 /// Render a Linux-compatible `/proc/timer_list` snapshot (`Timer List Version`,

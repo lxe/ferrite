@@ -40,7 +40,9 @@ export XDG_RUNTIME_DIR=/run/user/1000 WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVI
 mkdir -p -m 700 "$XDG_RUNTIME_DIR"
 labwc -C /etc/xdg/labwc >/tmp/soak-labwc.log 2>&1 &
 LPID=$!
-sleep 2
+# Let idle CPUs sit parked past the 12 s WATCHDOG_TIMEOUT_NS before unleashing
+# a 24-CPU burst (reproduces bare-metal E-cores idling until agy/Helium launch).
+sleep 15
 export WAYLAND_DISPLAY=$(ls "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null | head -1 | xargs -r basename)
 echo "SOAK_WAYLAND=$WAYLAND_DISPLAY"
 
@@ -97,6 +99,14 @@ static void *w(void *arg) {{
 }}
 int main(void) {{
     syscall(SYS_membarrier, 0x10, 0);
+    // Brief 24-thread burst wakes all 24 CPUs simultaneously after the 15s idle warmup
+    // without starving labwc/helium/curl on a 24-vCPU VM for the full 45s soak.
+    pthread_t burst[24];
+    for (int i = 0; i < 24; i++) pthread_create(&burst[i], NULL, w, (void*)(intptr_t)i);
+    sleep(2);
+    atomic_store(&stop, 1);
+    for (int i = 0; i < 24; i++) pthread_join(burst[i], NULL);
+    atomic_store(&stop, 0);
     pthread_t t[16];
     for (int i = 0; i < 16; i++) pthread_create(&t[i], NULL, w, (void*)(intptr_t)i);
     sleep({soak_secs});

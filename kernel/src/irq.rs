@@ -267,6 +267,7 @@ pub fn quiesce_all() {
 }
 
 pub fn dispatch(vec: u8) {
+    let wd_idle = crate::time::watchdog_irq_enter();
     match vec {
         v if v >= MSI_FIRST && (v as usize) < MSI_FIRST as usize + MSI_COUNT => {
             let idx = (v - MSI_FIRST) as usize;
@@ -282,7 +283,7 @@ pub fn dispatch(vec: u8) {
             }
             eoi();
         }
-        TIMER_VEC => { eoi(); crate::time::timer_irq(); }
+        TIMER_VEC => { eoi(); crate::time::timer_irq(wd_idle); }
         RESCHED_VEC => { eoi(); crate::task::sched::set_need_resched(); }
         KICK_VEC => { eoi(); }
         TLB_SHOOTDOWN_VEC => { crate::mm::vm::tlb_shootdown_ipi(); eoi(); }
@@ -290,4 +291,5 @@ pub fn dispatch(vec: u8) {
         v if v == IRQ_BASE + 4 => { crate::tty::serial_irq(); eoi(); }
         _ => { eoi(); }
     }
+    crate::time::watchdog_irq_exit(wd_idle);
 }
