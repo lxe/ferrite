@@ -81,7 +81,12 @@ pub fn wait(addr: u64, val: u32, deadline: Option<u64>, bitset: u32, private: bo
         }
         if w.woken.load(Ordering::Acquire) { return Ok(0) }
     }
-    match r { Ok(()) => Ok(0), Err(ETIMEDOUT) => Err(ETIMEDOUT), Err(_) => Err(ERESTARTSYS) }
+    match r {
+        Ok(()) => Ok(0),
+        Err(ETIMEDOUT) => Err(ETIMEDOUT),
+        // Timed FUTEX_WAIT must not silently restart with the full relative timeout under SA_RESTART.
+        Err(_) => if deadline.is_some() { Err(ERESTART_RESTARTBLOCK) } else { Err(ERESTARTSYS) },
+    }
 }
 
 fn wake_key(k: (u64, u64), n: u32, bitset: u32) -> usize {

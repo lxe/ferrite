@@ -342,7 +342,7 @@ pub fn deliver(f: &mut TrapFrame) -> bool {
     if cur.exec_killed.load(Ordering::Acquire) {
         process::exit_thread(0);
     }
-    let (sig, info) = {
+    let (sig, info) = loop {
         let mut s = cur.sig.lock();
         let shared = cur.proc.shared_pending.load(Ordering::Acquire);
         let ready = (s.pending | shared) & (!s.mask | UNBLOCKABLE);
@@ -351,23 +351,42 @@ pub fn deliver(f: &mut TrapFrame) -> bool {
         let sync_mask = bit(SIGSEGV) | bit(SIGBUS) | bit(SIGILL) | bit(SIGFPE) | bit(SIGTRAP) | bit(SIGSYS);
         let pick = if ready & sync_mask & s.pending != 0 { ready & sync_mask & s.pending } else { ready };
         let sig = pick.trailing_zeros() + 1;
+        let from_thread = (s.pending & bit(sig)) != 0;
         let si = if sig >= 32 {
             if let Some(idx) = s.rt_queue.iter().position(|(x, _)| *x == sig) {
                 let (_, info) = s.rt_queue.remove(idx);
                 let more = s.rt_queue.iter().any(|(x, _)| *x == sig);
                 if !more {
-                    if s.pending & bit(sig) != 0 { s.pending &= !bit(sig); } else { cur.proc.shared_pending.fetch_and(!bit(sig), Ordering::AcqRel); }
+                    if from_thread {
+                        s.pending &= !bit(sig);
+                    } else {
+                        let prev = cur.proc.shared_pending.fetch_and(!bit(sig), Ordering::AcqRel);
+                        if prev & bit(sig) == 0 { continue }
+                    }
                 }
                 info
             } else {
-                if s.pending & bit(sig) != 0 { s.pending &= !bit(sig); } else { cur.proc.shared_pending.fetch_and(!bit(sig), Ordering::AcqRel); }
+                if from_thread {
+                    s.pending &= !bit(sig);
+                } else {
+                    let prev = cur.proc.shared_pending.fetch_and(!bit(sig), Ordering::AcqRel);
+                    if prev & bit(sig) == 0 { continue }
+                }
                 s.take_info(sig)
             }
         } else {
-            if s.pending & bit(sig) != 0 { s.pending &= !bit(sig); } else { cur.proc.shared_pending.fetch_and(!bit(sig), Ordering::AcqRel); }
-            s.take_info(sig)
+            if from_thread {
+                s.pending &= !bit(sig);
+            } else {
+                // Atomically claim the process-wide signal so only one thread delivers it.
+                let prev = cur.proc.shared_pending.fetch_and(!bit(sig), Ordering::AcqRel);
+                if prev & bit(sig) == 0 { continue }
+            }
+            let mut info = s.take_info(sig);
+            if info.signo == 0 { info.signo = sig as i32; }
+            info
         };
-        (sig, si)
+        break (sig, si);
     };
     let (sig, info) = if ptrace::is_traced(&cur) && sig != SIGKILL {
         match ptrace::on_signal_deliver(&cur, f, sig, info) {
