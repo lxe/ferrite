@@ -85,7 +85,7 @@ static uint32_t logical_h = BAR_HEIGHT;
 static uint32_t scale120 = 120;
 static double ptr_x = -1, ptr_y = -1;
 static bool configured = false;
-static bool needs_redraw = true;
+static bool needs_redraw = false;
 static bool running = true;
 
 // Cached telemetry state (refreshed ~1 Hz)
@@ -984,7 +984,7 @@ int main(void) {
             }
         }
         if (!running) break;
-        if (needs_redraw) {
+        if (configured && needs_redraw) {
             wl_display_cancel_read(display);
             render();
             wl_display_flush(display);
@@ -1008,7 +1008,7 @@ int main(void) {
             refresh_telemetry();
             needs_redraw = true;
         }
-        if (needs_redraw) {
+        if (configured && needs_redraw) {
             render();
             wl_display_flush(display);
         }

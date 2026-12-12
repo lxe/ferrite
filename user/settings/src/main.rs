@@ -26,23 +26,14 @@ use yapyap::{DownloadProgress, YapYapConfig};
 const THEME_CSS: &str = include_str!("../../rootfs/theme/gtk-3.0/gtk.css");
 
 const APP_CSS: &str = r#"
-window.ferrite-settings {
+window.ferrite-settings,
+window.ferrite-settings.background {
   background-color: transparent;
+  background-image: none;
 }
 
 .sh-right-pane {
   background-color: #15171d;
-}
-
-.sh-drag-pill {
-  min-width: 36px;
-  min-height: 4px;
-  border-radius: 9999px;
-  background-color: rgba(255, 255, 255, 0.14);
-}
-
-.sh-drag-pill:hover {
-  background-color: rgba(255, 255, 255, 0.26);
 }
 
 .sh-shortcut-key {
@@ -1794,7 +1785,8 @@ extern "C" fn on_window_edge_press(w: *mut c_void, ev: *mut GdkEventButton, _dat
     }
     let aw = unsafe { gtk_widget_get_allocated_width(w) } as f64;
     let ah = unsafe { gtk_widget_get_allocated_height(w) } as f64;
-    let m = 7.0;
+    let pad = WINDOW_SHADOW_PAD as f64;
+    let m = pad + 7.0;
     let left = e.x < m;
     let right = e.x > aw - m;
     let top = e.y < m;
@@ -1965,17 +1957,21 @@ fn main() {
 
         let window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
         add_class(window, "ferrite-settings");
-        attach_window_squircle(window);
         gtk_widget_add_events(window, GDK_BUTTON_PRESS_MASK);
         let title_c = cstr("Settings");
         gtk_window_set_title(window, title_c.as_ptr());
         let icon_c = cstr("ferrite-os");
         gtk_window_set_icon_name(window, icon_c.as_ptr());
-        gtk_window_set_default_size(window, 900, 640);
+        gtk_window_set_default_size(
+            window,
+            900 + WINDOW_SHADOW_PAD * 2,
+            640 + WINDOW_SHADOW_PAD * 2,
+        );
         gtk_window_set_resizable(window, 1);
 
-        // Borderless clean split-pane layout
+        // Borderless clean split-pane squircle layout with soft drop shadow
         let root_h = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        attach_window_squircle(window, root_h);
         gtk_container_add(window, root_h);
 
         // ---- Left 240px Navigation Rail ----
@@ -2073,7 +2069,7 @@ fn main() {
         add_class(right_v, "sh-right-pane");
         gtk_box_pack_start(root_h, right_v, 1, 1, 0);
 
-        // Top Pane Header (draggable move bar + centered subtle drag grip pill + close button)
+        // Top Pane Header (entire header is draggable to move the window)
         let hdr_ebox = gtk_event_box_new();
         gtk_event_box_set_visible_window(hdr_ebox, 0);
         gtk_widget_add_events(hdr_ebox, GDK_BUTTON_PRESS_MASK);
@@ -2081,17 +2077,10 @@ fn main() {
         add_class(hdr, "sh-pane-header");
         let pane_title = make_label("Sound", "sh-pane-title");
         gtk_widget_set_valign(pane_title, GTK_ALIGN_CENTER);
-        let drag_pill = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-        add_class(drag_pill, "sh-drag-pill");
-        gtk_widget_set_halign(drag_pill, GTK_ALIGN_CENTER);
-        gtk_widget_set_valign(drag_pill, GTK_ALIGN_CENTER);
-        let drag_tip = cstr("Drag to move window");
-        gtk_widget_set_tooltip_text(hdr_ebox, drag_tip.as_ptr());
         let close_btn = make_icon_button("ferrite-close-symbolic", "", Some("flat"));
         add_class(close_btn, "sh-close-btn");
         gtk_widget_set_valign(close_btn, GTK_ALIGN_CENTER);
-        gtk_box_pack_start(hdr, pane_title, 0, 0, 0);
-        gtk_box_pack_start(hdr, drag_pill, 1, 0, 0);
+        gtk_box_pack_start(hdr, pane_title, 1, 1, 0);
         gtk_box_pack_end(hdr, close_btn, 0, 0, 0);
         gtk_container_add(hdr_ebox, hdr);
         gtk_box_pack_start(right_v, hdr_ebox, 0, 0, 0);

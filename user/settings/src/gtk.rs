@@ -756,24 +756,62 @@ pub fn attach_squircle(w: *mut c_void, kind: SquircleKind) {
 
 const CAIRO_OPERATOR_CLEAR: c_int = 0;
 const CAIRO_OPERATOR_OVER: c_int = 2;
+pub const WINDOW_SHADOW_PAD: c_int = 22;
 
-extern "C" fn on_window_squircle_clip(w: *mut c_void, cr: *mut c_void, _data: *mut c_void) -> c_int {
+extern "C" fn on_window_shadow_draw(w: *mut c_void, cr: *mut c_void, _data: *mut c_void) -> c_int {
+    unsafe {
+        let aw = gtk_widget_get_allocated_width(w) as f64;
+        let ah = gtk_widget_get_allocated_height(w) as f64;
+        let pad = WINDOW_SHADOW_PAD as f64;
+        if aw <= pad * 2.0 + 8.0 || ah <= pad * 2.0 + 8.0 {
+            return 0;
+        }
+        cairo_save(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+        cairo_paint(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+
+        // Multi-pass soft obsidian drop shadow around the squircle window silhouette
+        let bx = pad;
+        let by = pad;
+        let bw = aw - pad * 2.0;
+        let bh = ah - pad * 2.0;
+        let layers = 10;
+        for i in (1..=layers).rev() {
+            let t = i as f64 / layers as f64;
+            let spread = t * (pad - 3.0);
+            let y_off = t * 6.0;
+            let alpha = 0.095 * (1.0 - t * 0.72) * (1.0 - t * 0.72);
+            squircle_path(
+                cr,
+                bx - spread,
+                by - spread + y_off,
+                bw + spread * 2.0,
+                bh + spread * 2.0,
+                16.0 + spread * 0.65,
+            );
+            cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, alpha);
+            cairo_fill(cr);
+        }
+        cairo_restore(cr);
+        0
+    }
+}
+
+extern "C" fn on_content_squircle_clip(w: *mut c_void, cr: *mut c_void, _data: *mut c_void) -> c_int {
     unsafe {
         let aw = gtk_widget_get_allocated_width(w) as f64;
         let ah = gtk_widget_get_allocated_height(w) as f64;
         if aw < 8.0 || ah < 8.0 {
             return 0;
         }
-        cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
-        cairo_paint(cr);
-        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
         squircle_path(cr, 0.5, 0.5, aw - 1.0, ah - 1.0, 16.0);
         cairo_clip(cr);
         0
     }
 }
 
-extern "C" fn on_window_squircle_border(w: *mut c_void, cr: *mut c_void, _data: *mut c_void) -> c_int {
+extern "C" fn on_content_squircle_border(w: *mut c_void, cr: *mut c_void, _data: *mut c_void) -> c_int {
     unsafe {
         let aw = gtk_widget_get_allocated_width(w) as f64;
         let ah = gtk_widget_get_allocated_height(w) as f64;
@@ -785,7 +823,7 @@ extern "C" fn on_window_squircle_border(w: *mut c_void, cr: *mut c_void, _data: 
         squircle_path(cr, 0.5, 0.5, aw - 1.0, ah - 1.0, 16.0);
         let pat = cairo_pattern_create_linear(0.0, 0.5, 0.0, ah - 0.5);
         cairo_pattern_add_color_stop_rgba(pat, 0.0, 1.0, 1.0, 1.0, 0.16);
-        cairo_pattern_add_color_stop_rgba(pat, 0.28, 1.0, 1.0, 1.0, 0.085);
+        cairo_pattern_add_color_stop_rgba(pat, 0.25, 1.0, 1.0, 1.0, 0.085);
         cairo_pattern_add_color_stop_rgba(pat, 1.0, 1.0, 1.0, 1.0, 0.06);
         cairo_set_source(cr, pat);
         cairo_set_line_width(cr, 1.0);
@@ -796,8 +834,9 @@ extern "C" fn on_window_squircle_border(w: *mut c_void, cr: *mut c_void, _data: 
     }
 }
 
-/// Enable transparent RGBA visual + true G2 superellipse squircle window clipping & rim border.
-pub fn attach_window_squircle(window: *mut c_void) {
+/// Enable transparent RGBA visual + soft obsidian drop shadow on `window` and true
+/// G2 superellipse squircle clipping & specular rim border on its inner `content` box.
+pub fn attach_window_squircle(window: *mut c_void, content: *mut c_void) {
     unsafe {
         let screen = gdk_screen_get_default();
         if !screen.is_null() {
@@ -808,7 +847,12 @@ pub fn attach_window_squircle(window: *mut c_void) {
         }
         gtk_widget_set_app_paintable(window, 1);
         gtk_window_set_decorated(window, 0);
+        gtk_widget_set_margin_top(content, WINDOW_SHADOW_PAD);
+        gtk_widget_set_margin_bottom(content, WINDOW_SHADOW_PAD);
+        gtk_widget_set_margin_start(content, WINDOW_SHADOW_PAD);
+        gtk_widget_set_margin_end(content, WINDOW_SHADOW_PAD);
     }
-    connect(window, "draw", on_window_squircle_clip as *const c_void, ptr::null_mut());
-    connect_after(window, "draw", on_window_squircle_border as *const c_void, ptr::null_mut());
+    connect(window, "draw", on_window_shadow_draw as *const c_void, ptr::null_mut());
+    connect(content, "draw", on_content_squircle_clip as *const c_void, ptr::null_mut());
+    connect_after(content, "draw", on_content_squircle_border as *const c_void, ptr::null_mut());
 }
