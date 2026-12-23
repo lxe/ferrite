@@ -39,6 +39,14 @@ for applet in init sh mount; do
   fi
 done
 
+cadir="$root/etc/ssl/certs"
+canme="$cadir/ca-certificates.crt"
+url="https://curl.se/ca/cacert.pem"
+mkdir -p "$cadir"
+wget -O "$canme" "$url"
+chmod 644 "$canme"
+ln -sf certs/ca-certificates.crt "$cadir/../cert.pem"
+
 # once installed and checked, properly refer to it
 bbx="/bin/busybox"
 
