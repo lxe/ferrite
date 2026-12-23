@@ -102,17 +102,17 @@ pub fn sfence() { unsafe { asm!("sfence", options(nostack, preserves_flags)) } }
 #[inline(always)]
 pub fn irq_save() -> bool {
     let f: u64;
-    unsafe { asm!("pushfq; pop {}; cli", out(reg) f, options(nomem, preserves_flags)) };
+    unsafe { asm!("pushfq; pop {}; cli", out(reg) f, options(preserves_flags)) };
     f & (1 << 9) != 0
 }
 #[inline(always)]
 pub fn irq_enabled() -> bool { let f: u64; unsafe { asm!("pushfq; pop {}", out(reg) f, options(nomem, preserves_flags)) }; f & (1 << 9) != 0 }
 #[inline(always)]
-pub fn irq_restore(was: bool) { if was { unsafe { asm!("sti", options(nomem, nostack)) } } }
+pub fn irq_restore(was: bool) { if was { unsafe { asm!("sti", options(nostack)) } } }
 #[inline(always)]
-pub fn irq_enable() { unsafe { asm!("sti", options(nomem, nostack)) } }
+pub fn irq_enable() { unsafe { asm!("sti", options(nostack)) } }
 #[inline(always)]
-pub fn irq_disable() { unsafe { asm!("cli", options(nomem, nostack)) } }
+pub fn irq_disable() { unsafe { asm!("cli", options(nostack)) } }
 #[inline(always)]
 pub fn irqs_enabled() -> bool {
     let f: u64;
