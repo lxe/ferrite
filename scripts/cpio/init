@@ -11,6 +11,7 @@
 export HOME=/ 
 export TERM=xterm
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export ENV=/etc/profile
 
 # system uprising
 
@@ -22,16 +23,26 @@ mkdir -p /dev/pts && mount -t devpts   devpts /dev/pts
 
 # 2nd stage init
 
+hostname rafbox
+hostname >/etc/hostname
+
 stty -echoctl
+printf "\e[?7h"
 {
-  cat /etc/issue || printf "FERRITE "
+  cat /etc/issue
   printf "From kernel start to "
-  grep -m1 "now at" /proc/timer_list ||\
-  printf "now at $(cut -d' ' -f1 /proc/uptime)"
-  printf "s, on:\n"
+  str=$(grep -m1 "now at" /proc/timer_list | cut -f3 -d' ')
+  if [ -n "$str" ]; then
+	  str="$(( (str+500000)/1000000 )) ms"
+  else
+	  str="$(cut -d' ' -f1 /proc/uptime) s"
+  fi
+  printf "now at %s, on:\n" "$str"
   sed -ne "s/model name\t://p" /proc/cpuinfo | grep -n .
+  echo
+  uname -ar | cut -d' ' -f 1,3-6,8
+  printf "Run /init exec /linuxrc, 'halt -f' or 'qq' to exit"
+  busybox | grep -q v1.36 || printf "\n\n"
 } 2>/dev/null
-printf "\e[?7hRun /init exec /linuxrc\n"
+
 exec <>/dev/console >&0 2>&1 /linuxrc
-echo
-while true; do /bin/sh -i; sleep 1; done
