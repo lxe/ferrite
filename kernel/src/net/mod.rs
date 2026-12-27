@@ -550,7 +550,7 @@ pub(crate) fn put_addr(addr: u64, lenp: u64, a: &[u8]) -> KResult<()> {
     let cap: u32 = uaccess::read(lenp)?;
     if (cap as i32) < 0 { return Err(EINVAL) }
     let n = a.len().min(cap as usize);
-    uaccess::copy_to_user(addr, &a[..n])?;
+    if n != 0 { uaccess::copy_to_user(addr, &a[..n])?; }
     uaccess::write(lenp, &(a.len() as u32))?;
     Ok(())
 }

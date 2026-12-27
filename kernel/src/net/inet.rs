@@ -1063,6 +1063,8 @@ impl Sock {
             if self.ty == SOCK_DGRAM {
                 let mut m = POLLOUT | POLLWRNORM;
                 if let Some(h) = st.h { if n.set.get::<udp::Socket>(h).can_recv() { m |= POLLIN | POLLRDNORM } }
+                if st.shut_rd { m |= POLLIN | POLLRDNORM | POLLRDHUP }
+                if st.shut_rd && st.shut_wr { m |= POLLHUP }
                 return m;
             }
             if st.listening {
@@ -1758,15 +1760,24 @@ impl Sock {
                 let end = (off + seg).min(len);
                 let chunk = &data[off..end];
                 let mut flushed = false;
+                // Checked on every attempt, under the lock shutdown() takes: it may come while this
+                // waits. No SIGPIPE for datagrams.
+                let enqueue = || {
+                    let st = self.st.lock();
+                    if st.shut_wr { return Err(EPIPE) }
+                    self.with_net(|n| n.set.get_mut::<udp::Socket>(h).send_slice(chunk, dst))
+                };
                 let res = wait_until(&[&*self.wq], None, || {
-                    match self.with_net(|n| n.set.get_mut::<udp::Socket>(h).send_slice(chunk, dst)) {
+                    match enqueue() {
                         Ok(Ok(())) => Some(Ok(())),
                         Ok(Err(udp::SendError::BufferFull)) => {
                             if !flushed {
                                 flushed = true;
                                 self.flush_net();
-                                if let Ok(Ok(())) = self.with_net(|n| n.set.get_mut::<udp::Socket>(h).send_slice(chunk, dst)) {
-                                    return Some(Ok(()));
+                                match enqueue() {
+                                    Ok(Ok(())) => return Some(Ok(())),
+                                    Ok(Err(_)) => {}
+                                    Err(e) => return Some(Err(e)),
                                 }
                             }
                             if nonblock { Some(Err(EAGAIN)) } else { None }
@@ -2051,6 +2062,7 @@ impl Sock {
             enum UdpGot {
                 Direct(usize, usize, IpEndpoint),
                 Bounce(Vec<u8>, usize, IpEndpoint),
+                Shut,
             }
             // Try NOFAULT zero-copy under NET.lock(); bounce outside lock if user page needs #PF.
             let r = wait_until(&[&*self.wq], deadline, || {
@@ -2076,12 +2088,13 @@ impl Sock {
                 });
                 match r {
                     Ok(Some(x)) => Some(Ok(x)),
-                    Ok(None) => if nonblock { Some(Err(EAGAIN)) } else { None },
+                    Ok(None) => if nonblock { Some(Err(EAGAIN)) } else if self.st.lock().shut_rd { Some(Ok(UdpGot::Shut)) } else { None },
                     Err(e) => Some(Err(e)),
                 }
             });
             let got = match r { Ok(x) => x?, Err(ETIMEDOUT) => return Err(EAGAIN), Err(e) => return Err(e) };
             let (k, n, from) = match got {
+                UdpGot::Shut => return Ok((0, 0, Vec::new())),
                 UdpGot::Direct(k, n, from) => (k, n, from),
                 UdpGot::Bounce(buf, n, from) => {
                     dst.put(0, &buf)?;
@@ -2181,7 +2194,16 @@ impl Sock {
             self.wq.wake_all();
             return Ok(());
         }
-        if self.ty == SOCK_STREAM && st.h.is_none() && !st.listening { return Err(ENOTCONN) }
+        if self.ty == SOCK_DGRAM {
+            // As on Linux, an unconnected socket is shut down too, but reports ENOTCONN.
+            if how != 1 { st.shut_rd = true; }
+            if how != 0 { st.shut_wr = true; }
+            let connected = st.remote.is_some();
+            drop(st);
+            self.wq.wake_all();
+            return if connected { Ok(()) } else { Err(ENOTCONN) };
+        }
+        if st.h.is_none() && !st.listening { return Err(ENOTCONN) }
         if how != 1 { st.shut_rd = true; }
         if how != 0 {
             st.shut_wr = true;
@@ -2392,7 +2414,7 @@ pub fn dispatch(nr: u64, a: [u64; 6], f: &Arc<File>, s: &Sock) -> KResult<i64> {
             let flags = a[3] as u32;
             let mut iov = Iov::one(a[1], a[2] as usize);
             let (n, full, from) = s.recv(&mut iov, a[2] as usize, flags, nb(flags))?;
-            if a[4] != 0 && a[5] != 0 && !from.is_empty() { crate::net::put_addr(a[4], a[5], &from)?; }
+            if a[4] != 0 && a[5] != 0 && (s.ty == SOCK_DGRAM || !from.is_empty()) { crate::net::put_addr(a[4], a[5], &from)?; }
             (if flags & MSG_TRUNC != 0 { full } else { n }) as i64
         }
         46 => sendmsg(s, a[1], a[2] as u32, nb(a[2] as u32))? as i64,
@@ -2493,7 +2515,7 @@ fn recvmsg(s: &Sock, mh: u64, flags: u32, nb: bool) -> KResult<usize> {
     let (n, full, from) = s.recv(&mut iov, len, flags, nb)?;
     if h[0] != 0 {
         let k = from.len().min(h[1] as u32 as usize);
-        uaccess::copy_to_user(h[0], &from[..k])?;
+        if k != 0 { uaccess::copy_to_user(h[0], &from[..k])?; }
         uaccess::write(mh + 8, &(from.len() as u32))?;
     } else { uaccess::write(mh + 8, &0u32)?; }
     uaccess::write(mh + 40, &0u64)?;
