@@ -34,7 +34,7 @@ macro_rules! rw {
 }
 
 impl Transport {
-    rw!(dev_feature, set_dev_feature_sel, u32, 0x04);
+    rw!(dev_feature, _set_dev_feature, u32, 0x04);
     rw!(_drv_feature, set_drv_feature, u32, 0x0c);
     rw!(num_queues, _set_nq, u16, 0x12);
     rw!(status, set_status, u8, 0x14);
@@ -75,7 +75,7 @@ impl Transport {
 
     /// Accept `want & offered`; returns the accepted set, or None if the device refuses.
     pub fn negotiate(&self, want: u64) -> Option<u64> {
-        self.set_dev_feature_sel(0);
+        self.sel(0x00, 0);
         let lo = self.dev_feature() as u64;
         self.sel(0x00, 1);
         let hi = self.dev_feature() as u64;
