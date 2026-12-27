@@ -461,16 +461,17 @@ fn do_stop(cur: &Arc<Task>, sig: u32) {
 
 fn setup_frame(cur: &Task, f: &mut TrapFrame, sig: u32, act: &SigAction, info: &SigInfo) -> KResult<()> {
     let (mask, alt) = { let s = cur.sig.lock(); (s.saved_mask.unwrap_or(s.mask), s.altstack) };
+    // The program chose these addresses. The arithmetic may wrap; copy_to_user refuses the result.
     let mut sp = f.rsp;
-    let on_alt = sp > alt.0 && sp <= alt.0 + alt.1;
+    let on_alt = sp > alt.0 && sp - alt.0 <= alt.1;
     if act.flags & SA_ONSTACK != 0 && alt.2 & 2 == 0 && !on_alt {
-        sp = alt.0 + alt.1;
+        sp = alt.0.wrapping_add(alt.1);
     } else {
-        sp -= 128; // red zone
+        sp = sp.wrapping_sub(128); // red zone
     }
     // FP state: full XSAVE image + MAGIC2 trailer, described in sw_reserved (Linux layout)
     let xs = super::xsave_size();
-    sp = (sp - xs as u64 - 4) & !63;
+    sp = sp.wrapping_sub(xs as u64 + 4) & !63;
     let fp_addr = sp;
     let mut img = FpuArea([0; XSAVE_MAX]);
     cur.save_fpu_into(&mut img);
@@ -482,7 +483,7 @@ fn setup_frame(cur: &Task, f: &mut TrapFrame, sig: u32, act: &SigAction, info: &
     uaccess::copy_to_user(fp_addr, &img.0[..xs + 4])?;
     // rt_sigframe: pretcode(8) + ucontext(304) + siginfo(128)
     const FRAME: u64 = 8 + 304 + 128;
-    sp = ((sp - FRAME) & !15) - 8;
+    sp = (sp.wrapping_sub(FRAME) & !15).wrapping_sub(8);
     let mut b = [0u8; FRAME as usize];
     let put = |b: &mut [u8], off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_ne_bytes());
     put(&mut b, 0, act.restorer);
@@ -533,7 +534,7 @@ fn setup_frame(cur: &Task, f: &mut TrapFrame, sig: u32, act: &SigAction, info: &
 
 pub fn sigreturn(f: &mut TrapFrame) -> KResult<u64> {
     let cur = current();
-    let frame = f.rsp - 8;
+    let frame = f.rsp.wrapping_sub(8);
     let mut b = [0u8; 440];
     uaccess::copy_from_user(&mut b, frame)?;
     let get = |off: usize| {

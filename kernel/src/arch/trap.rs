@@ -73,7 +73,23 @@ trap_common:
     call trap_handler
 .global trap_return
 trap_return:
-    pop %r15
+    testb $3, 144(%rsp)
+    jz 3f
+    /* A program can choose this RIP (signal frame, handler, ptrace, ELF entry). iretq faults
+       on a non-canonical one in the kernel, with the user's GS already in place. Raise the #GP
+       here instead, as if the program had taken it, while the frame is still whole. */
+    mov 136(%rsp), %rax
+    mov %rax, %rcx
+    shl $16, %rcx
+    sar $16, %rcx
+    cmp %rax, %rcx
+    je 3f
+    movq $13, 120(%rsp)
+    movq $0, 128(%rsp)
+    mov %rsp, %rdi
+    call trap_handler
+    jmp trap_return
+3:  pop %r15
     pop %r14
     pop %r13
     pop %r12
