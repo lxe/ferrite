@@ -7,6 +7,8 @@ pub const PROT_WRITE: u32 = 0x2;
 pub const PROT_EXEC: u32 = 0x4;
 
 pub const MAP_SHARED: u32 = 0x01;
+/// Kernel-internal VMA flag: a shared mapping of a file opened without write access.
+pub const VM_NOWRITE: u32 = 1 << 31;
 pub const MAP_PRIVATE: u32 = 0x02;
 pub const MAP_FIXED: u32 = 0x10;
 pub const MAP_ANONYMOUS: u32 = 0x20;

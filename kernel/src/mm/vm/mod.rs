@@ -14,7 +14,7 @@ use crate::sync::SleepRwLock;
 use super::paging::{self, table, A, ADDR_MASK, D, NX, P, PCD, PS, PWT, U, W};
 use super::{frame, page_ptr, PAGE_SIZE, USER_END};
 
-pub use crate::uapi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE};
+pub use crate::uapi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE, VM_NOWRITE};
 pub const MAP_32BIT: u32 = 0x40;
 pub const MAP_GROWSDOWN: u32 = 0x100;
 pub const MAP_NORESERVE: u32 = 0x4000;
@@ -154,7 +154,7 @@ impl Mm {
     /// avoiding O(N) VMA scans when hundreds of mappings exist.
     /// Large mappings (>= 2 MiB) prefer 2 MiB alignment for THP coverage.
     fn get_unmapped(inner: &MmInner, len: u64, hint: u64) -> KResult<u64> {
-        if hint != 0 && hint + len <= USER_END && is_free(&inner.vmas, hint, hint + len) { return Ok(hint) }
+        if hint != 0 && hint.checked_add(len).is_some_and(|end| end <= USER_END) && is_free(&inner.vmas, hint, hint + len) { return Ok(hint) }
         // O(log N) fast path: check immediately below `free_hint`
         let fh = inner.free_hint.min(inner.mmap_base);
         if fh >= len + 0x10000 {
@@ -285,13 +285,15 @@ impl Mm {
 
     pub fn mmap(&self, addr: u64, len: u64, prot: u32, flags: u32, file: Option<Arc<dyn Inode>>, off: u64, name: VmaName) -> KResult<u64> {
         if len == 0 { return Err(EINVAL) }
+        if len > USER_END { return Err(ENOMEM) }
         let len = (len + 4095) & !4095;
         let mut dirty = Vec::new();
         let mut removed_vmas = Vec::new();
         let start = {
             let mut inner = self.inner.write();
             let start = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
-                if addr & 4095 != 0 || addr + len > USER_END { return Err(EINVAL) }
+                if addr & 4095 != 0 { return Err(EINVAL) }
+                if addr >= USER_END || len > USER_END - addr { return Err(ENOMEM) }
                 if flags & MAP_FIXED_NOREPLACE != 0 && !is_free(&inner.vmas, addr, addr + len) { return Err(EEXIST) }
                 dirty = Self::collect_dirty_in_range(self.pml4, &inner, addr, addr + len);
                 self.unmap_locked(&mut inner, addr, len, &mut removed_vmas);
@@ -303,7 +305,7 @@ impl Mm {
                 if s < inner.mmap_base { inner.free_hint = s; }
                 s
             };
-            let vma = Vma { start, end: start + len, prot, flags: flags & (MAP_SHARED | MAP_PRIVATE | MAP_GROWSDOWN), file, pgoff: off / 4096, name };
+            let vma = Vma { start, end: start + len, prot, flags: flags & (MAP_SHARED | MAP_PRIVATE | MAP_GROWSDOWN | VM_NOWRITE), file, pgoff: off / 4096, name };
             inner.vmas.insert(start, vma);
             start
         };
@@ -387,7 +389,7 @@ impl Mm {
                 Some(v) => {
                     // vvar and the vDSO map frames shared by every process (`vdso::map`):
                     // a write fault on these MAP_SHARED VMAs would write the global frame.
-                    shared_special |= matches!(v.name, VmaName::Vdso | VmaName::Vvar);
+                    shared_special |= matches!(v.name, VmaName::Vdso | VmaName::Vvar) || v.flags & VM_NOWRITE != 0;
                     a = v.end
                 }
                 None => return Err(ENOMEM),
