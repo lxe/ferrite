@@ -397,7 +397,7 @@ pub fn sys_prctl(op: u32, a2: u64, a3: u64, a4: u64, a5: u64) -> R {
         }
         3 => Ok(cur.proc.inner.lock().dumpable as i64), // PR_GET_DUMPABLE
         4 => { // PR_SET_DUMPABLE
-            if a2 > 2 { return Err(EINVAL) }
+            if a2 > 1 { return Err(EINVAL) }
             cur.proc.inner.lock().dumpable = a2 as u8;
             Ok(0)
         }
@@ -479,7 +479,8 @@ pub fn sys_futex(addr: u64, op: u32, val: u32, timeout: u64, addr2: u64, val3: u
 }
 pub fn sys_get_robust_list(tid: i32, head: u64, len: u64) -> R {
     let t = if tid == 0 { current_arc() } else { task::find_task(tid).ok_or(ESRCH)? };
-    uaccess::write(head, &t.robust_list.load(Ordering::Relaxed))?;
+    let list = task::ptrace::access_snapshot(&t.proc, task::ptrace::AccessMode::Real, || t.robust_list.load(Ordering::Relaxed))?;
+    uaccess::write(head, &list)?;
     uaccess::write(len, &24u64)?;
     Ok(0)
 }
@@ -492,6 +493,7 @@ pub fn sys_setresuid(r: u32, e: u32, s: u32) -> R {
     let ks = if s == u32::MAX { None } else { Some(uns.to_kuid(s).ok_or(EINVAL)?) };
     let has_cap = crate::ns::ns_capable(&uns, cur.proc.keuid(), cur.proc.cap_eff(), &uns, crate::ns::CAP_SETUID);
     let mut pi = cur.proc.inner.lock();
+    let old = pi.creds;
     let c = &mut pi.creds;
     let old_euid_ns = uns.from_kuid(c.euid);
     let old_any_root = uns.from_kuid(c.uid) == 0 || old_euid_ns == 0 || uns.from_kuid(c.suid) == 0;
@@ -516,6 +518,7 @@ pub fn sys_setresuid(r: u32, e: u32, s: u32) -> R {
         c.cap_effective = c.cap_permitted;
         cur.proc.set_cap_eff(c.cap_effective);
     }
+    if c.euid != old.euid { pi.dumpable = 0; }
     Ok(0)
 }
 pub fn sys_setresgid(r: u32, e: u32, s: u32) -> R {
@@ -526,6 +529,7 @@ pub fn sys_setresgid(r: u32, e: u32, s: u32) -> R {
     let ks = if s == u32::MAX { None } else { Some(uns.to_kgid(s).ok_or(EINVAL)?) };
     let has_cap = crate::ns::ns_capable(&uns, cur.proc.keuid(), cur.proc.cap_eff(), &uns, crate::ns::CAP_SETGID);
     let mut pi = cur.proc.inner.lock();
+    let old = pi.creds;
     let c = &mut pi.creds;
     if !has_cap {
         for v in [kr, ke, ks].into_iter().flatten() {
@@ -535,6 +539,7 @@ pub fn sys_setresgid(r: u32, e: u32, s: u32) -> R {
     if let Some(v) = kr { c.gid = v }
     if let Some(v) = ke { c.egid = v }
     if let Some(v) = ks { c.sgid = v }
+    if c.egid != old.egid { pi.dumpable = 0; }
     Ok(0)
 }
 pub fn sys_getresuid(r: u64, e: u64, s: u64) -> R {

@@ -10,12 +10,13 @@ use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::gdt::{UCS, UDS};
 use crate::arch::trap::TrapFrame;
 use crate::errno::*;
 use crate::mm::uaccess;
+use crate::ns::{ns_capable, CAP_SYS_PTRACE};
 use super::process::{self, Process};
 use super::signal::{self, SigInfo, SIGCHLD, SIGKILL, SIGSTOP, SIGTRAP};
 use super::wait::wait_uninterruptible;
@@ -186,6 +187,8 @@ struct ResumeCmd {
 }
 
 pub struct PtraceState {
+    /// Tells this attachment from a later one.
+    attachment: u64,
     pub tracer_proc: Weak<Process>,
     pub tracer_pid: i32,
     pub seized: bool,
@@ -213,7 +216,9 @@ unsafe impl Send for PtraceState {}
 
 impl PtraceState {
     fn new(tracer: &Arc<Process>, seized: bool, options: u32) -> Self {
+        static NEXT_ATTACHMENT: AtomicU64 = AtomicU64::new(0);
         Self {
+            attachment: NEXT_ATTACHMENT.fetch_add(1, Ordering::Relaxed),
             tracer_proc: Arc::downgrade(tracer),
             tracer_pid: tracer.pid,
             seized,
@@ -255,14 +260,64 @@ pub fn tracer_pid_in_ns(t: &Task, viewer_ns: &Arc<crate::ns::PidNs>) -> i32 {
     0
 }
 
-fn attach_task_to(target: &Arc<Task>, tracer: &Arc<Process>, seized: bool, options: u32) -> KResult<()> {
+/// The caller's IDs that count: the real ones for memory and tracing, the effective ones for `/proc`.
+#[derive(Clone, Copy)]
+pub enum AccessMode { Real, Effective }
+
+fn capable_over(caller: &Process, target: &Process) -> bool {
+    let c = caller.creds();
+    ns_capable(&caller.user_ns(), c.euid, c.cap_effective, &target.user_ns(), CAP_SYS_PTRACE)
+}
+
+/// Whether `caller` may read, write or trace `target` (Linux `__ptrace_may_access`).
+fn may_access(caller: &Process, target: &Process, mode: AccessMode) -> bool {
+    if core::ptr::eq(caller, target) || capable_over(caller, target) { return true }
+    let c = caller.creds();
+    let (uid, gid, caps) = match mode {
+        AccessMode::Real => (c.uid, c.gid, c.cap_permitted),
+        AccessMode::Effective => (c.euid, c.egid, c.cap_effective),
+    };
+    let (t, dumpable) = { let pi = target.inner.lock(); (pi.creds, pi.dumpable) };
+    dumpable == 1
+        && [t.uid, t.euid, t.suid] == [uid; 3]
+        && [t.gid, t.egid, t.sgid] == [gid; 3]
+        && Arc::ptr_eq(&caller.user_ns(), &target.user_ns())
+        && t.cap_permitted & !caps == 0
+}
+
+/// Take something of `target`'s that only a process with access to it may have. The second
+/// check refuses what a set-ID `execve` brought in after the first.
+pub fn access_snapshot<T>(target: &Process, mode: AccessMode, snapshot: impl FnOnce() -> T) -> KResult<T> {
+    let caller = &current().proc;
+    if !may_access(caller, target, mode) { return Err(EPERM) }
+    let value = snapshot();
+    if !may_access(caller, target, mode) { return Err(EPERM) }
+    Ok(value)
+}
+
+/// Whether a set-ID `execve` of `task` may gain privilege: not under a tracer that has none.
+/// Called, and the credentials changed, with `task.ptrace` locked, as is the check for an attach.
+pub fn may_gain_privilege(task: &Task, state: Option<&PtraceState>) -> bool {
+    state.is_none_or(|ps| ps.tracer_proc.upgrade().is_some_and(|tracer| capable_over(&tracer, &task.proc)))
+}
+
+/// Linux `ptrace_access_vm`: a tracer loses the memory of a tracee that is no longer dumpable.
+fn tracee_memory(me: &Process, t: &Task) -> KResult<Arc<crate::mm::vm::Mm>> {
+    let allowed = || t.proc.inner.lock().dumpable == 1 || capable_over(me, &t.proc);
+    if !allowed() { return Err(EIO) }
+    let mm = t.mm();
+    if !allowed() { return Err(EIO) }
+    Ok(mm)
+}
+
+fn attach_task_to(target: &Arc<Task>, tracer: &Arc<Process>, seized: bool, options: u32, check: bool) -> KResult<()> {
     // Reject attaching to self or any thread in our own thread group.
     if target.proc.pid == tracer.pid {
         return Err(EPERM);
     }
     {
         let mut pg = target.ptrace.lock();
-        if pg.is_some() {
+        if pg.is_some() || (check && !may_access(tracer, &target.proc, AccessMode::Real)) {
             return Err(EPERM);
         }
         *pg = Some(Box::new(PtraceState::new(tracer, seized, options)));
@@ -403,7 +458,7 @@ fn ptrace_stop(
 ) -> Option<u32> {
     // Save live FPU & FS/GS bases so tracer sees exact user register state.
     cur.save_user_state();
-    let tracer = {
+    let (tracer, attachment) = {
         let mut pg = cur.ptrace.lock();
         let Some(ref mut ps) = *pg else { return Some(sig) };
         ps.stopped = true;
@@ -418,7 +473,7 @@ fn ptrace_stop(
         ps.stopped_frame = f as *mut TrapFrame;
         ps.regs_dirty = false;
         ps.fpu_dirty = false;
-        ps.tracer_proc.upgrade()
+        (ps.tracer_proc.upgrade(), ps.attachment)
     };
 
     if let Some(ref tp) = tracer {
@@ -440,17 +495,16 @@ fn ptrace_stop(
         let kill_pending = (cur.sig.lock().pending | cur.proc.shared_pending.load(Ordering::Acquire))
             & signal::bit(SIGKILL)
             != 0;
-        if kill_pending || !is_traced(cur) {
-            let mut pg = cur.ptrace.lock();
-            if let Some(ref mut ps) = *pg {
-                ps.stopped = false;
-                ps.stopped_frame = core::ptr::null_mut();
-                ps.report_pending = false;
-            }
-            return Some(());
-        }
         let mut pg = cur.ptrace.lock();
         let Some(ref mut ps) = *pg else { return Some(()) };
+        // A new attach can come before this detached task runs again.
+        if ps.attachment != attachment { return Some(()) }
+        if kill_pending {
+            ps.stopped = false;
+            ps.stopped_frame = core::ptr::null_mut();
+            ps.report_pending = false;
+            return Some(());
+        }
         if let Some(cmd) = ps.resume_cmd.take() {
             match cmd.mode {
                 ResumeMode::Listen => {
@@ -732,7 +786,7 @@ pub fn on_clone_attach(cur: &Arc<Task>, child: &Arc<Task>, clone_flags: u64) -> 
 
     let auto_attach = event.is_some() || (clone_flags & process::CLONE_PTRACE != 0);
     if auto_attach {
-        if attach_task_to(child, &tracer, seized, opts).is_ok() {
+        if attach_task_to(child, &tracer, seized, opts, false).is_ok() {
             if seized {
                 if let Some(ref mut ps) = *child.ptrace.lock() {
                     ps.interrupt_pending = true;
@@ -886,7 +940,7 @@ pub fn sys_ptrace(request: u64, pid: i32, addr: u64, data: u64) -> KResult<i64> 
                 return Err(EPERM);
             }
             let parent = cur.proc.inner.lock().parent.upgrade().ok_or(EPERM)?;
-            attach_task_to(&cur, &parent, false, 0)?;
+            attach_task_to(&cur, &parent, false, 0, false)?;
             Ok(0)
         }
         PTRACE_ATTACH | PTRACE_SEIZE => {
@@ -898,7 +952,7 @@ pub fn sys_ptrace(request: u64, pid: i32, addr: u64, data: u64) -> KResult<i64> 
             }
             let target = cur.proc.pid_ns.find_task(pid).ok_or(ESRCH)?;
             let opts = if seized { data as u32 } else { 0 };
-            attach_task_to(&target, &cur.proc, seized, opts)?;
+            attach_task_to(&target, &cur.proc, seized, opts, true)?;
             if seized {
                 // If target is already in job-control stop, convert it to a ptrace group-stop
                 // cleanly when woken or let PTRACE_INTERRUPT/CONT/SYSCALL handle it.
@@ -1136,7 +1190,7 @@ pub fn sys_ptrace(request: u64, pid: i32, addr: u64, data: u64) -> KResult<i64> 
         }
         PTRACE_PEEKTEXT | PTRACE_PEEKDATA => {
             let t = require_stopped_tracee(&cur.proc, pid)?;
-            let mm = t.mm();
+            let mm = tracee_memory(&cur.proc, &t)?;
             let mut word = [0u8; 8];
             let n = mm.access_remote(addr, &mut word, false, true).map_err(|_| EIO)?;
             if n < 8 {
@@ -1148,7 +1202,7 @@ pub fn sys_ptrace(request: u64, pid: i32, addr: u64, data: u64) -> KResult<i64> 
         }
         PTRACE_POKETEXT | PTRACE_POKEDATA => {
             let t = require_stopped_tracee(&cur.proc, pid)?;
-            let mm = t.mm();
+            let mm = tracee_memory(&cur.proc, &t)?;
             let mut word = data.to_ne_bytes();
             let n = mm.access_remote(addr, &mut word, true, true).map_err(|_| EIO)?;
             if n < 8 {
@@ -1216,7 +1270,7 @@ pub fn sys_process_vm_rw(
     }
     let cur = current();
     let target = cur.proc.pid_ns.find_task(pid).ok_or(ESRCH)?;
-    let target_mm = target.mm();
+    let target_mm = access_snapshot(&target.proc, AccessMode::Real, || target.mm())?;
 
     let mut lvecs = vec![(0u64, 0usize); liovcnt as usize];
     for i in 0..liovcnt as usize {

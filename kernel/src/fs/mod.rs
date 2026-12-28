@@ -330,7 +330,7 @@ impl File {
     /// Fast path for `S_IFREG` opens where `kind` is already known and seekable.
     #[inline]
     pub fn new_reg(inode: Arc<dyn Inode>, flags: u32, path: SmallPath) -> KResult<Arc<File>> {
-        if flags & O_ACCMODE != O_RDONLY && flags & O_PATH == 0 {
+        if flags & O_PATH == 0 {
             inode.on_open(flags)?;
         }
         Ok(Arc::new(File { inode, pos: FilePos::new(), flags: AtomicU32::new(flags & !O_CLOEXEC), path, kind: S_IFREG, seekable: true, no_pos: false }))
@@ -1049,7 +1049,7 @@ fn resolve_depth_ex(
             }
             if let Some(nsl) = next.as_any().downcast_ref::<proc::NsLink>() {
                 if no_magiclinks { return Err(ELOOP) }
-                cur = nsl.target_inode();
+                cur = nsl.target_inode()?;
                 if want_path {
                     if cpath.len() > 1 { cpath.push(b'/'); }
                     cpath.extend_from_slice(comp);

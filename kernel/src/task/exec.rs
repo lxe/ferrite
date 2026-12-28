@@ -135,11 +135,15 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
         inner.exe = Some(inode.clone());
         inner.exe_path = canon.clone();
     }
+    let proc = &current().proc;
+    let readable = |st: &fs::Stat| proc.keuid() == 0 || proc.perm_bits(st.uid, st.gid, st.mode, false) & 4 != 0;
+    let mut image_readable = readable(&st);
     let main = load_elf(&mm, &inode, false)?;
     let mut entry = main.entry;
     let mut interp_base = 0;
     if let Some(ip) = &main.interp {
         let (ii, _) = fs::resolve(None, ip, true)?;
+        image_readable &= readable(&ii.stat());
         let l = load_elf(&mm, &ii, true)?;
         entry = l.entry;
         interp_base = l.base;
@@ -175,37 +179,38 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
     crate::random::fill(&mut rnd);
     let random = push_bytes(&mut sp, &rnd)?;
     sp &= !15;
-    let mut secure = 0u64;
-    if (st.mode & 0o6000) != 0 && !current().no_new_privs.load(Ordering::Acquire) {
-        let p = &current().proc;
-        let user_ns = p.user_ns();
-        let mut inner = p.inner.lock();
-        if (st.mode & 0o4000) != 0 && inner.creds.euid != st.uid && user_ns.kuid_mapped(st.uid) {
-            inner.creds.euid = st.uid;
-            inner.creds.suid = st.uid;
-            p.set_euid(user_ns.from_kuid(st.uid));
-            p.set_keuid(st.uid);
+    let cur = current_arc();
+    let user_ns = cur.proc.user_ns();
+    let set_id = (st.mode & 0o6000) != 0 && !cur.no_new_privs.load(Ordering::Acquire);
+    // What the file's set-ID bits make of `c`; true when they change it.
+    let gain = |c: &mut Creds| {
+        let mut secure = false;
+        if (st.mode & 0o4000) != 0 && c.euid != st.uid && user_ns.kuid_mapped(st.uid) {
+            c.euid = st.uid;
             if user_ns.from_kuid(st.uid) == 0 {
-                let bnd = inner.creds.cap_bounding;
-                inner.creds.cap_permitted = bnd;
-                inner.creds.cap_effective = bnd;
-                p.set_cap_eff(bnd);
+                c.cap_permitted = c.cap_bounding;
+                c.cap_effective = c.cap_bounding;
             }
-            secure = 1;
+            secure = true;
         }
-        if (st.mode & 0o2000) != 0 && inner.creds.egid != st.gid {
-            inner.creds.egid = st.gid;
-            inner.creds.sgid = st.gid;
-            secure = 1;
+        if (st.mode & 0o2000) != 0 && c.egid != st.gid {
+            c.egid = st.gid;
+            secure = true;
         }
-    }
-    let creds = current().proc.creds();
-    let user_ns = current().proc.user_ns();
+        secure
+    };
+    // For the auxiliary vector. The change itself waits until the other threads are gone, and is
+    // refused then if it is refused here: the program must not gain what AT_SECURE does not tell it.
+    let mut creds = cur.proc.creds();
+    let mut gained = creds;
+    let secure = set_id && gain(&mut gained); // under a tracer too, as on Linux
+    let may_gain = secure && { let pg = cur.ptrace.lock(); ptrace::may_gain_privilege(&cur, pg.as_deref()) };
+    if may_gain { creds = gained; }
     let (_, _, _, edx1) = crate::arch::cpu::cpuid(1, 0);
     let auxv: [(u64, u64); 21] = [
         (33, vdso), (16, edx1 as u64), (6, 4096), (17, 100), (3, main.phdr), (4, 56), (5, main.phnum as u64),
         (7, interp_base), (8, 0), (9, main.entry), (11, user_ns.from_kuid(creds.uid) as u64), (12, user_ns.from_kuid(creds.euid) as u64),
-        (13, user_ns.from_kgid(creds.gid) as u64), (14, user_ns.from_kgid(creds.egid) as u64), (23, secure), (25, random), (26, 2), (31, execfn_addr),
+        (13, user_ns.from_kgid(creds.gid) as u64), (14, user_ns.from_kgid(creds.egid) as u64), (23, secure as u64), (25, random), (26, 2), (31, execfn_addr),
         (15, platform), (51, 2048 + 512 + 440), (0, 0),
     ];
     let words = 1 + arg_ptrs.len() + 1 + env_ptrs.len() + 1 + auxv.len() * 2;
@@ -226,7 +231,6 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
     }
 
     // ---- point of no return ----
-    let cur = current_arc();
     // other threads die individually (de_thread: never exit_group the exec'ing thread!)
     let others: Vec<Arc<Task>> = cur.proc.inner.lock().threads.iter().filter(|t| !Arc::ptr_eq(t, &cur)).cloned().collect();
     if !others.is_empty() {
@@ -253,10 +257,24 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
     // longer names the zombie, this thread's exit does (`ZombieInfo`); a leader that
     // execs has left no record yet
     if let Some(z) = cur.proc.inner.lock().zombie_info.as_mut() { z.successor = Some(cur.tid); }
+    let dumpable = {
+        let pg = cur.ptrace.lock();
+        let may_gain = may_gain && !cur.no_new_privs.load(Ordering::Acquire) && ptrace::may_gain_privilege(&cur, pg.as_deref());
+        let mut pi = cur.proc.inner.lock();
+        let gained = may_gain && gain(&mut pi.creds);
+        let c = &mut pi.creds;
+        c.suid = c.euid;
+        c.sgid = c.egid;
+        cur.proc.set_euid(user_ns.from_kuid(c.euid));
+        cur.proc.set_keuid(c.euid);
+        cur.proc.set_cap_eff(c.cap_effective);
+        let dumpable = image_readable && !gained && c.euid == c.uid && c.egid == c.gid;
+        pi.dumpable = 0; // the old memory and close-on-exec files may be private, and are still there
+        dumpable
+    };
     let old = cur.set_mm(mm);
     cur.mm_ref().activate();
     drop(old);
-    process::release_vfork(&cur);
     // unshare and close-on-exec the fd table
     let ft = {
         // The threads killed above left the table before they left `threads`, so only
@@ -273,7 +291,11 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
     };
     let mut ft = ft;
     ft.close_on_exec();
-    drop(cur.set_files(Arc::new(crate::sync::LazyBrRwLock::new(ft))));
+    let old_files = cur.set_files(Arc::new(crate::sync::LazyBrRwLock::new(ft)));
+    cur.proc.inner.lock().dumpable = dumpable as u8;
+    // A parent that waits for the exec, by vfork or a close-on-exec pipe, may use its access at once.
+    process::release_vfork(&cur);
+    drop(old_files);
     cur.files_shared.store(false, core::sync::atomic::Ordering::Release);
     // reset handled signals to default
     for a in cur.proc.sigactions.lock().iter_mut() {

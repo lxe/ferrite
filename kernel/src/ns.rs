@@ -322,6 +322,8 @@ impl UserNs {
             return Err(EPERM);
         }
         let parent = self.parent.as_ref().ok_or(EPERM)?;
+        // Linux: only from the namespace itself or its parent
+        if !core::ptr::eq(Arc::as_ptr(writer_user_ns), self) && !Arc::ptr_eq(writer_user_ns, parent) { return Err(EPERM) }
         let text = core::str::from_utf8(data).map_err(|_| EINVAL)?;
         let mut raw: Vec<(u32, u32, u32)> = Vec::new();
         for line in text.lines() {
@@ -451,16 +453,17 @@ pub fn ns_capable(
     if Arc::ptr_eq(proc_user_ns, target_ns) {
         return (proc_cap_eff & cap_bit(cap)) != 0;
     }
-    ns_capable_slow(proc_user_ns, proc_keuid, target_ns)
+    ns_capable_slow(proc_user_ns, proc_keuid, proc_cap_eff & cap_bit(cap) != 0, target_ns)
 }
 
 #[cold]
 #[inline(never)]
-fn ns_capable_slow(proc_user_ns: &Arc<UserNs>, proc_keuid: u32, target_ns: &Arc<UserNs>) -> bool {
+fn ns_capable_slow(proc_user_ns: &Arc<UserNs>, proc_keuid: u32, has_cap: bool, target_ns: &Arc<UserNs>) -> bool {
     let mut cur = target_ns;
     while let Some(parent) = cur.parent.as_ref() {
         if Arc::ptr_eq(parent, proc_user_ns) {
-            return cur.owner_kuid == proc_keuid;
+            // a capability in a namespace holds over those below it, as the owner's does
+            return has_cap || cur.owner_kuid == proc_keuid;
         }
         cur = parent;
     }
