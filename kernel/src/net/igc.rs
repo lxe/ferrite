@@ -1,4 +1,4 @@
-//! Intel I225-V (igc) Ethernet: the core needed for internet traffic.
+//! Intel I225-V and I225-LM (igc) Ethernet: the core needed for internet traffic.
 //! One RX/TX queue pair, MSI-X, checksum offload and TSO, 1500 MTU.
 //! Register facts and sources: docs/research/igc/research.md; choices:
 //! docs/research/igc/design.md.
@@ -751,16 +751,25 @@ impl Nic for Igc {
     }
 }
 
+/// The cards this driver knows. Linux uses the same base driver for both.
+fn model(device: u16) -> Option<&'static str> {
+    match device {
+        0x15f2 => Some("I225-LM"),
+        0x15f3 => Some("I225-V"),
+        _ => None,
+    }
+}
+
 pub fn probe(cmdline: &str) {
     let devs: alloc::vec::Vec<_> = crate::pci::devices()
         .iter()
-        .filter(|d| d.vendor == 0x8086 && d.device == 0x15f3)
+        .filter(|d| d.vendor == 0x8086 && model(d.device).is_some())
         .cloned()
         .collect();
     if devs.is_empty() { return }
 
     // Selection order: explicit `igc.bdf=05:00.0`, else first port whose link
-    // is already up (STATUS.LU bit 1), else first I225-V port.
+    // is already up (STATUS.LU bit 1), else the first port.
     let want_bdf = cmdline.split(' ').find_map(|a| a.strip_prefix("igc.bdf="));
     let (pci, r) = if let Some(bdf) = want_bdf {
         let Some(d) = devs.iter().find(|d| d.name().ends_with(bdf)).cloned() else { return };
@@ -801,8 +810,8 @@ pub fn probe(cmdline: &str) {
     DEV.set(Arc::new(d));
     let d = DEV.get();
     d.interrupts();
-    crate::println!("igc: {} I225-V rev {:02x} mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} msi {},{} itr {} us",
-        pci.name(), pci.rev, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], vo, vq, itr);
+    crate::println!("igc: {} {} rev {:02x} mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} msi {},{} itr {} us",
+        pci.name(), model(pci.device).unwrap_or("?"), pci.rev, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], vo, vq, itr);
     // the self-test forces link state, so it runs before link-change interrupts are on
     if cmdline.split(' ').any(|a| a == "igc.selftest") { selftest::run(d) }
     d.link_interrupts();

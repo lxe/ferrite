@@ -55,7 +55,7 @@ kernel/
     syscall/             Linux x86_64 syscall dispatch & fs/ipc/net/signal/vm implementations
     fs/                  VFS, tmpfs, procfs, sysfs, devtmpfs, extent-based ext4 (depth 0..=5) + jbd2, fat32
     nvme/                Multi-queue MSI-X NVMe driver + partition write-grant policy + yielding SMART
-    net/                 virtio-net, Intel I225-V (igc.rs), smoltcp TCP/IP, DHCP, AF_UNIX, AF_NETLINK
+    net/                 virtio-net, Intel I225-V and I225-LM (igc.rs), smoltcp TCP/IP, DHCP, AF_UNIX, AF_NETLINK
     usb/                 xHCI 1.1, hubs, HID -> evdev, USB Mass Storage, UVC webcam
     sound/               ALSA major 116, FerriteMix, virtio-sound, Intel HDA, full-duplex UAC1/UAC2
     nvidia/              NVIDIA 620.73.04 OpenRM + NVKMS + nvidia-drm host layer

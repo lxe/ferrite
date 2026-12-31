@@ -16,7 +16,7 @@ What works today:
 - **Storage and filesystems.** Native PCIe NVMe driver with per-CPU submission/completion queues, strict LBA write-grant policy, GPT/MBR partition discovery, read-write extent-based `ext4` (multi-depth extent trees `0..=5`, JBD2 journal replay, direct persistent root boot), read-write `FAT32`, `tmpfs`, `procfs`, `sysfs`, and `devtmpfs`.
 - **Graphics and GPU.** UEFI GOP / Bochs VBE framebuffer (`fbcon`) and `simpledrm` for QEMU, plus a native Rust OS layer for NVIDIA OpenRM (`--features nvidia`) with DRM/KMS/GEM, syncobj timelines, OpenGL ES, Vulkan, NVDEC, and CUDA on bare-metal RTX 5090. Also includes a `#![no_std]` adapter for [nvdriver](https://github.com/nvdriver/nvdriver) (`--features nvdriver`).
 - **Audio, USB, input, and sensors.** Native ALSA character devices (`/dev/snd/*`) with a kernel software mixer (`FerriteMix`), `virtio-sound-pci`, Intel HD Audio, and full-duplex USB Audio Class 1.0/2.0 (playback, capture, hot-unplug/replug). Native xHCI 1.1 with USB hubs, HID keyboards/mice (`evdev`), USB Mass Storage, and UVC webcams (`/dev/video0`). Hardware telemetry over `/sys/class/hwmon`, `/sys/class/thermal`, and `/sys/class/powercap` (Intel `coretemp`, RAPL package wattage, CPU frequencies, NVMe SMART temperatures, and NCT6687 fans/voltages).
-- **Networking.** `virtio-net` and Intel I225-V 2.5GbE (`net/igc.rs`) backed by `smoltcp` (IPv4, TCP, UDP, DHCPv4, loopback fast path, `AF_NETLINK`) plus optional UDP netconsole logging.
+- **Networking.** `virtio-net` and Intel I225-V and I225-LM 2.5GbE (`net/igc.rs`) backed by `smoltcp` (IPv4, TCP, UDP, DHCPv4, loopback fast path, `AF_NETLINK`) plus optional UDP netconsole logging.
 
 ## Quick start
 
